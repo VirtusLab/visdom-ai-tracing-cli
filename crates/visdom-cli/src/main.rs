@@ -348,11 +348,21 @@ fn init_surface(flag: Option<Surface>) {
         }
     };
     match interactive::save_surface(&path, surface) {
-        Ok(()) => eprintln!(
-            "Saved surface = \"{}\" to {}",
-            surface.name(),
-            path.display()
-        ),
+        Ok(()) => {
+            eprintln!(
+                "Saved surface = \"{}\" to {}",
+                surface.name(),
+                path.display()
+            );
+            if surface == Surface::Desktop {
+                // No new question: what desktop + gateway means, in a line.
+                eprintln!(
+                    "  Where sessions use the AI Gateway (tracing_mode = gateway), the whole \
+                     Claude app uses it: no claude.ai sign-in, the project pays, and one import \
+                     in the app (visdom desktop config)."
+                );
+            }
+        }
         Err(e) => {
             eprintln!("visdom: the surface could not be saved: {e}");
             eprintln!(

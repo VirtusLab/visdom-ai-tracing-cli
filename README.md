@@ -436,9 +436,11 @@ What the desktop cannot do is refused, never dropped silently, and each refusal 
 back (`--surface terminal`, or `VISDOM_SURFACE=terminal` for a repository that asks for the
 desktop):
 
-- **Gateway mode.** Sessions in the app cannot go through the AI Gateway yet (VIS-1396). With
-  `tracing_mode = gateway`, chosen or required by the workspace, the desktop is refused.
+- **Gateway mode on a Claude subscription.** The app reaches the AI Gateway only with the project
+  paying (see "The desktop app on the AI Gateway" below): `billing = subscription` is refused
+  there, with `--billing project` and `--surface terminal` as the ways out.
 - **Agent arguments** other than `--continue` / `--resume <id>`: they go to the terminal agent.
+  In gateway mode the app is opened by its link, which takes none at all.
   `--no-instructions` has no effect there (`agent_instructions = false` does).
 - **Codex**: its desktop app is not supported yet.
 - No app, no `claude` CLI (the desktop surface needs it to open the app and to register bazaar),
@@ -465,6 +467,107 @@ findings are the `desktop` component, and carry `"surface": "desktop"` in `--jso
 The app keeps the environment it was started with and gives it to every session, so `visdom`
 opens it without this terminal's session variables (`VISDOM_SESSION_ID`, the gateway session
 marker, `CLAUDE_CODE_*`). An app that was already running keeps what it had.
+
+### The desktop app on the AI Gateway
+
+With `tracing_mode = gateway` (chosen, or required by the workspace) and the project paying,
+`visdom --surface desktop` sets the app up for the gateway instead of refusing.
+
+The app has one documented way to a gateway: its *third-party inference* configuration. `visdom`
+writes that configuration as a file, and you import it in the app once:
+
+```console
+$ visdom desktop config
+Wrote the Claude Desktop configuration for the AI Gateway project "payments" to …/visdom/claude-desktop-gateway.json
+It holds no key: the app asks visdom for one when it needs it.
+To load it:
+  1. In Claude Desktop: Help → Troubleshooting → Enable Developer Mode
+  2. Developer → Configure Third-Party Inference… → Import configuration… → …/claude-desktop-gateway.json
+  3. Apply Changes, then Relaunch now
+```
+
+A plain `visdom --surface desktop` does the same when the app is not set up yet: it writes the
+file, prints the steps, opens the app so you can do them, and exits with code 3.
+
+What this costs you, because it is how the app works and not something `visdom` chooses:
+
+- **The whole app is on the gateway**, in every folder and tab, not one repository.
+- **There is no claude.ai sign-in in that mode**, so no subscription: the project pays. Cloud
+  environments and Remote Control are not available either.
+- The configuration takes effect when the app starts: an import needs a relaunch.
+
+The file holds no key. It names `visdom gateway-key` as the app's credential helper; the app runs
+it when it needs a key, and `visdom` answers with your short-lived personal key, renewing it as
+in the terminal. `visdom desktop config --print` prints the same JSON for an administrator who
+distributes it as a managed configuration; `visdom` reads a managed configuration to judge it and
+never writes one, nor the app's own files.
+
+The last line of a launch says what `visdom` read, and no more than that:
+
+- `the app is configured for the AI Gateway project "…"` — the app's applied configuration names
+  this gateway and `visdom` as the key helper. This is what the app is *configured* for; `visdom`
+  does not claim that a session went through the gateway on the strength of it.
+- `the app is NOT on the AI Gateway yet: import …` — exit 3. Where the workspace requires the
+  gateway, the line adds that sessions in the app go directly to Anthropic until the import.
+- `configured for the AI Gateway with a credential that is not visdom's` — an administrator's key
+  or helper: the traffic goes to this gateway; whose key and which project, `visdom` cannot say.
+- `visdom could not read the app's configuration` — the app's store is not documented; an
+  unexpected shape is reported as such, never as "not configured".
+
+A gateway that cannot be used (no login, no project, no key) stops the launch. A desktop session
+never falls back to hooks on its own.
+
+`visdom doctor --surface desktop` reports the same as separate findings: `desktop.gateway_config`
+(what the app is configured for) and `desktop.gateway_helper` (whether the key helper answers
+when run the way the app runs it, outside any repository). In hooks mode an app that is on a
+gateway is reported as information.
+
+**Sessions are still recorded by the hooks.** In the terminal a gateway session is recorded by
+the gateway, which learns the session from a header `visdom` sets per session. The app's headers
+are fixed for the whole app, so a desktop session cannot name itself: the hooks keep recording it
+as in hooks mode, and the gateway records the calls, cost and refusals under you and the project.
+Known consequence: where the gateway's content capture is on, AI Tracing drops the transcript the
+hooks report, so such a desktop session has no transcript.
+
+**Going back:** `visdom desktop reset` says how (delete the configuration in the app, relaunch,
+choose the Anthropic sign-in) and removes the file `visdom` wrote. Sessions and settings in
+`~/.claude` are shared by both modes and are not touched.
+
+#### One AI Gateway project for the whole app
+
+In the terminal, `visdom` picks the gateway project per repository. The app cannot: **it has one
+project, the one in the configuration you imported, for every folder.** When you run
+`visdom --surface desktop` in a repository that belongs to another project, the app is opened
+and you are told:
+
+```
+visdom: warning: the Claude app is set to AI Gateway project "billing"; this repository belongs to "payments".
+  Model calls from the app, in every folder including this one, are billed and recorded under "billing".
+  The session itself is still traced to this repository by the hooks.
+  To move the whole app to "payments": visdom desktop config, then import the file in the app and relaunch.
+```
+
+The launch succeeds (exit 0), the warning is printed every time, and `visdom doctor` reports the
+same as a warning. For such a session the two records differ, and that is expected: the gateway's
+calls and cost are under the app's project, the session in AI Tracing is under the repository it
+ran in. (A project is named by its id here when `visdom` knows it only from the app's
+configuration.)
+
+Why it is a warning and not a per-repository switch:
+
+- The app holds one applied configuration and reads it when it starts. The project is part of
+  it, so it stays until another configuration is imported and the app is relaunched.
+- The app asks the key helper for one key and uses it for every session in every folder. It does
+  not tell the helper which folder a session is in, so `visdom` cannot answer with another
+  project's key per repository.
+- Moving the app to another project therefore means an import and a relaunch, which ends every
+  open session. Requiring that on each change of repository would have a developer with two
+  projects restart the app many times a day.
+
+And why it is not a refusal: what a workspace requires is that the traffic goes through the
+gateway, and it does. Only the project it is counted under differs, and that is said each time.
+To move the app for good, run `visdom desktop config` in a repository of the project you want
+and import the file.
 
 ### Which command the hooks call
 
