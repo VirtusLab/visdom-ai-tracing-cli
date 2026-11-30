@@ -497,12 +497,14 @@ fn local(library: &Path) -> Applied {
     });
     let file = match (named, meta.is_some(), configs.as_slice()) {
         (Some(file), _, _) => file,
-        (None, _, []) => return Applied::None,
-        // No file says which one is applied; a single one can only be it.
-        (None, false, [only]) => only.clone(),
+        // Nothing was ever saved there.
+        (None, false, []) => return Applied::None,
+        // Something is there, and nothing visdom knows says which
+        // configuration is applied, or whether one is: a configuration can
+        // be saved in the app without being applied.
         (None, _, _) => {
             return Applied::Unreadable(format!(
-                "{} does not say, in a way visdom knows, which configuration is applied",
+                "{} does not say, in a way visdom knows, which configuration is applied (if any)",
                 meta_path.display()
             ))
         }
@@ -524,8 +526,8 @@ fn local(library: &Path) -> Applied {
 
 /// What the app has applied: the organisation's configuration when it sets a
 /// provider, else the developer's own. A managed configuration that cannot
-/// be read hides nothing when a local one is found; with none found it is
-/// "cannot be read", not "none".
+/// be read may be overriding whatever the developer applied: then nothing is
+/// known, whatever the local store says.
 pub fn applied(sources: &Sources) -> Applied {
     let managed: Result<Option<Value>, String> = match &sources.managed {
         Managed::None => Ok(None),
@@ -547,14 +549,38 @@ pub fn applied(sources: &Sources) -> Applied {
             json,
         };
     }
-    let local = sources
+    if let Err(why) = managed {
+        return Applied::Unreadable(why);
+    }
+    sources
         .config_library
         .as_deref()
-        .map_or(Applied::None, local);
-    match (local, managed) {
-        (Applied::None, Err(why)) => Applied::Unreadable(why),
-        (local, _) => local,
-    }
+        .map_or(Applied::None, local)
+}
+
+/// The helper an applied configuration names, with its arguments, when it is
+/// a `visdom` asked for a gateway key: what the app runs for its key, which
+/// may be another program file and another project than this session's.
+/// Nobody else's helper is ever returned (or run).
+pub fn applied_helper(applied: &Applied, platform: &Platform) -> Option<(PathBuf, Vec<String>)> {
+    let Applied::Config { json, .. } = applied else {
+        return None;
+    };
+    let text = |key: &str| json.get(key).and_then(Value::as_str);
+    let helper = match platform {
+        Platform::WindowsX64 => {
+            text("inferenceCredentialHelperWindows").or_else(|| text("inferenceCredentialHelper"))
+        }
+        _ => text("inferenceCredentialHelper"),
+    }?;
+    let args: Vec<String> = json
+        .get("inferenceCredentialHelperArgs")?
+        .as_array()?
+        .iter()
+        .map(|arg| arg.as_str().map(String::from))
+        .collect::<Option<_>>()?;
+    (is_visdom(helper) && args.first().map(String::as_str) == Some(HELPER_COMMAND))
+        .then(|| (PathBuf::from(helper), args))
 }
 
 /// The applied configuration, measured against what this session wants.
@@ -932,14 +958,57 @@ mod tests {
     }
 
     #[test]
-    fn a_single_configuration_without_a_meta_file_is_the_applied_one() {
+    fn a_saved_configuration_nothing_says_is_applied_cannot_be_told() {
         let dir = tempfile::tempdir().unwrap();
         let (sources, library) = library_in(dir.path());
+        // Saved in the app, perhaps never applied.
         std::fs::write(library.join("only.json"), generated().to_string()).unwrap();
-        assert_eq!(
+        assert!(matches!(
             judge(&applied(&sources), &wanted()),
-            State::Matches(Origin::Local)
+            State::CannotTell(_)
+        ));
+        // A meta file visdom cannot read the selection from, and no
+        // configuration beside it: still not "not configured".
+        std::fs::remove_file(library.join("only.json")).unwrap();
+        std::fs::write(library.join("_meta.json"), r#"{"entries": []}"#).unwrap();
+        assert!(matches!(
+            judge(&applied(&sources), &wanted()),
+            State::CannotTell(_)
+        ));
+    }
+
+    #[test]
+    fn the_applied_helper_is_returned_only_when_it_is_visdoms() {
+        let found = |config: Value| {
+            applied_helper(
+                &Applied::Config {
+                    origin: Origin::Local,
+                    json: config,
+                },
+                &Platform::Linux,
+            )
+        };
+        let (program, args) = found(generated()).unwrap();
+        assert_eq!(program, PathBuf::from("/usr/local/bin/visdom"));
+        assert_eq!(args, helper_args("https://console.example", "p-1"));
+        assert_eq!(
+            found(with(
+                generated(),
+                "inferenceCredentialHelper",
+                json!("/opt/corp/get-key")
+            )),
+            None
         );
+        assert_eq!(
+            found(with(
+                generated(),
+                "inferenceCredentialHelperArgs",
+                json!(["login"])
+            )),
+            None
+        );
+        assert_eq!(found(json!({"inferenceProvider": "gateway"})), None);
+        assert_eq!(applied_helper(&Applied::None, &Platform::Linux), None);
     }
 
     #[test]
@@ -1147,11 +1216,11 @@ mod tests {
             judge(&applied(&sources), &wanted()),
             State::CannotTell("plutil could not be run".into())
         );
-        // A local one found is still judged.
+        // Also with a local one applied: the organisation's may override it.
         apply(&library, "abc", &generated());
         assert_eq!(
             judge(&applied(&sources), &wanted()),
-            State::Matches(Origin::Local)
+            State::CannotTell("plutil could not be run".into())
         );
     }
 

@@ -41,9 +41,22 @@ pub struct DesktopFacts {
     pub evidence: Result<Evidence, String>,
     /// The inference configuration the app has applied.
     pub applied: Applied,
-    /// Whether the key helper answers when run the way the app runs it:
+    /// Whether a key helper answers when run the way the app runs it:
     /// `None` until somebody tried ([`run_key_helper`]). Never the key.
-    pub gateway_helper: Option<Result<(), String>>,
+    pub gateway_helper: Option<HelperCheck>,
+}
+
+/// One run of a key helper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperCheck {
+    /// Which helper was run: the one the app's applied configuration names,
+    /// or (the app having none of visdom's) the one `visdom desktop config`
+    /// would give it.
+    pub of_the_app: bool,
+    /// The command, without its arguments' values being of any secrecy: a
+    /// program path, a console address and a project id.
+    pub command: String,
+    pub result: Result<(), String>,
 }
 
 fn finding(id: &'static str, severity: Severity, message: impl Into<String>) -> Finding {
@@ -146,7 +159,7 @@ fn gateway_findings(
                     Severity::Info,
                     format!(
                         "the Claude app is configured for a gateway ({address}) although the \
-                         tracing mode is hooks: its model calls go there"
+                         tracing mode here is hooks"
                     ),
                 )
             })
@@ -236,18 +249,27 @@ fn gateway_findings(
     let mut findings = vec![config];
     if let Some(helper) = &facts.gateway_helper {
         const HELPER: &str = "desktop.gateway_helper";
-        findings.push(match helper {
+        let which = if helper.of_the_app {
+            "the key helper the Claude app is configured with"
+        } else {
+            "the key helper `visdom desktop config` would give the Claude app (the app has none \
+             of visdom's applied, so this is not what it runs today)"
+        };
+        findings.push(match &helper.result {
             Ok(()) => finding(
                 HELPER,
                 Severity::Ok,
-                "the key helper answers the way the Claude app runs it (outside any repository)",
+                format!(
+                    "{which} answers when run outside any repository (`{}`)",
+                    helper.command
+                ),
             ),
             Err(why) => finding(
                 HELPER,
                 Severity::Error,
                 format!(
-                    "the key helper the Claude app runs fails, so the app gets no AI Gateway \
-                     key: {why}"
+                    "{which} fails (`{}`), so the app gets no AI Gateway key from it: {why}",
+                    helper.command
                 ),
             ),
         });
@@ -255,15 +277,30 @@ fn gateway_findings(
     findings
 }
 
-/// Run the key helper as the app runs it: this `visdom`, outside any
-/// repository, asked for the key of `plan`'s project. The key is read and
-/// dropped; only whether one came is kept.
-pub fn run_key_helper(visdom: &Path, plan: &GatewayPlan) -> Result<(), String> {
+/// Run a key helper as the app runs it, outside any repository: the one the
+/// app's applied configuration names when that is a `visdom` (its own path,
+/// its own project), else `visdom` for `plan`'s project, which is what
+/// `visdom desktop config` would configure. The key is read and dropped;
+/// only whether one came is kept.
+pub fn run_key_helper(facts: &DesktopFacts, visdom: &Path, plan: &GatewayPlan) -> HelperCheck {
+    let applied = desktop_gateway::applied_helper(&facts.applied, &facts.platform);
+    let of_the_app = applied.is_some();
+    let (program, args) = applied.unwrap_or_else(|| {
+        (
+            visdom.to_path_buf(),
+            desktop_gateway::helper_args(&plan.console_url, &plan.project.id),
+        )
+    });
+    HelperCheck {
+        of_the_app,
+        command: command_line(&program.to_string_lossy(), &args),
+        result: run_helper(&program, &args),
+    }
+}
+
+fn run_helper(visdom: &Path, args: &[String]) -> Result<(), String> {
     let output = std::process::Command::new(visdom)
-        .args(desktop_gateway::helper_args(
-            &plan.console_url,
-            &plan.project.id,
-        ))
+        .args(args)
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::null())
         .output()
@@ -916,7 +953,14 @@ mod tests {
     fn the_key_helper_is_reported_only_once_it_was_tried() {
         let dir = tempfile::tempdir().unwrap();
         let gateway = mode(TracingMode::Gateway, ModeReason::Chosen);
-        let run = |helper: Option<Result<(), String>>| {
+        let helper = |of_the_app: bool, result: Result<(), String>| {
+            Some(HelperCheck {
+                of_the_app,
+                command: "/usr/local/bin/visdom gateway-key --project p-9".into(),
+                result,
+            })
+        };
+        let run = |helper: Option<HelperCheck>| {
             let facts = DesktopFacts {
                 gateway_helper: helper,
                 ..ok_facts(dir.path())
@@ -930,12 +974,23 @@ mod tests {
             )
         };
         assert!(run(None).iter().all(|f| f.id != "desktop.gateway_helper"));
-        let ok = run(Some(Ok(())));
-        assert_eq!(by_id(&ok, "desktop.gateway_helper").severity, Severity::Ok);
-        let failed = run(Some(Err("run `visdom login`".into())));
+        let ok = run(helper(true, Ok(())));
+        let f = by_id(&ok, "desktop.gateway_helper");
+        assert_eq!(f.severity, Severity::Ok);
+        assert!(f.message.contains("is configured with"), "{}", f.message);
+        assert!(f.message.contains("--project p-9"), "{}", f.message);
+        let failed = run(helper(true, Err("run `visdom login`".into())));
         let f = by_id(&failed, "desktop.gateway_helper");
         assert_eq!(f.severity, Severity::Error);
         assert!(f.message.contains("visdom login"), "{}", f.message);
+        // A helper the app does not run yet is not passed off as the app's.
+        let would = run(helper(false, Ok(())));
+        let f = by_id(&would, "desktop.gateway_helper");
+        assert!(
+            f.message.contains("not what it runs today"),
+            "{}",
+            f.message
+        );
     }
 
     #[test]

@@ -450,6 +450,7 @@ fn check_desktop_key_helper(session: &mut Session) {
         return;
     };
     facts.gateway_helper = Some(visdom_cli::components::desktop::run_key_helper(
+        facts,
         &helper_visdom(),
         plan,
     ));
@@ -1475,7 +1476,7 @@ fn open_desktop(open: desktop::DesktopOpen, session: &Session) -> ! {
         let mut line = desktop::closing_line(closing, choose);
         if let (Some(address), false) = (&on_gateway, matches!(closing, Closing::NotOpened(_))) {
             line.push_str(&format!(
-                " The app is configured for a gateway ({address}): its model calls go there."
+                " The app is configured for a gateway ({address})."
             ));
         }
         line
