@@ -2795,7 +2795,7 @@ fn an_app_set_to_another_project_is_opened_with_a_warning() {
         &serde_json::json!({
             "inferenceProvider": "gateway",
             "inferenceGatewayBaseUrl": server.url,
-            "inferenceCredentialHelper": "/usr/local/bin/visdom",
+            "inferenceCredentialHelper": env!("CARGO_BIN_EXE_visdom"),
             "inferenceCredentialHelperArgs":
                 ["gateway-key", "--console", server.url, "--project", "p-other"],
         }),
@@ -2813,6 +2813,39 @@ fn an_app_set_to_another_project_is_opened_with_a_warning() {
     ] {
         assert!(err.contains(part), "{part}: {err}");
     }
+    assert_eq!(lines(&opener_log), ["claude://code/new"]);
+}
+
+/// The app gets its key from the helper it is configured with, not from the
+/// `visdom` that was just run: a helper that is gone gives the app no key,
+/// whatever this repository's key does.
+#[test]
+fn an_app_whose_key_helper_fails_is_not_said_to_be_set_up() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": "/nonexistent/old/visdom",
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--console", server.url, "--project", "p-1"],
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(3), "{err}");
+    assert!(err.contains("CANNOT get an AI Gateway key"), "{err}");
+    assert!(err.contains("/nonexistent/old/visdom"), "{err}");
+    assert!(
+        !err.contains("the app is configured for the AI Gateway project"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&generated_file(&sb).display().to_string()),
+        "{err}"
+    );
     assert_eq!(lines(&opener_log), ["claude://code/new"]);
 }
 

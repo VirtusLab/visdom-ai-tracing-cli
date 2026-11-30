@@ -556,7 +556,7 @@ fn desktop_config(runtime: &tokio::runtime::Runtime, choices: Choices, print: bo
     println!("To load it:");
     println!("{}", desktop_gateway::import_steps(&file));
     let applied = session.desktop.as_ref().map(|facts| &facts.applied);
-    match applied.map(|applied| desktop_gateway::judge(applied, &wanted)) {
+    match applied.map(|applied| desktop_gateway::judge(applied, &wanted, &Platform::current())) {
         Some(State::Matches(_)) => {
             println!("The app already has this configuration applied: nothing to import.")
         }
@@ -1584,7 +1584,23 @@ fn open_desktop_gateway(
         eprintln!("visdom: {why}. To put the whole app on the AI Gateway:");
         eprintln!("{}", desktop_gateway::import_steps(&file));
     };
-    let closing = match desktop_gateway::judge(&applied, &wanted) {
+    let platform = Platform::current();
+    // The key the gateway was just asked with is this repository's, got by
+    // this program. The app gets its own from the helper it is configured
+    // with, which may be another file and another project: that one is run
+    // before the app is said to be set up.
+    let state = desktop_gateway::judge(&applied, &wanted, &platform);
+    let no_key = matches!(state, State::Matches(_) | State::OtherProject { .. })
+        .then(|| visdom_cli::components::desktop::run_applied_helper(&applied, &platform))
+        .flatten()
+        .and_then(Result::err);
+    let closing = match state {
+        State::Matches(_) | State::OtherProject { .. } if no_key.is_some() => {
+            GatewayClosing::NoKey {
+                why: no_key.unwrap_or_default(),
+                file: file.clone(),
+            }
+        }
         State::Matches(_) => GatewayClosing::Configured {
             project: wanted.project_slug.clone(),
             seen: false,

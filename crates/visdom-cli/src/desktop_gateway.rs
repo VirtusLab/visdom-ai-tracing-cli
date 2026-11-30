@@ -370,22 +370,45 @@ fn macos_managed(user: Option<&str>) -> Result<Option<String>, String> {
 /// The policy keys of the app on Windows, as a JSON object of their string
 /// values: the machine's, then the user's.
 fn windows_managed() -> Result<Option<String>, String> {
-    for hive in ["HKLM", "HKCU"] {
-        let key = format!(r"{hive}\SOFTWARE\Policies\Claude");
+    let query = |key: &str| -> Result<String, String> {
         let output = std::process::Command::new("reg")
-            .args(["query", &key])
+            .args(["query", key])
             .output()
             .map_err(|e| format!("reg could not be run: {e}"))?;
-        if !output.status.success() {
-            // No such key.
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(format!("the registry key {key} cannot be read"))
+        }
+    };
+    for hive in ["HKLM", "HKCU"] {
+        // `reg` fails the same way for a key that is not there and for one
+        // that may not be read, and says which only in the system's
+        // language. So the parent is listed: a policy key that is not among
+        // its subkeys is absent; anything else that fails is "cannot tell".
+        let parent = format!(r"{hive}\SOFTWARE\Policies");
+        if !has_subkey(&query(&parent)?, "Claude") {
             continue;
         }
-        let values = registry_values(&String::from_utf8_lossy(&output.stdout));
+        let values = registry_values(&query(&format!(r"{parent}\Claude"))?);
         if !values.is_empty() {
             return Ok(Some(Value::Object(values).to_string()));
         }
     }
     Ok(None)
+}
+
+/// Whether a `reg query` listing of a key names `name` among its subkeys
+/// (lines that are a full key path).
+fn has_subkey(listing: &str, name: &str) -> bool {
+    listing.lines().map(str::trim).any(|line| {
+        line.starts_with("HKEY_")
+            && line
+                .rsplit('\\')
+                .next()
+                .is_some_and(|last| last.eq_ignore_ascii_case(name))
+            && line.matches('\\').count() >= 3
+    })
 }
 
 /// The values `reg query` lists (`    name    REG_SZ    value`). A value
@@ -566,13 +589,7 @@ pub fn applied_helper(applied: &Applied, platform: &Platform) -> Option<(PathBuf
     let Applied::Config { json, .. } = applied else {
         return None;
     };
-    let text = |key: &str| json.get(key).and_then(Value::as_str);
-    let helper = match platform {
-        Platform::WindowsX64 => {
-            text("inferenceCredentialHelperWindows").or_else(|| text("inferenceCredentialHelper"))
-        }
-        _ => text("inferenceCredentialHelper"),
-    }?;
+    let helper = effective_helper(json, platform)?;
     let args: Vec<String> = json
         .get("inferenceCredentialHelperArgs")?
         .as_array()?
@@ -623,13 +640,26 @@ fn is_visdom(helper: &str) -> bool {
     name.strip_suffix(".exe").unwrap_or(&name) == "visdom"
 }
 
-pub fn judge(applied: &Applied, wanted: &Wanted) -> State {
+pub fn judge(applied: &Applied, wanted: &Wanted, platform: &Platform) -> State {
     judge_for(
         applied,
         &wanted.llm_url,
         &wanted.console_url,
         &wanted.project_id,
+        platform,
     )
+}
+
+/// The helper the app runs on `platform`: the Windows one there when it is
+/// set, else the general one. The other platform's field says nothing.
+fn effective_helper<'a>(config: &'a Value, platform: &Platform) -> Option<&'a str> {
+    let text = |key: &str| config.get(key).and_then(Value::as_str);
+    match platform {
+        Platform::WindowsX64 => {
+            text("inferenceCredentialHelperWindows").or_else(|| text("inferenceCredentialHelper"))
+        }
+        _ => text("inferenceCredentialHelper"),
+    }
 }
 
 /// The gateway address an applied configuration names, whatever gateway it
@@ -648,7 +678,13 @@ pub fn gateway_address(applied: &Applied) -> Option<String> {
 }
 
 /// [`judge`] against a gateway and project named by their addresses and id.
-pub fn judge_for(applied: &Applied, llm_url: &str, console_url: &str, project_id: &str) -> State {
+pub fn judge_for(
+    applied: &Applied,
+    llm_url: &str,
+    console_url: &str,
+    project_id: &str,
+    platform: &Platform,
+) -> State {
     let (origin, config) = match applied {
         Applied::None => return State::NotApplied,
         Applied::Unreadable(why) => return State::CannotTell(why.clone()),
@@ -671,13 +707,7 @@ pub fn judge_for(applied: &Applied, llm_url: &str, console_url: &str, project_id
             names: base_url(address),
         };
     }
-    let by_visdom = [
-        "inferenceCredentialHelper",
-        "inferenceCredentialHelperWindows",
-    ]
-    .iter()
-    .filter_map(|key| text(key))
-    .any(is_visdom);
+    let by_visdom = effective_helper(config, platform).is_some_and(is_visdom);
     let args: Option<Vec<&str>> = config
         .get("inferenceCredentialHelperArgs")
         .and_then(Value::as_array)
@@ -937,13 +967,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (sources, _) = library_in(dir.path());
         assert_eq!(applied(&sources), Applied::None);
-        assert_eq!(judge(&applied(&sources), &wanted()), State::NotApplied);
+        assert_eq!(
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
+            State::NotApplied
+        );
         // Nor is an app that never was in third-party mode.
         let never = Sources {
             managed: Managed::None,
             config_library: Some(dir.path().join("absent")),
         };
-        assert_eq!(judge(&applied(&never), &wanted()), State::NotApplied);
+        assert_eq!(
+            judge(&applied(&never), &wanted(), &Platform::Linux),
+            State::NotApplied
+        );
     }
 
     #[test]
@@ -952,7 +988,7 @@ mod tests {
         let (sources, library) = library_in(dir.path());
         apply(&library, "abc", &generated());
         assert_eq!(
-            judge(&applied(&sources), &wanted()),
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
             State::Matches(Origin::Local)
         );
     }
@@ -964,7 +1000,7 @@ mod tests {
         // Saved in the app, perhaps never applied.
         std::fs::write(library.join("only.json"), generated().to_string()).unwrap();
         assert!(matches!(
-            judge(&applied(&sources), &wanted()),
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
             State::CannotTell(_)
         ));
         // A meta file visdom cannot read the selection from, and no
@@ -972,7 +1008,7 @@ mod tests {
         std::fs::remove_file(library.join("only.json")).unwrap();
         std::fs::write(library.join("_meta.json"), r#"{"entries": []}"#).unwrap();
         assert!(matches!(
-            judge(&applied(&sources), &wanted()),
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
             State::CannotTell(_)
         ));
     }
@@ -1032,7 +1068,7 @@ mod tests {
         );
         apply(&library, "abc", &config);
         assert_eq!(
-            judge(&applied(&sources), &wanted()),
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
             State::Matches(Origin::Local)
         );
     }
@@ -1053,7 +1089,7 @@ mod tests {
             ]),
         );
         apply(&library, "abc", &config);
-        let state = judge(&applied(&sources), &wanted());
+        let state = judge(&applied(&sources), &wanted(), &Platform::Linux);
         assert_eq!(
             state,
             State::OtherProject {
@@ -1075,7 +1111,7 @@ mod tests {
         });
         apply(&library, "abc", &config);
         let found = applied(&sources);
-        let state = judge(&found, &wanted());
+        let state = judge(&found, &wanted(), &Platform::Linux);
         assert_eq!(state, State::OtherCredential(Origin::Local));
         assert!(!format!("{found:?}{state:?}").contains("sk-very-secret"));
     }
@@ -1117,7 +1153,7 @@ mod tests {
         ] {
             apply(&library, "abc", &config);
             assert_eq!(
-                judge(&applied(&sources), &wanted()),
+                judge(&applied(&sources), &wanted(), &Platform::Linux),
                 State::OtherCredential(Origin::Local)
             );
         }
@@ -1134,7 +1170,7 @@ mod tests {
                 json: with(generated(), "inferenceCredentialHelper", json!(helper)),
             };
             assert_eq!(
-                judge(&found, &wanted()),
+                judge(&found, &wanted(), &Platform::Linux),
                 State::Matches(Origin::Managed),
                 "{helper}"
             );
@@ -1155,7 +1191,7 @@ mod tests {
                 json!("https://user:pw@elsewhere.example/v1"),
             ),
         );
-        let state = judge(&applied(&sources), &wanted());
+        let state = judge(&applied(&sources), &wanted(), &Platform::Linux);
         assert_eq!(
             state,
             State::OtherEndpoint {
@@ -1166,7 +1202,7 @@ mod tests {
         assert!(!state.on_this_gateway());
         apply(&library, "abc", &json!({"inferenceProvider": "bedrock"}));
         assert_eq!(
-            judge(&applied(&sources), &wanted()),
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
             State::OtherEndpoint {
                 origin: Origin::Local,
                 names: "the provider `bedrock`".into()
@@ -1187,7 +1223,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            judge(&applied(&sources), &wanted()),
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
             State::OtherEndpoint {
                 origin: Origin::Managed,
                 ..
@@ -1196,13 +1232,13 @@ mod tests {
         // A managed file that sets no provider leaves the developer's own.
         std::fs::write(etc.join("managed-settings.json"), "{}").unwrap();
         assert_eq!(
-            judge(&applied(&sources), &wanted()),
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
             State::Matches(Origin::Local)
         );
         // What the platform's tool printed is read the same way.
         sources.managed = Managed::Json(Ok(Some(generated().to_string())));
         assert_eq!(
-            judge(&applied(&sources), &wanted()),
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
             State::Matches(Origin::Managed)
         );
     }
@@ -1213,13 +1249,13 @@ mod tests {
         let (mut sources, library) = library_in(dir.path());
         sources.managed = Managed::Json(Err("plutil could not be run".into()));
         assert_eq!(
-            judge(&applied(&sources), &wanted()),
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
             State::CannotTell("plutil could not be run".into())
         );
         // Also with a local one applied: the organisation's may override it.
         apply(&library, "abc", &generated());
         assert_eq!(
-            judge(&applied(&sources), &wanted()),
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
             State::CannotTell("plutil could not be run".into())
         );
     }
@@ -1233,13 +1269,13 @@ mod tests {
         std::fs::write(library.join("b.json"), generated().to_string()).unwrap();
         std::fs::write(library.join("_meta.json"), r#"{"current": {"x": 1}}"#).unwrap();
         assert!(matches!(
-            judge(&applied(&sources), &wanted()),
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
             State::CannotTell(_)
         ));
         // Not JSON.
         std::fs::write(library.join("_meta.json"), "\u{1}binary").unwrap();
         assert!(matches!(
-            judge(&applied(&sources), &wanted()),
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
             State::CannotTell(_)
         ));
         // The applied file is nested, encrypted, or otherwise not the flat keys.
@@ -1251,16 +1287,74 @@ mod tests {
         ] {
             apply(&library, "a", &json!({}));
             std::fs::write(library.join("a.json"), body).unwrap();
-            let state = judge(&applied(&sources), &wanted());
+            let state = judge(&applied(&sources), &wanted(), &Platform::Linux);
             assert!(matches!(state, State::CannotTell(_)), "{body}: {state:?}");
         }
         // The meta file names a configuration that is not there.
         apply(&library, "gone", &json!({}));
         std::fs::remove_file(library.join("gone.json")).unwrap();
         assert!(matches!(
-            judge(&applied(&sources), &wanted()),
+            judge(&applied(&sources), &wanted(), &Platform::Linux),
             State::CannotTell(_)
         ));
+    }
+
+    #[test]
+    fn the_helper_that_counts_is_the_platforms() {
+        let judged = |config: Value, platform: Platform| {
+            judge(
+                &Applied::Config {
+                    origin: Origin::Managed,
+                    json: config,
+                },
+                &wanted(),
+                &platform,
+            )
+        };
+        // On Windows a corporate Windows helper overrides a general visdom.
+        let corporate = with(
+            generated(),
+            "inferenceCredentialHelperWindows",
+            json!(r"C:\corp\get-key.exe"),
+        );
+        assert_eq!(
+            judged(corporate.clone(), Platform::WindowsX64),
+            State::OtherCredential(Origin::Managed)
+        );
+        assert_eq!(
+            judged(corporate, Platform::MacOs),
+            State::Matches(Origin::Managed)
+        );
+        // Elsewhere the Windows field says nothing.
+        let windows_only = with(
+            with(
+                generated(),
+                "inferenceCredentialHelper",
+                json!("/opt/corp/get-key"),
+            ),
+            "inferenceCredentialHelperWindows",
+            json!(r"C:\tools\visdom.exe"),
+        );
+        assert_eq!(
+            judged(windows_only.clone(), Platform::MacOs),
+            State::OtherCredential(Origin::Managed)
+        );
+        assert_eq!(
+            judged(windows_only, Platform::WindowsX64),
+            State::Matches(Origin::Managed)
+        );
+    }
+
+    #[test]
+    fn a_policy_key_is_absent_only_when_its_parent_does_not_list_it() {
+        let listing = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\r\n\
+                       HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\claude\r\n";
+        assert!(has_subkey(listing, "Claude"));
+        assert!(!has_subkey(
+            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\r\n",
+            "Claude"
+        ));
+        assert!(!has_subkey("    Claude    REG_SZ    x\r\n", "Claude"));
     }
 
     #[test]

@@ -297,13 +297,20 @@ pub enum GatewayClosing {
         file: Option<PathBuf>,
         enforced: bool,
     },
+    /// Configured for this gateway with `visdom` as the key helper, and that
+    /// helper, run as the app runs it, gives no key: why. `file`: what to
+    /// import to give the app a helper that works.
+    NoKey {
+        why: String,
+        file: PathBuf,
+    },
     CannotTell(String),
 }
 
 impl GatewayClosing {
     pub fn exit_code(&self) -> i32 {
         match self {
-            GatewayClosing::NotSetUp { .. } => EXIT_NOT_SET_UP,
+            GatewayClosing::NotSetUp { .. } | GatewayClosing::NoKey { .. } => EXIT_NOT_SET_UP,
             _ => 0,
         }
     }
@@ -353,6 +360,13 @@ pub fn gateway_closing_line(
             } else {
                 ""
             }
+        ),
+        GatewayClosing::NoKey { why, file } => format!(
+            "visdom: opened Claude Desktop, but the app CANNOT get an AI Gateway key: the key \
+             helper it is configured with fails ({why}). Sessions there will not work until \
+             that is fixed: correct it (visdom login), or import {} in the app and relaunch \
+             it.{hooks}",
+            file.display()
         ),
         GatewayClosing::CannotTell(why) => format!(
             "visdom: opened Claude Desktop; visdom could not read the app's configuration \
@@ -747,6 +761,27 @@ mod tests {
             None,
         );
         assert!(broken.contains("NOT traced by hooks: no hooks"), "{broken}");
+    }
+
+    #[test]
+    fn a_helper_that_gives_no_key_is_said_and_is_a_failure() {
+        let closing = GatewayClosing::NoKey {
+            why: "run `visdom login`".into(),
+            file: PathBuf::from("/state/visdom/claude-desktop-gateway.json"),
+        };
+        let line = gateway_closing_line(&closing, &Closing::OpenedTraced, None);
+        for part in [
+            "CANNOT get an AI Gateway key",
+            "run `visdom login`",
+            "/state/visdom/claude-desktop-gateway.json",
+        ] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        assert!(
+            !line.contains("is configured for the AI Gateway project"),
+            "{line}"
+        );
+        assert_eq!(closing.exit_code(), EXIT_NOT_SET_UP);
     }
 
     #[test]

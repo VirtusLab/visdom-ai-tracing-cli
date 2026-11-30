@@ -176,6 +176,7 @@ fn gateway_findings(
         &plan.llm_url,
         &plan.console_url,
         &plan.project.id,
+        &facts.platform,
     );
     let config = match &state {
         State::Matches(origin) => finding(
@@ -296,6 +297,15 @@ pub fn run_key_helper(facts: &DesktopFacts, visdom: &Path, plan: &GatewayPlan) -
         command: command_line(&program.to_string_lossy(), &args),
         result: run_helper(&program, &args),
     }
+}
+
+/// Run the helper the app's applied configuration names, when that is a
+/// `visdom`: `None` when the app has none of visdom's. What a launch asks
+/// before saying the app is set up: the app gets its key from this program
+/// and this project, which need not be the ones of the session.
+pub fn run_applied_helper(applied: &Applied, platform: &Platform) -> Option<Result<(), String>> {
+    desktop_gateway::applied_helper(applied, platform)
+        .map(|(program, args)| run_helper(&program, &args))
 }
 
 fn run_helper(visdom: &Path, args: &[String]) -> Result<(), String> {
