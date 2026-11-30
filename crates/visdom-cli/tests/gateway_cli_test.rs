@@ -944,6 +944,49 @@ fn a_key_helper_that_cannot_renew_fails_without_printing_anything() {
     );
 }
 
+/// What the Claude Desktop app runs as its credential helper: outside any
+/// repository, with next to nothing in the environment. The key, and nothing
+/// else, is what it reads.
+#[test]
+fn the_key_helper_answers_outside_any_repository_with_a_bare_environment() {
+    let server = MockServer::start(&[ISSUE]);
+    let (sb, _log) = sandbox(&server);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let as_the_app = |sb: &Sandbox| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_visdom"))
+            .current_dir(elsewhere.path())
+            .env_clear()
+            .env("HOME", sb.home.path())
+            .env("XDG_CONFIG_HOME", sb.home.path().join(".config"))
+            .env("XDG_STATE_HOME", sb.home.path().join(".local/state"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("CLAUDE_HELPER_CONTEXT", "interactive")
+            .stdin(std::process::Stdio::null())
+            .args(["gateway-key", "--console", &server.url, "--project", "p-1"])
+            .output()
+            .unwrap()
+    };
+    // A new key is issued with the stored login...
+    let output = as_the_app(&sb);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "sk-personal\n");
+    assert_eq!(stderr(&output), "");
+    // ...and the kept one is handed out without asking anybody.
+    let output = as_the_app(&sb);
+    assert_eq!(stdout(&output), "sk-personal\n");
+    assert_eq!(stderr(&output), "");
+    assert_eq!(server.requests().len(), 1);
+
+    // Without a login: nothing on stdout, and one line that says what to do.
+    let anonymous = Sandbox::new();
+    let output = as_the_app(&anonymous);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    let said = stderr(&output);
+    assert!(said.contains("visdom login"), "{said}");
+    assert_eq!(said.trim_end().lines().count(), 1, "{said}");
+}
+
 #[test]
 fn logging_out_forgets_the_kept_keys() {
     let server = MockServer::start(&[ISSUE]);
