@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use tracevault_cli::agent::Agent;
 use tracevault_cli::desktop_evidence::Evidence;
 
+use crate::billing::Billing;
 use crate::finding::{command_line, Finding, Fix, FixAction, Severity};
 use crate::mode::ResolvedMode;
 use crate::surface::{refusal, supports, Platform, Surface};
@@ -44,10 +45,15 @@ fn finding(id: &'static str, severity: Severity, message: impl Into<String>) -> 
     finding
 }
 
-pub fn check(facts: &DesktopFacts, agent: Agent, mode: &ResolvedMode) -> Vec<Finding> {
+pub fn check(
+    facts: &DesktopFacts,
+    agent: Agent,
+    mode: &ResolvedMode,
+    billing: Billing,
+) -> Vec<Finding> {
     let mut findings = Vec::new();
     // The same decision, in the same words, as the launch's refusal.
-    if let Err(why) = supports(Surface::Desktop, agent, mode, &facts.platform) {
+    if let Err(why) = supports(Surface::Desktop, agent, mode, billing, &facts.platform) {
         let text = refusal(&why);
         findings.push(finding(
             "desktop.mode",
@@ -360,7 +366,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let facts = ok_facts(dir.path());
         make_executable(&facts.visdom_exe, false);
-        let found = check(&facts, Agent::ClaudeCode, &hooks_mode());
+        let found = check(&facts, Agent::ClaudeCode, &hooks_mode(), Billing::Project);
         assert_eq!(by_id(&found, "desktop.hook_path").severity, Severity::Error);
     }
 
@@ -374,7 +380,12 @@ mod tests {
     #[test]
     fn a_good_setup_has_nothing_to_attend_to() {
         let dir = tempfile::tempdir().unwrap();
-        let found = check(&ok_facts(dir.path()), Agent::ClaudeCode, &hooks_mode());
+        let found = check(
+            &ok_facts(dir.path()),
+            Agent::ClaudeCode,
+            &hooks_mode(),
+            Billing::Project,
+        );
         for f in &found {
             assert!(matches!(f.severity, Severity::Ok | Severity::Info), "{f:?}");
             assert_eq!(f.component, "desktop");
@@ -403,7 +414,7 @@ mod tests {
             evidence: Err("/x/desktop-evidence.json cannot be read: bad".into()),
             ..ok_facts(dir.path())
         };
-        let found = check(&facts, Agent::ClaudeCode, &hooks_mode());
+        let found = check(&facts, Agent::ClaudeCode, &hooks_mode(), Billing::Project);
         for id in ["desktop.app", "desktop.hook_path", "desktop.evidence"] {
             assert_eq!(by_id(&found, id).severity, Severity::Unknown, "{id}");
         }
@@ -420,7 +431,7 @@ mod tests {
             cli_found: false,
             ..ok_facts(dir.path())
         };
-        let found = check(&facts, Agent::ClaudeCode, &hooks_mode());
+        let found = check(&facts, Agent::ClaudeCode, &hooks_mode(), Billing::Project);
         assert_eq!(by_id(&found, "desktop.app").severity, Severity::Error);
         assert_eq!(by_id(&found, "desktop.cli").severity, Severity::Error);
     }
@@ -436,16 +447,22 @@ mod tests {
                 &ok_facts(dir.path()),
                 Agent::ClaudeCode,
                 &mode(TracingMode::Gateway, reason),
+                Billing::Subscription,
             );
             let f = by_id(&found, "desktop.mode");
             assert_eq!(f.severity, Severity::Error);
             assert_eq!(
                 format!("visdom: {}", f.message),
-                refusal(&Unsupported::GatewayOnDesktop(reason))
+                refusal(&Unsupported::SubscriptionOnDesktop(reason))
             );
         }
         // And nothing of the kind in hooks mode.
-        let found = check(&ok_facts(dir.path()), Agent::ClaudeCode, &hooks_mode());
+        let found = check(
+            &ok_facts(dir.path()),
+            Agent::ClaudeCode,
+            &hooks_mode(),
+            Billing::Project,
+        );
         assert!(found.iter().all(|f| f.id != "desktop.mode"));
     }
 
@@ -456,7 +473,7 @@ mod tests {
             hook_path: Some(vec![PathBuf::from("/usr/bin")]),
             ..ok_facts(dir.path())
         };
-        let found = check(&facts, Agent::ClaudeCode, &hooks_mode());
+        let found = check(&facts, Agent::ClaudeCode, &hooks_mode(), Billing::Project);
         let f = by_id(&found, "desktop.hook_path");
         assert_eq!(f.severity, Severity::Error);
         assert!(f.message.contains(&facts.visdom_exe.display().to_string()));
@@ -483,7 +500,7 @@ mod tests {
                 hook_path: Some(path.to_vec()),
                 ..ok_facts(home.path())
             };
-            let found = check(&facts, Agent::ClaudeCode, &hooks_mode());
+            let found = check(&facts, Agent::ClaudeCode, &hooks_mode(), Billing::Project);
             let fix = by_id(&found, "desktop.hook_path").fix.clone().unwrap();
             assert_eq!(
                 fix.action,
@@ -515,7 +532,7 @@ mod tests {
             platform: Platform::Linux,
             ..ok_facts(dir.path())
         };
-        let found = check(&facts, Agent::ClaudeCode, &hooks_mode());
+        let found = check(&facts, Agent::ClaudeCode, &hooks_mode(), Billing::Project);
         let f = by_id(&found, "desktop.platform");
         assert_eq!(f.severity, Severity::Info);
         assert!(f.message.contains("best effort"));

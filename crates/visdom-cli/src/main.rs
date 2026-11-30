@@ -1215,12 +1215,18 @@ fn desktop_open(
     agent_args: &[String],
 ) -> desktop::DesktopOpen {
     let platform = Platform::current();
-    let args = surface::supports(session.surface, session.ctx.agent, &session.mode, &platform)
-        .and_then(|()| surface::desktop_args(&platform, agent_args))
-        .unwrap_or_else(|why| {
-            eprintln!("{}", surface::refusal(&why));
-            exit(1)
-        });
+    let args = surface::supports(
+        session.surface,
+        session.ctx.agent,
+        &session.mode,
+        launch::session_billing(session),
+        &platform,
+    )
+    .and_then(|()| surface::desktop_args(&platform, session.mode.mode, agent_args))
+    .unwrap_or_else(|why| {
+        eprintln!("{}", surface::refusal(&why));
+        exit(1)
+    });
     let back = format!(
         "use --surface terminal (or {}=terminal)",
         surface::SURFACE_ENV

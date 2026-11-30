@@ -5,6 +5,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use tracevault_cli::agent::Agent;
 
+use crate::billing::Billing;
 use crate::mode::{ModeReason, ResolvedMode, TracingMode, TrafficPolicy};
 
 /// The environment variable that names the developer's choice of surface.
@@ -56,9 +57,6 @@ pub fn resolve_surface(
     }
 }
 
-/// The ticket that adds gateway sessions to the desktop surface.
-pub const GATEWAY_ON_DESKTOP_TICKET: &str = "VIS-1396";
-
 /// The operating system and architecture `visdom` runs on, as far as opening
 /// Claude Desktop cares.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,17 +84,21 @@ impl Platform {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unsupported {
     AgentHasNoDesktop(Agent),
-    GatewayOnDesktop(ModeReason),
+    /// The app reaches a gateway only through its third-party inference
+    /// configuration, which has no claude.ai sign-in: a subscription cannot
+    /// pay there. With who chose gateway mode.
+    SubscriptionOnDesktop(ModeReason),
     Platform(String),
     Arguments(Vec<String>),
 }
 
-/// The one place that says whether `surface` can run this session. Phase B
-/// (VIS-1396) changes this.
+/// The one place that says whether `surface` can run this session. `billing`
+/// is who pays for a gateway session (it says nothing in hooks mode).
 pub fn supports(
     surface: Surface,
     agent: Agent,
     mode: &ResolvedMode,
+    billing: Billing,
     platform: &Platform,
 ) -> Result<(), Unsupported> {
     if surface == Surface::Terminal {
@@ -108,8 +110,8 @@ pub fn supports(
     if let Platform::Other(name) = platform {
         return Err(Unsupported::Platform(name.clone()));
     }
-    if mode.mode == TracingMode::Gateway {
-        return Err(Unsupported::GatewayOnDesktop(mode.reason));
+    if mode.mode == TracingMode::Gateway && billing == Billing::Subscription {
+        return Err(Unsupported::SubscriptionOnDesktop(mode.reason));
     }
     Ok(())
 }
@@ -117,12 +119,20 @@ pub fn supports(
 /// The arguments `claude --desktop` takes on `platform`, or the ones that
 /// cannot be honoured. macOS and Windows take `--continue`/`-c` and a resume
 /// of a session id (`--resume <id>`, `-r <id>`, `--resume=<id>`); Linux opens
-/// a link, which carries no arguments.
-pub fn desktop_args(platform: &Platform, args: &[String]) -> Result<Vec<String>, Unsupported> {
+/// a link, which carries no arguments. So does a gateway session on every
+/// platform: `claude --desktop` is for an app signed in to claude.ai, which
+/// an app on a gateway is not.
+pub fn desktop_args(
+    platform: &Platform,
+    mode: TracingMode,
+    args: &[String],
+) -> Result<Vec<String>, Unsupported> {
+    let by_link = *platform == Platform::Linux || mode == TracingMode::Gateway;
     match platform {
         Platform::Other(name) => Err(Unsupported::Platform(name.clone())),
-        Platform::Linux if args.is_empty() => Ok(Vec::new()),
-        Platform::Linux => Err(Unsupported::Arguments(args.to_vec())),
+        _ if by_link && args.is_empty() => Ok(Vec::new()),
+        _ if by_link => Err(Unsupported::Arguments(args.to_vec())),
+        Platform::Linux => unreachable!("Linux opens by link"),
         Platform::MacOs | Platform::WindowsX64 => {
             let is_id = |value: &str| uuid::Uuid::parse_str(value).is_ok();
             let mut refused = Vec::new();
@@ -167,12 +177,12 @@ pub fn refusal(why: &Unsupported) -> String {
             "visdom: the desktop surface is not supported for {} yet: use --surface terminal",
             agent.label()
         ),
-        Unsupported::GatewayOnDesktop(ModeReason::Policy(TrafficPolicy::Enforced)) => format!(
-            "visdom: the workspace requires the AI Gateway, and gateway sessions in the Claude Desktop app are not supported yet ({GATEWAY_ON_DESKTOP_TICKET}): use --surface terminal"
-        ),
-        Unsupported::GatewayOnDesktop(_) => format!(
-            "visdom: gateway mode was chosen, and gateway sessions in the Claude Desktop app are not supported yet ({GATEWAY_ON_DESKTOP_TICKET}): use --surface terminal, or --mode hooks"
-        ),
+        Unsupported::SubscriptionOnDesktop(ModeReason::Policy(TrafficPolicy::Enforced)) => {
+            "visdom: the workspace requires the AI Gateway, and the Claude Desktop app reaches it only with the project paying (it has no claude.ai sign-in there): use --billing project, or --surface terminal to keep the subscription".to_string()
+        }
+        Unsupported::SubscriptionOnDesktop(_) => {
+            "visdom: the Claude Desktop app reaches the AI Gateway only with the project paying (it has no claude.ai sign-in there): use --billing project, or --surface terminal to keep the subscription, or --mode hooks".to_string()
+        }
         Unsupported::Platform(platform) => format!(
             "visdom: opening Claude Desktop is not supported on {platform}: use --surface terminal"
         ),
@@ -230,7 +240,9 @@ mod tests {
                 ),
             ] {
                 for p in platforms() {
-                    assert_eq!(supports(Surface::Terminal, agent, &m, &p), Ok(()));
+                    for billing in [Billing::Project, Billing::Subscription] {
+                        assert_eq!(supports(Surface::Terminal, agent, &m, billing, &p), Ok(()));
+                    }
                 }
             }
         }
@@ -241,43 +253,103 @@ mod tests {
         let hooks = mode(TracingMode::Hooks, ModeReason::Default);
         for p in [Platform::MacOs, Platform::WindowsX64, Platform::Linux] {
             assert_eq!(
-                supports(Surface::Desktop, Agent::ClaudeCode, &hooks, &p),
+                supports(
+                    Surface::Desktop,
+                    Agent::ClaudeCode,
+                    &hooks,
+                    Billing::Project,
+                    &p
+                ),
                 Ok(())
             );
         }
         assert_eq!(
-            supports(Surface::Desktop, Agent::Codex, &hooks, &Platform::MacOs),
-            Err(Unsupported::AgentHasNoDesktop(Agent::Codex))
-        );
-        let chosen = mode(TracingMode::Gateway, ModeReason::Chosen);
-        assert_eq!(
             supports(
                 Surface::Desktop,
-                Agent::ClaudeCode,
-                &chosen,
+                Agent::Codex,
+                &hooks,
+                Billing::Project,
                 &Platform::MacOs
             ),
-            Err(Unsupported::GatewayOnDesktop(ModeReason::Chosen))
-        );
-        let enforced = ModeReason::Policy(TrafficPolicy::Enforced);
-        assert_eq!(
-            supports(
-                Surface::Desktop,
-                Agent::ClaudeCode,
-                &mode(TracingMode::Gateway, enforced),
-                &Platform::Linux
-            ),
-            Err(Unsupported::GatewayOnDesktop(enforced))
+            Err(Unsupported::AgentHasNoDesktop(Agent::Codex))
         );
         assert_eq!(
             supports(
                 Surface::Desktop,
                 Agent::ClaudeCode,
                 &hooks,
+                Billing::Project,
                 &Platform::Other("freebsd".into())
             ),
             Err(Unsupported::Platform("freebsd".into()))
         );
+    }
+
+    fn gateway_modes() -> [ResolvedMode; 2] {
+        [
+            mode(TracingMode::Gateway, ModeReason::Chosen),
+            mode(
+                TracingMode::Gateway,
+                ModeReason::Policy(TrafficPolicy::Enforced),
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_desktop_takes_the_gateway_when_the_project_pays() {
+        for m in gateway_modes() {
+            for p in [Platform::MacOs, Platform::WindowsX64, Platform::Linux] {
+                assert_eq!(
+                    supports(
+                        Surface::Desktop,
+                        Agent::ClaudeCode,
+                        &m,
+                        Billing::Project,
+                        &p
+                    ),
+                    Ok(())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_subscription_is_refused_on_the_desktop_gateway() {
+        for m in gateway_modes() {
+            assert_eq!(
+                supports(
+                    Surface::Desktop,
+                    Agent::ClaudeCode,
+                    &m,
+                    Billing::Subscription,
+                    &Platform::MacOs
+                ),
+                Err(Unsupported::SubscriptionOnDesktop(m.reason))
+            );
+        }
+        // Who pays says nothing where no gateway is used.
+        assert_eq!(
+            supports(
+                Surface::Desktop,
+                Agent::ClaudeCode,
+                &mode(TracingMode::Hooks, ModeReason::Default),
+                Billing::Subscription,
+                &Platform::MacOs
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn gateway_mode_takes_no_arguments_on_any_platform() {
+        for p in [Platform::MacOs, Platform::WindowsX64, Platform::Linux] {
+            let args = strings(&["--continue"]);
+            assert_eq!(
+                desktop_args(&p, TracingMode::Gateway, &args),
+                Err(Unsupported::Arguments(args))
+            );
+            assert_eq!(desktop_args(&p, TracingMode::Gateway, &[]), Ok(Vec::new()));
+        }
     }
 
     #[test]
@@ -292,7 +364,10 @@ mod tests {
                 vec![resume_eq.as_str()],
             ] {
                 let args = strings(&a);
-                assert_eq!(desktop_args(&p, &args), Ok(args.clone()));
+                assert_eq!(
+                    desktop_args(&p, TracingMode::Hooks, &args),
+                    Ok(args.clone())
+                );
             }
         }
     }
@@ -302,7 +377,7 @@ mod tests {
         for a in [vec!["--resume"], vec!["--resume", "my session"], vec!["-r"]] {
             let args = strings(&a);
             assert_eq!(
-                desktop_args(&Platform::MacOs, &args),
+                desktop_args(&Platform::MacOs, TracingMode::Hooks, &args),
                 Err(Unsupported::Arguments(args))
             );
         }
@@ -312,12 +387,12 @@ mod tests {
     fn every_other_argument_is_refused_by_name() {
         let args = strings(&["--model", "x", "fix the bug"]);
         assert_eq!(
-            desktop_args(&Platform::WindowsX64, &args),
+            desktop_args(&Platform::WindowsX64, TracingMode::Hooks, &args),
             Err(Unsupported::Arguments(args))
         );
         let mixed = strings(&["--continue", "--model", "x"]);
         assert_eq!(
-            desktop_args(&Platform::MacOs, &mixed),
+            desktop_args(&Platform::MacOs, TracingMode::Hooks, &mixed),
             Err(Unsupported::Arguments(strings(&["--model", "x"])))
         );
     }
@@ -326,17 +401,20 @@ mod tests {
     fn linux_takes_no_arguments() {
         let args = strings(&["--continue"]);
         assert_eq!(
-            desktop_args(&Platform::Linux, &args),
+            desktop_args(&Platform::Linux, TracingMode::Hooks, &args),
             Err(Unsupported::Arguments(args))
         );
-        assert_eq!(desktop_args(&Platform::Linux, &[]), Ok(Vec::new()));
+        assert_eq!(
+            desktop_args(&Platform::Linux, TracingMode::Hooks, &[]),
+            Ok(Vec::new())
+        );
     }
 
     #[test]
     fn each_refusal_names_the_way_out() {
         let gateway = [
-            Unsupported::GatewayOnDesktop(ModeReason::Chosen),
-            Unsupported::GatewayOnDesktop(ModeReason::Policy(TrafficPolicy::Enforced)),
+            Unsupported::SubscriptionOnDesktop(ModeReason::Chosen),
+            Unsupported::SubscriptionOnDesktop(ModeReason::Policy(TrafficPolicy::Enforced)),
         ];
         let others = [
             Unsupported::AgentHasNoDesktop(Agent::Codex),
@@ -349,7 +427,9 @@ mod tests {
             assert!(text.contains("--surface terminal"), "{text}");
         }
         for why in &gateway {
-            assert!(refusal(why).contains("VIS-1396"));
+            let text = refusal(why);
+            assert!(text.contains("--billing project"), "{text}");
+            assert!(!text.contains("VIS-1396"), "{text}");
         }
         assert_eq!(
             refusal(&others[0]),
@@ -360,6 +440,7 @@ mod tests {
             "visdom: these arguments cannot be given to the Claude Desktop app: --model x. They go to the terminal agent: use --surface terminal"
         );
         assert!(refusal(&gateway[1]).contains("requires the AI Gateway"));
+        assert!(!refusal(&gateway[1]).contains("--mode hooks"));
         assert!(refusal(&gateway[0]).contains("--mode hooks"));
     }
 

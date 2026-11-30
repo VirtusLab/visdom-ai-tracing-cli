@@ -582,6 +582,7 @@ impl Session {
                 facts,
                 self.ctx.agent,
                 &self.mode,
+                crate::launch::session_billing(self),
             ));
         }
         findings.extend(bazaar::check(
