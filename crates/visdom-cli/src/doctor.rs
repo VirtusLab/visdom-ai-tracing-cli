@@ -566,12 +566,19 @@ impl Session {
     /// Tracing, then the mode and the gateway, then bazaar.
     pub fn collect(&self) -> Vec<Finding> {
         let mut findings = tracing::check(&self.ctx);
-        findings.extend(gateway_checks::check(
-            &self.mode,
-            &self.policy,
-            self.gateway.as_ref(),
-            self.ctx.agent,
-        ));
+        findings.extend(
+            gateway_checks::check(
+                &self.mode,
+                &self.policy,
+                self.gateway.as_ref(),
+                self.ctx.agent,
+            )
+            .into_iter()
+            .map(|finding| match self.surface {
+                Surface::Desktop => for_the_desktop(finding),
+                Surface::Terminal => finding,
+            }),
+        );
         findings.extend(gateway_checks::billing_finding(
             &self.billing,
             &self.billing_use,
@@ -645,6 +652,21 @@ pub fn hook_instructions(env: &Environment) -> Option<String> {
         bazaar: bazaar::registered_name(bazaar_url.as_deref(), adapter.as_ref(), &workdir),
         gateway: false,
     })
+}
+
+/// The mode finding, for the desktop surface. In the terminal `visdom` sends
+/// the agent through the gateway itself, so the mode says where sessions go.
+/// The Claude app goes where its own configuration says: there the mode is
+/// what is asked for, and the desktop findings say what the app is set to.
+fn for_the_desktop(mut finding: Finding) -> Finding {
+    if finding.id == "gateway.mode" {
+        finding.message = finding.message.replace(
+            "sessions go through the AI Gateway",
+            "sessions are to go through the AI Gateway — in the Claude app that depends on the \
+             app's own configuration, reported under Desktop",
+        );
+    }
+    finding
 }
 
 /// What the desktop surface is checked against on this machine, `claude`

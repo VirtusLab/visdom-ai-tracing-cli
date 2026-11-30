@@ -2814,6 +2814,17 @@ fn an_app_set_to_another_project_is_opened_with_a_warning() {
         assert!(err.contains(part), "{part}: {err}");
     }
     assert_eq!(lines(&opener_log), ["claude://code/new"]);
+    // The app uses its own project's key: none was asked for this
+    // repository's project, and no file to import was written.
+    let issued: Vec<String> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.route == "POST /api/me/keys")
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(issued.len(), 1, "{issued:?}");
+    assert!(issued[0].contains("p-other"), "{issued:?}");
+    assert!(!generated_file(&sb).exists());
 }
 
 /// The app gets its key from the helper it is configured with, not from the
@@ -3024,6 +3035,23 @@ fn doctor_reports_the_apps_configuration_and_the_key_helper() {
             by_id("desktop.gateway_helper"),
         )
     };
+    // The mode is what is asked for; on the desktop it is not said to be
+    // where sessions go.
+    let text = stdout(
+        &sb.visdom(sb.repo.path())
+            .env("PATH", &path)
+            .args(["doctor", "--surface", "desktop", "--mode", "gateway"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        !text.contains("sessions go through the AI Gateway"),
+        "{text}"
+    );
+    assert!(
+        text.contains("sessions are to go through the AI Gateway"),
+        "{text}"
+    );
     let (config, helper) = doctor();
     assert_eq!(config["severity"], "error", "{config}");
     assert!(

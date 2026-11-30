@@ -1546,6 +1546,44 @@ fn open_desktop_gateway(
 ) -> ! {
     let enforced = session.mode.reason == ModeReason::Policy(TrafficPolicy::Enforced);
     let traced = desktop::closing_for(&session.collect());
+    // An app that is on this gateway for another project, with a key helper
+    // that works, needs nothing of this repository's project: no key of it
+    // is asked for (it may not be issuable, and the app would not use it).
+    if let (Some(Ok(plan)), Some(facts)) = (&session.gateway, &session.desktop) {
+        let platform = Platform::current();
+        let state = desktop_gateway::judge_for(
+            &facts.applied,
+            &plan.llm_url,
+            &plan.console_url,
+            &plan.project.id,
+            &platform,
+        );
+        let helper = visdom_cli::components::desktop::run_applied_helper(&facts.applied, &platform);
+        if let (State::OtherProject { project_id, .. }, Some(Ok(()))) = (state, helper) {
+            eprintln!(
+                "{}",
+                desktop::other_project_warning(&project_id, &plan.project.slug)
+            );
+            let choose = open.choose_folder.clone();
+            if let Err(why) = desktop::spawn_detached(open.command) {
+                not_opened(&why);
+            }
+            let _ = tracevault_cli::desktop_evidence::record_opened(
+                &session.config_root,
+                &session.ctx.workdir.start_dir,
+                now(),
+            );
+            let closing = GatewayClosing::Configured {
+                project: project_id,
+                seen: false,
+            };
+            eprintln!(
+                "{}",
+                desktop::gateway_closing_line(&closing, &traced, choose.as_deref())
+            );
+            exit(0)
+        }
+    }
     let (wanted, notes) = desktop_wanted(session, runtime).unwrap_or_else(|why| {
         // A gateway that could not be planned was already reported with the
         // findings; say here only what was not.
