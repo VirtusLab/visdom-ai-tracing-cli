@@ -2634,3 +2634,385 @@ fn exited(child: &mut std::process::Child) -> std::process::ExitStatus {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
+
+/// A sandbox for a gateway session in the Claude Desktop app: logged in to
+/// `server`, the app installed, a stand-in for the terminal CLI and a
+/// stand-in link opener. Returns the `PATH` to run with and the opener's log.
+fn desktop_gateway_sandbox(
+    server: &MockServer,
+) -> (Sandbox, std::ffi::OsString, std::path::PathBuf) {
+    let (sb, _log) = sandbox(server);
+    sb.fake_app();
+    let (opener_dir, opener_log) = sb.fake_opener(0);
+    let mut dirs = vec![opener_dir];
+    dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    (sb, std::env::join_paths(dirs).unwrap(), opener_log)
+}
+
+fn desktop_gateway_server(policy_name: &str) -> MockServer {
+    let settings = policy(policy_name);
+    MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        ONE_PROJECT,
+        ISSUE,
+        MODELS,
+    ])
+}
+
+fn generated_file(sb: &Sandbox) -> std::path::PathBuf {
+    sb.home
+        .path()
+        .join(".local/state/visdom/claude-desktop-gateway.json")
+}
+
+/// Put `config` where the app keeps the configuration it has applied.
+fn apply_in_the_app(sb: &Sandbox, config: &serde_json::Value) {
+    let library = sb.home.path().join(".config/Claude-3p/configLibrary");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(library.join("cfg-1.json"), config.to_string()).unwrap();
+    std::fs::write(
+        library.join("_meta.json"),
+        serde_json::json!({ "appliedId": "cfg-1" }).to_string(),
+    )
+    .unwrap();
+}
+
+fn desktop_gateway_launch(
+    sb: &Sandbox,
+    path: &std::ffi::OsStr,
+    more: &[&str],
+) -> std::process::Output {
+    sb.visdom(sb.repo.path())
+        .env("PATH", path)
+        .args(["--surface", "desktop", "--mode", "gateway"])
+        .args(more)
+        .output()
+        .unwrap()
+}
+
+/// The first launch: the app is not on the gateway, and nothing says it is.
+/// The file to import is written (without a key), the steps are printed, the
+/// app is opened so they can be done, and the exit code says "not yet".
+#[test]
+fn a_desktop_gateway_launch_writes_the_configuration_and_says_the_app_is_not_set_up() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(3), "{err}");
+
+    let file = generated_file(&sb);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(config["inferenceProvider"], "gateway");
+    assert_eq!(config["inferenceGatewayBaseUrl"], server.url.as_str());
+    assert_eq!(
+        config["inferenceCredentialHelperArgs"],
+        serde_json::json!(["gateway-key", "--console", server.url, "--project", "p-1"])
+    );
+    assert_eq!(config["inferenceCredentialHelperTtlSec"], 300);
+    assert_eq!(
+        config["inferenceModels"],
+        serde_json::json!(["claude-sonnet", "gpt-general"])
+    );
+    let helper = config["inferenceCredentialHelper"].as_str().unwrap();
+    assert!(Path::new(helper).is_absolute(), "{helper}");
+    assert!(!text.contains("sk-personal"), "no key in the file: {text}");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    for part in [
+        "Enable Developer Mode",
+        "Import configuration…",
+        "Relaunch now",
+        "the app is NOT on the AI Gateway yet",
+        "Choose this folder in the app:",
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    assert!(err.contains(&file.display().to_string()), "{err}");
+    assert!(!err.contains("sk-personal"), "{err}");
+    assert!(!err.contains("requires the gateway"), "{err}");
+    assert_eq!(lines(&opener_log), ["claude://code/new"]);
+}
+
+#[test]
+fn where_the_workspace_requires_the_gateway_the_line_says_what_happens_until_the_import() {
+    let server = desktop_gateway_server("enforced");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    let output = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .args(["--surface", "desktop"])
+        .output()
+        .unwrap();
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(3), "{err}");
+    assert!(err.contains("The workspace requires the gateway"), "{err}");
+    assert!(err.contains("go directly to Anthropic"), "{err}");
+}
+
+/// Once the developer has imported the file, the launch says what the app is
+/// configured for: no more, since no session was seen using it.
+#[test]
+fn a_desktop_gateway_launch_into_an_app_that_is_set_up_says_so() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    assert_eq!(
+        desktop_gateway_launch(&sb, &path, &[]).status.code(),
+        Some(3)
+    );
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(generated_file(&sb)).unwrap()).unwrap();
+    apply_in_the_app(&sb, &config);
+
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains(
+            "opened Claude Desktop; the app is configured for the AI Gateway project \"alpha\"."
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("went through"), "{err}");
+    assert!(!err.contains("Import configuration"), "{err}");
+    assert_eq!(lines(&opener_log).len(), 2);
+}
+
+/// The app has one project for every folder. In a repository of another one
+/// the launch says so, clearly, and opens the app all the same.
+#[test]
+fn an_app_set_to_another_project_is_opened_with_a_warning() {
+    let server = desktop_gateway_server("enforced");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": "/usr/local/bin/visdom",
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--console", server.url, "--project", "p-other"],
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    for part in [
+        "warning: the Claude app is set to AI Gateway project \"p-other\"; this repository \
+         belongs to \"alpha\".",
+        "are billed and recorded under \"p-other\"",
+        "still traced to this repository by the hooks",
+        "To move the whole app to \"alpha\": visdom desktop config",
+        "the app is configured for the AI Gateway project \"p-other\"",
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    assert_eq!(lines(&opener_log), ["claude://code/new"]);
+}
+
+#[test]
+fn an_app_on_another_endpoint_is_not_on_the_gateway() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": "https://elsewhere.example",
+            "inferenceGatewayApiKey": "sk-static-secret",
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(3), "{err}");
+    assert!(
+        err.contains("configured for https://elsewhere.example"),
+        "{err}"
+    );
+    assert!(err.contains("NOT on the AI Gateway yet"), "{err}");
+    assert!(!err.contains("sk-static-secret"), "{err}");
+}
+
+/// A gateway session is opened by the app's link, which carries no
+/// arguments: said before anything is asked of the gateway or written.
+#[test]
+fn a_desktop_gateway_launch_takes_no_arguments() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    let output = desktop_gateway_launch(&sb, &path, &["--", "--continue"]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("--continue"), "{err}");
+    assert!(err.contains("--surface terminal"), "{err}");
+    assert!(!generated_file(&sb).exists());
+    assert!(lines(&opener_log).is_empty());
+    assert_eq!(count(&server, "POST /api/me/keys"), 0);
+}
+
+/// A gateway that cannot be used stops the launch: a desktop session never
+/// falls back to hooks behind the developer's back.
+#[test]
+fn a_gateway_that_cannot_be_used_opens_nothing() {
+    let settings = policy("per_agent");
+    let server = MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        NO_PROJECT,
+    ]);
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("Claude Desktop was not opened"), "{err}");
+    assert!(err.contains("--mode hooks"), "{err}");
+    assert!(lines(&opener_log).is_empty());
+    assert!(!generated_file(&sb).exists());
+}
+
+#[test]
+fn desktop_config_writes_or_prints_the_file_and_reset_removes_it() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    let run = |args: &[&str]| {
+        sb.visdom(sb.repo.path())
+            .env("PATH", &path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // For an administrator: the JSON and nothing else, and no file.
+    let printed = run(&["desktop", "config", "--print"]);
+    assert_eq!(printed.status.code(), Some(0), "{}", stderr(&printed));
+    let config: serde_json::Value = serde_json::from_str(&stdout(&printed)).unwrap();
+    assert_eq!(config["inferenceProvider"], "gateway");
+    assert!(config.get("inferenceGatewayApiKey").is_none());
+    assert!(!stdout(&printed).contains("sk-personal"));
+    assert!(!generated_file(&sb).exists());
+
+    let written = run(&["desktop", "config"]);
+    assert_eq!(written.status.code(), Some(0), "{}", stderr(&written));
+    let said = stdout(&written);
+    assert!(generated_file(&sb).exists());
+    for part in [
+        "\"alpha\"",
+        "Import configuration…",
+        "It holds no key",
+        "visdom desktop reset",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(
+        said.contains(&generated_file(&sb).display().to_string()),
+        "{said}"
+    );
+    // The app is not opened by either.
+    assert!(lines(&opener_log).is_empty());
+
+    // The way back leaves the app's own files alone.
+    apply_in_the_app(&sb, &config);
+    let reset = run(&["desktop", "reset"]);
+    assert_eq!(reset.status.code(), Some(0), "{}", stderr(&reset));
+    assert!(
+        stdout(&reset).contains("Anthropic sign-in"),
+        "{}",
+        stdout(&reset)
+    );
+    assert!(!generated_file(&sb).exists());
+    assert!(sb
+        .home
+        .path()
+        .join(".config/Claude-3p/configLibrary/cfg-1.json")
+        .exists());
+    // And once more, with nothing to remove.
+    assert_eq!(run(&["desktop", "reset"]).status.code(), Some(0));
+}
+
+#[test]
+fn desktop_config_refuses_a_subscription() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    let output = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .args(["--billing", "subscription", "desktop", "config"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("--billing project"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!generated_file(&sb).exists());
+}
+
+/// `doctor` keeps the facts apart: what the app is configured for, and
+/// whether the key helper answers the way the app runs it.
+#[test]
+fn doctor_reports_the_apps_configuration_and_the_key_helper() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    let doctor = || {
+        let output = sb
+            .visdom(sb.repo.path())
+            .env("PATH", &path)
+            .args([
+                "doctor",
+                "--surface",
+                "desktop",
+                "--mode",
+                "gateway",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let text = stdout(&output);
+        assert!(!text.contains("sk-personal"), "{text}");
+        let found: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let by_id = |id: &str| {
+            found
+                .as_array()
+                .or_else(|| found["findings"].as_array())
+                .unwrap()
+                .iter()
+                .find(|f| f["id"] == id)
+                .unwrap_or_else(|| panic!("no {id} in {text}"))
+                .clone()
+        };
+        (
+            by_id("desktop.gateway_config"),
+            by_id("desktop.gateway_helper"),
+        )
+    };
+    let (config, helper) = doctor();
+    assert_eq!(config["severity"], "error", "{config}");
+    assert!(
+        config["message"]
+            .as_str()
+            .unwrap()
+            .contains("visdom desktop config"),
+        "{config}"
+    );
+    assert_eq!(helper["severity"], "ok", "{helper}");
+
+    let written = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .args(["desktop", "config", "--print"])
+        .output()
+        .unwrap();
+    apply_in_the_app(&sb, &serde_json::from_str(&stdout(&written)).unwrap());
+    let (config, _) = doctor();
+    assert_eq!(config["severity"], "ok", "{config}");
+    assert!(
+        config["message"].as_str().unwrap().contains("\"alpha\""),
+        "{config}"
+    );
+}

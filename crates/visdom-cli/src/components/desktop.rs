@@ -8,8 +8,10 @@ use tracevault_cli::agent::Agent;
 use tracevault_cli::desktop_evidence::Evidence;
 
 use crate::billing::Billing;
+use crate::components::gateway::GatewayPlan;
+use crate::desktop_gateway::{self, Applied, Origin, State};
 use crate::finding::{command_line, Finding, Fix, FixAction, Severity};
-use crate::mode::ResolvedMode;
+use crate::mode::{ModeReason, ResolvedMode, TracingMode, TrafficPolicy};
 use crate::surface::{refusal, supports, Platform, Surface};
 
 const COMPONENT: &str = "desktop";
@@ -37,6 +39,11 @@ pub struct DesktopFacts {
     pub bundled_version: Option<String>,
     /// What is recorded of opening the app and of traced desktop sessions.
     pub evidence: Result<Evidence, String>,
+    /// The inference configuration the app has applied.
+    pub applied: Applied,
+    /// Whether the key helper answers when run the way the app runs it:
+    /// `None` until somebody tried ([`run_key_helper`]). Never the key.
+    pub gateway_helper: Option<Result<(), String>>,
 }
 
 fn finding(id: &'static str, severity: Severity, message: impl Into<String>) -> Finding {
@@ -50,6 +57,7 @@ pub fn check(
     agent: Agent,
     mode: &ResolvedMode,
     billing: Billing,
+    gateway: Option<&Result<GatewayPlan, String>>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     // The same decision, in the same words, as the launch's refusal.
@@ -113,7 +121,163 @@ pub fn check(
         ));
     }
     findings.push(evidence(&facts.evidence));
+    findings.extend(gateway_findings(facts, mode, gateway));
     findings
+}
+
+/// Where the app stands with the AI Gateway. Facts that are never inferred
+/// from one another: what the app is configured for, and whether the key
+/// helper answers. (What a session was seen to use is not established yet.)
+/// A gateway that could not be planned is the gateway component's to report.
+fn gateway_findings(
+    facts: &DesktopFacts,
+    mode: &ResolvedMode,
+    gateway: Option<&Result<GatewayPlan, String>>,
+) -> Vec<Finding> {
+    const CONFIG: &str = "desktop.gateway_config";
+    const SET_UP: &str = "run `visdom desktop config` and import the file it writes in the app";
+    if mode.mode != TracingMode::Gateway {
+        // Worth knowing: the developer's calls go to a gateway although this
+        // session's mode does not ask for one.
+        return desktop_gateway::gateway_address(&facts.applied)
+            .map(|address| {
+                finding(
+                    CONFIG,
+                    Severity::Info,
+                    format!(
+                        "the Claude app is configured for a gateway ({address}) although the \
+                         tracing mode is hooks: its model calls go there"
+                    ),
+                )
+            })
+            .into_iter()
+            .collect();
+    }
+    let Some(Ok(plan)) = gateway else {
+        return Vec::new();
+    };
+    let enforced = mode.reason == ModeReason::Policy(TrafficPolicy::Enforced);
+    let project = &plan.project.slug;
+    let state = desktop_gateway::judge_for(
+        &facts.applied,
+        &plan.llm_url,
+        &plan.console_url,
+        &plan.project.id,
+    );
+    let config = match &state {
+        State::Matches(origin) => finding(
+            CONFIG,
+            Severity::Ok,
+            format!(
+                "the Claude app is configured for the AI Gateway project \"{project}\" ({} \
+                 configuration)",
+                origin.name()
+            ),
+        ),
+        State::OtherProject { project_id, .. } => finding(
+            CONFIG,
+            Severity::Warn,
+            format!(
+                "the Claude app is set to another AI Gateway project (id {project_id}) than this \
+                 repository's (\"{project}\", id {}): model calls from the app, in every folder, \
+                 are billed and recorded under that one. The app has one configuration for all \
+                 folders; to move the whole app to \"{project}\", {SET_UP}",
+                plan.project.id
+            ),
+        ),
+        State::OtherCredential(origin) => finding(
+            CONFIG,
+            Severity::Info,
+            format!(
+                "the Claude app is configured for this AI Gateway with a credential that is not \
+                 visdom's ({} configuration): visdom cannot say whose key or which project pays",
+                origin.name()
+            ),
+        ),
+        State::OtherEndpoint {
+            origin: Origin::Managed,
+            names,
+        } => finding(
+            CONFIG,
+            Severity::Error,
+            format!(
+                "the Claude app is set by your organisation to {names}, not to this AI Gateway: \
+                 sessions in the app do not go through it. Only the organisation can change \
+                 that; use --surface terminal"
+            ),
+        ),
+        State::OtherEndpoint { names, .. } => finding(
+            CONFIG,
+            Severity::Error,
+            format!(
+                "the Claude app is configured for {names}, not for this AI Gateway: sessions in \
+                 the app do not go through it. To change that, {SET_UP}"
+            ),
+        ),
+        State::NotApplied => finding(
+            CONFIG,
+            Severity::Error,
+            format!(
+                "the Claude app is not configured for the AI Gateway: sessions in the app go \
+                 directly to Anthropic{}. To set it up, {SET_UP}",
+                if enforced {
+                    ", which the workspace does not allow"
+                } else {
+                    ""
+                }
+            ),
+        ),
+        State::CannotTell(why) => finding(
+            CONFIG,
+            Severity::Unknown,
+            format!("visdom cannot tell whether the Claude app is on the AI Gateway: {why}"),
+        ),
+    };
+    let mut findings = vec![config];
+    if let Some(helper) = &facts.gateway_helper {
+        const HELPER: &str = "desktop.gateway_helper";
+        findings.push(match helper {
+            Ok(()) => finding(
+                HELPER,
+                Severity::Ok,
+                "the key helper answers the way the Claude app runs it (outside any repository)",
+            ),
+            Err(why) => finding(
+                HELPER,
+                Severity::Error,
+                format!(
+                    "the key helper the Claude app runs fails, so the app gets no AI Gateway \
+                     key: {why}"
+                ),
+            ),
+        });
+    }
+    findings
+}
+
+/// Run the key helper as the app runs it: this `visdom`, outside any
+/// repository, asked for the key of `plan`'s project. The key is read and
+/// dropped; only whether one came is kept.
+pub fn run_key_helper(visdom: &Path, plan: &GatewayPlan) -> Result<(), String> {
+    let output = std::process::Command::new(visdom)
+        .args(desktop_gateway::helper_args(
+            &plan.console_url,
+            &plan.project.id,
+        ))
+        .current_dir(std::env::temp_dir())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("{} could not be run: {e}", visdom.display()))?;
+    if output.status.success() && !output.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&output.stderr);
+    let said = said.lines().next().unwrap_or("").trim();
+    Err(if said.is_empty() {
+        format!("it printed no key ({})", output.status)
+    } else {
+        said.strip_prefix("visdom: ").unwrap_or(said).to_string()
+    })
 }
 
 /// Hooks are installed as `visdom trace …`, by bare name: a desktop session
@@ -346,6 +510,8 @@ mod tests {
             hook_path: Some(vec![PathBuf::from("/usr/bin"), dir.to_path_buf()]),
             bundled_version: Some("2.1.330".into()),
             evidence: Ok(Evidence::default()),
+            applied: Applied::None,
+            gateway_helper: None,
         }
     }
 
@@ -366,7 +532,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let facts = ok_facts(dir.path());
         make_executable(&facts.visdom_exe, false);
-        let found = check(&facts, Agent::ClaudeCode, &hooks_mode(), Billing::Project);
+        let found = check(
+            &facts,
+            Agent::ClaudeCode,
+            &hooks_mode(),
+            Billing::Project,
+            None,
+        );
         assert_eq!(by_id(&found, "desktop.hook_path").severity, Severity::Error);
     }
 
@@ -385,6 +557,7 @@ mod tests {
             Agent::ClaudeCode,
             &hooks_mode(),
             Billing::Project,
+            None,
         );
         for f in &found {
             assert!(matches!(f.severity, Severity::Ok | Severity::Info), "{f:?}");
@@ -414,7 +587,13 @@ mod tests {
             evidence: Err("/x/desktop-evidence.json cannot be read: bad".into()),
             ..ok_facts(dir.path())
         };
-        let found = check(&facts, Agent::ClaudeCode, &hooks_mode(), Billing::Project);
+        let found = check(
+            &facts,
+            Agent::ClaudeCode,
+            &hooks_mode(),
+            Billing::Project,
+            None,
+        );
         for id in ["desktop.app", "desktop.hook_path", "desktop.evidence"] {
             assert_eq!(by_id(&found, id).severity, Severity::Unknown, "{id}");
         }
@@ -431,7 +610,13 @@ mod tests {
             cli_found: false,
             ..ok_facts(dir.path())
         };
-        let found = check(&facts, Agent::ClaudeCode, &hooks_mode(), Billing::Project);
+        let found = check(
+            &facts,
+            Agent::ClaudeCode,
+            &hooks_mode(),
+            Billing::Project,
+            None,
+        );
         assert_eq!(by_id(&found, "desktop.app").severity, Severity::Error);
         assert_eq!(by_id(&found, "desktop.cli").severity, Severity::Error);
     }
@@ -448,6 +633,7 @@ mod tests {
                 Agent::ClaudeCode,
                 &mode(TracingMode::Gateway, reason),
                 Billing::Subscription,
+                None,
             );
             let f = by_id(&found, "desktop.mode");
             assert_eq!(f.severity, Severity::Error);
@@ -462,6 +648,7 @@ mod tests {
             Agent::ClaudeCode,
             &hooks_mode(),
             Billing::Project,
+            None,
         );
         assert!(found.iter().all(|f| f.id != "desktop.mode"));
     }
@@ -473,7 +660,13 @@ mod tests {
             hook_path: Some(vec![PathBuf::from("/usr/bin")]),
             ..ok_facts(dir.path())
         };
-        let found = check(&facts, Agent::ClaudeCode, &hooks_mode(), Billing::Project);
+        let found = check(
+            &facts,
+            Agent::ClaudeCode,
+            &hooks_mode(),
+            Billing::Project,
+            None,
+        );
         let f = by_id(&found, "desktop.hook_path");
         assert_eq!(f.severity, Severity::Error);
         assert!(f.message.contains(&facts.visdom_exe.display().to_string()));
@@ -500,7 +693,13 @@ mod tests {
                 hook_path: Some(path.to_vec()),
                 ..ok_facts(home.path())
             };
-            let found = check(&facts, Agent::ClaudeCode, &hooks_mode(), Billing::Project);
+            let found = check(
+                &facts,
+                Agent::ClaudeCode,
+                &hooks_mode(),
+                Billing::Project,
+                None,
+            );
             let fix = by_id(&found, "desktop.hook_path").fix.clone().unwrap();
             assert_eq!(
                 fix.action,
@@ -532,7 +731,13 @@ mod tests {
             platform: Platform::Linux,
             ..ok_facts(dir.path())
         };
-        let found = check(&facts, Agent::ClaudeCode, &hooks_mode(), Billing::Project);
+        let found = check(
+            &facts,
+            Agent::ClaudeCode,
+            &hooks_mode(),
+            Billing::Project,
+            None,
+        );
         let f = by_id(&found, "desktop.platform");
         assert_eq!(f.severity, Severity::Info);
         assert!(f.message.contains("best effort"));
@@ -571,5 +776,193 @@ mod tests {
         let path = login_shell_path("/bin/sh").expect("sh answers");
         assert!(!path.is_empty());
         assert_eq!(login_shell_path("/nonexistent/shell"), None);
+    }
+
+    fn plan() -> GatewayPlan {
+        GatewayPlan {
+            console_url: "https://console.example".into(),
+            llm_url: "https://llm.example/v1".into(),
+            project: crate::gateway::OpenProject {
+                id: "p-1".into(),
+                slug: "payments".into(),
+                name: "Payments".into(),
+                models: None,
+            },
+            subscription_traffic: crate::gateway::SubscriptionTraffic::Allowed,
+        }
+    }
+
+    fn applied_config(config: serde_json::Value) -> Applied {
+        Applied::Config {
+            origin: Origin::Local,
+            json: config,
+        }
+    }
+
+    fn generated(project: &str) -> serde_json::Value {
+        serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": "https://llm.example",
+            "inferenceCredentialHelper": "/usr/local/bin/visdom",
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--console", "https://console.example", "--project", project],
+        })
+    }
+
+    fn gateway_config(applied: Applied, reason: ModeReason) -> Finding {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = DesktopFacts {
+            applied,
+            ..ok_facts(dir.path())
+        };
+        let found = check(
+            &facts,
+            Agent::ClaudeCode,
+            &mode(TracingMode::Gateway, reason),
+            Billing::Project,
+            Some(&Ok(plan())),
+        );
+        by_id(&found, "desktop.gateway_config").clone()
+    }
+
+    #[test]
+    fn an_app_set_up_for_this_project_is_fine() {
+        let f = gateway_config(applied_config(generated("p-1")), ModeReason::Chosen);
+        assert_eq!(f.severity, Severity::Ok);
+        assert!(f.message.contains("\"payments\""), "{}", f.message);
+    }
+
+    #[test]
+    fn another_project_is_a_warning_also_when_the_gateway_is_required() {
+        for reason in [
+            ModeReason::Chosen,
+            ModeReason::Policy(TrafficPolicy::Enforced),
+        ] {
+            let f = gateway_config(applied_config(generated("p-2")), reason);
+            assert_eq!(f.severity, Severity::Warn);
+            for part in [
+                "p-2",
+                "p-1",
+                "payments",
+                "billed and recorded",
+                "visdom desktop config",
+            ] {
+                assert!(f.message.contains(part), "{part}: {}", f.message);
+            }
+        }
+    }
+
+    #[test]
+    fn an_app_that_is_not_set_up_is_an_error_with_the_way_out() {
+        let f = gateway_config(Applied::None, ModeReason::Chosen);
+        assert_eq!(f.severity, Severity::Error);
+        assert!(f.message.contains("visdom desktop config"), "{}", f.message);
+        assert!(!f.message.contains("does not allow"), "{}", f.message);
+        let enforced = gateway_config(Applied::None, ModeReason::Policy(TrafficPolicy::Enforced));
+        assert!(
+            enforced
+                .message
+                .contains("which the workspace does not allow"),
+            "{}",
+            enforced.message
+        );
+        // Nothing here is a fix `visdom` can apply by itself: the import is
+        // the developer's, in the app.
+        assert!(f.fix.is_none() && enforced.fix.is_none());
+    }
+
+    #[test]
+    fn another_endpoint_is_an_error_and_a_managed_one_has_no_way_out_in_the_app() {
+        let elsewhere = serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": "https://elsewhere.example"
+        });
+        let local = gateway_config(applied_config(elsewhere.clone()), ModeReason::Chosen);
+        assert_eq!(local.severity, Severity::Error);
+        assert!(local.message.contains("https://elsewhere.example"));
+        assert!(local.message.contains("visdom desktop config"));
+        let managed = gateway_config(
+            Applied::Config {
+                origin: Origin::Managed,
+                json: elsewhere,
+            },
+            ModeReason::Chosen,
+        );
+        assert_eq!(managed.severity, Severity::Error);
+        assert!(managed.message.contains("your organisation"));
+        assert!(!managed.message.contains("visdom desktop config"));
+        assert!(managed.message.contains("--surface terminal"));
+    }
+
+    #[test]
+    fn a_foreign_credential_is_information_and_an_unknown_store_is_unknown() {
+        let static_key = serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": "https://llm.example",
+            "inferenceGatewayApiKey": "sk-very-secret"
+        });
+        let f = gateway_config(applied_config(static_key), ModeReason::Chosen);
+        assert_eq!(f.severity, Severity::Info);
+        assert!(!f.message.contains("sk-very-secret"));
+        let f = gateway_config(
+            Applied::Unreadable("/x/_meta.json cannot be read".into()),
+            ModeReason::Chosen,
+        );
+        assert_eq!(f.severity, Severity::Unknown);
+        assert!(f.message.contains("/x/_meta.json cannot be read"));
+    }
+
+    #[test]
+    fn the_key_helper_is_reported_only_once_it_was_tried() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = mode(TracingMode::Gateway, ModeReason::Chosen);
+        let run = |helper: Option<Result<(), String>>| {
+            let facts = DesktopFacts {
+                gateway_helper: helper,
+                ..ok_facts(dir.path())
+            };
+            check(
+                &facts,
+                Agent::ClaudeCode,
+                &gateway,
+                Billing::Project,
+                Some(&Ok(plan())),
+            )
+        };
+        assert!(run(None).iter().all(|f| f.id != "desktop.gateway_helper"));
+        let ok = run(Some(Ok(())));
+        assert_eq!(by_id(&ok, "desktop.gateway_helper").severity, Severity::Ok);
+        let failed = run(Some(Err("run `visdom login`".into())));
+        let f = by_id(&failed, "desktop.gateway_helper");
+        assert_eq!(f.severity, Severity::Error);
+        assert!(f.message.contains("visdom login"), "{}", f.message);
+    }
+
+    #[test]
+    fn in_hooks_mode_an_app_on_a_gateway_is_only_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = DesktopFacts {
+            applied: applied_config(generated("p-1")),
+            ..ok_facts(dir.path())
+        };
+        let found = check(
+            &facts,
+            Agent::ClaudeCode,
+            &hooks_mode(),
+            Billing::Project,
+            None,
+        );
+        let f = by_id(&found, "desktop.gateway_config");
+        assert_eq!(f.severity, Severity::Info);
+        assert!(f.message.contains("https://llm.example"), "{}", f.message);
+        // And nothing when the app is not on one.
+        let found = check(
+            &ok_facts(dir.path()),
+            Agent::ClaudeCode,
+            &hooks_mode(),
+            Billing::Project,
+            None,
+        );
+        assert!(found.iter().all(|f| f.id != "desktop.gateway_config"));
     }
 }

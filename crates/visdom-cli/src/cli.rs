@@ -57,6 +57,24 @@ pub struct VisdomCli {
     pub agent_args: Vec<String>,
 }
 
+/// `visdom desktop`.
+#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopCommand {
+    /// Write the app's AI Gateway configuration for this project and say how
+    /// to import it. The whole app then uses the gateway, in every folder:
+    /// no claude.ai sign-in, and the project pays. The file holds no key.
+    Config {
+        /// Print the configuration instead of writing the file (for an
+        /// administrator who distributes it).
+        #[arg(long)]
+        print: bool,
+    },
+    /// Say how to take the app back to the claude.ai sign-in, and remove the
+    /// file `visdom desktop config` wrote. The app's own files are not
+    /// touched.
+    Reset,
+}
+
 /// What `doctor --surface` takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum SurfaceChoice {
@@ -120,6 +138,12 @@ pub enum VisdomCommand {
         /// subscription key (Claude Code on your claude.ai login).
         #[arg(long, value_enum, default_value_t = Billing::Project)]
         billing: Billing,
+    },
+    /// Set the Claude Desktop app up for the AI Gateway, or take it back to
+    /// the claude.ai sign-in.
+    Desktop {
+        #[command(subcommand)]
+        command: DesktopCommand,
     },
     /// Print shell commands that send an agent started without `visdom`
     /// through the AI Gateway: `source <(visdom env)`. The key is not in the
@@ -328,5 +352,25 @@ mod tests {
             }
             _ => panic!("expected init"),
         }
+    }
+
+    #[test]
+    fn desktop_config_and_reset_parse() {
+        let command = |args: &[&str]| match parse(args).command {
+            Some(VisdomCommand::Desktop { command }) => command,
+            _ => panic!("expected desktop"),
+        };
+        assert_eq!(
+            command(&["visdom", "desktop", "config"]),
+            DesktopCommand::Config { print: false }
+        );
+        assert_eq!(
+            command(&["visdom", "desktop", "config", "--print"]),
+            DesktopCommand::Config { print: true }
+        );
+        assert_eq!(
+            command(&["visdom", "desktop", "reset"]),
+            DesktopCommand::Reset
+        );
     }
 }

@@ -53,20 +53,35 @@ pub struct DesktopOpen {
     pub choose_folder: Option<PathBuf>,
 }
 
+/// The program that opens a link on `platform`, with the arguments that go
+/// before the link.
+fn link_opener(platform: &Platform) -> (&'static str, &'static [&'static str]) {
+    match platform {
+        Platform::MacOs => ("open", &[]),
+        // `start` is the shell's; its first quoted argument is a window title.
+        Platform::WindowsX64 => ("cmd", &["/C", "start", ""]),
+        _ => ("xdg-open", &[]),
+    }
+}
+
 /// The command that opens the app on `start_dir`. `claude` is the terminal
 /// CLI, `args` what [`crate::surface::desktop_args`] let through, and
-/// `env_names` the variables set now, for the cleaning.
+/// `env_names` the variables set now, for the cleaning. `by_link` opens the
+/// app by its link on every platform: `claude --desktop` is for an app
+/// signed in to claude.ai, which an app on a gateway is not.
 pub fn open_command(
     platform: &Platform,
     claude: &str,
     start_dir: &Path,
     args: &[String],
     env_names: &[String],
+    by_link: bool,
 ) -> DesktopOpen {
     let mut open = match platform {
-        Platform::Linux => {
-            let mut command = Command::new("xdg-open");
-            command.arg(link_for(start_dir, None));
+        _ if by_link || *platform == Platform::Linux => {
+            let (program, before) = link_opener(platform);
+            let mut command = Command::new(program);
+            command.args(before).arg(link_for(start_dir, None));
             DesktopOpen {
                 command,
                 detached: true,
@@ -245,6 +260,8 @@ pub fn closing_for(findings: &[Finding]) -> Closing {
     let why: Vec<String> = findings
         .iter()
         .filter(|f| f.severity == Severity::Error && matches!(f.component, "tracing" | "desktop"))
+        // Whether the app is on the gateway is said by its own line.
+        .filter(|f| !f.id.starts_with(GATEWAY_FINDINGS))
         .map(|f| f.message.clone())
         .collect();
     if why.is_empty() {
@@ -252,6 +269,119 @@ pub fn closing_for(findings: &[Finding]) -> Closing {
     } else {
         Closing::OpenedNotTraced(why)
     }
+}
+
+/// The ids of the findings about the app's gateway configuration.
+pub const GATEWAY_FINDINGS: &str = "desktop.gateway_";
+
+/// The exit code of a launch that opened the app while it is not on the
+/// gateway yet: not a refusal (1), not a setting to correct (2).
+pub const EXIT_NOT_SET_UP: i32 = 3;
+
+/// Where an opened app stands with the AI Gateway. Only what was read from
+/// the app's configuration or seen in a session is said: "configured" is not
+/// "went through".
+#[derive(Debug, PartialEq, Eq)]
+pub enum GatewayClosing {
+    /// Configured for this gateway with `visdom` as the key helper, for this
+    /// project (named). `seen`: the last desktop session was seen using it.
+    Configured {
+        project: String,
+        seen: bool,
+    },
+    /// Configured for this gateway with a credential that is not visdom's.
+    OtherCredential,
+    /// Not on this gateway. `file`: what to import; `None` when the
+    /// organisation set the app to something else.
+    NotSetUp {
+        file: Option<PathBuf>,
+        enforced: bool,
+    },
+    CannotTell(String),
+}
+
+impl GatewayClosing {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            GatewayClosing::NotSetUp { .. } => EXIT_NOT_SET_UP,
+            _ => 0,
+        }
+    }
+}
+
+/// The last line `visdom` prints after opening the app for a gateway
+/// session. `traced` is what the hooks are left as.
+pub fn gateway_closing_line(
+    gateway: &GatewayClosing,
+    traced: &Closing,
+    choose_folder: Option<&Path>,
+) -> String {
+    let hooks = match traced {
+        Closing::OpenedNotTraced(why) => format!(
+            " Sessions there are NOT traced by hooks: {}. Run visdom doctor --surface desktop.",
+            why.join("; ")
+        ),
+        _ => " Sessions there are traced by hooks.".to_string(),
+    };
+    let mut line = match gateway {
+        GatewayClosing::Configured { project, seen } => format!(
+            "visdom: opened Claude Desktop; the app is configured for the AI Gateway project \
+             \"{project}\".{}{hooks}",
+            if *seen {
+                " The last desktop session went through it."
+            } else {
+                ""
+            }
+        ),
+        GatewayClosing::OtherCredential => format!(
+            "visdom: opened Claude Desktop; the app is configured for the AI Gateway with a \
+             credential that is not visdom's, so visdom cannot say whose key or which project \
+             pays.{hooks}"
+        ),
+        GatewayClosing::NotSetUp { file, enforced } => format!(
+            "visdom: opened Claude Desktop, but the app is NOT on the AI Gateway yet: {}.{}{hooks}",
+            match file {
+                Some(file) => format!(
+                    "import {} in the app (the steps are above), then relaunch it",
+                    file.display()
+                ),
+                None => "its configuration is set by your organisation".to_string(),
+            },
+            if *enforced {
+                " The workspace requires the gateway: until then sessions in the app go \
+                 directly to Anthropic."
+            } else {
+                ""
+            }
+        ),
+        GatewayClosing::CannotTell(why) => format!(
+            "visdom: opened Claude Desktop; visdom could not read the app's configuration \
+             ({why}), so it cannot say whether the app is on the AI Gateway. Run visdom doctor \
+             --surface desktop.{hooks}"
+        ),
+    };
+    if let Some(folder) = choose_folder {
+        line.push_str(&format!(
+            " Choose this folder in the app: {}",
+            folder.display()
+        ));
+    }
+    line
+}
+
+/// What a launch says when the app is set to another AI Gateway project than
+/// the repository's. The app has one configuration, read when it starts, and
+/// one key for every folder: it cannot follow the repository.
+pub fn other_project_warning(app_project: &str, repo_project: &str) -> String {
+    format!(
+        "visdom: warning: the Claude app is set to AI Gateway project \"{app_project}\"; this \
+         repository belongs to \"{repo_project}\".\n  \
+         Model calls from the app, in every folder including this one, are billed and recorded \
+         under \"{app_project}\".\n  \
+         The session itself is still traced to this repository by the hooks.\n  \
+         To move the whole app to \"{repo_project}\": visdom desktop config, then import the \
+         file in the app and relaunch."
+    )
 }
 
 /// How long a detached opener is given to fail. One that is still running
@@ -326,6 +456,7 @@ mod tests {
                 Path::new("/r"),
                 &["--continue".into()],
                 &[],
+                false,
             );
             assert_eq!(o.command.get_program(), "claude");
             assert_eq!(args_of(&o.command), ["--desktop", "--continue"]);
@@ -336,7 +467,7 @@ mod tests {
 
     #[test]
     fn linux_opens_the_link_detached_and_names_the_folder() {
-        let o = open_command(&Platform::Linux, "claude", Path::new("/r"), &[], &[]);
+        let o = open_command(&Platform::Linux, "claude", Path::new("/r"), &[], &[], false);
         assert_eq!(o.command.get_program(), "xdg-open");
         assert_eq!(args_of(&o.command), [CODE_NEW_LINK]);
         assert!(o.detached && !o.needs_terminal);
@@ -364,7 +495,7 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         for platform in [Platform::MacOs, Platform::WindowsX64, Platform::Linux] {
-            let o = open_command(&platform, "claude", Path::new("/r"), &[], &present);
+            let o = open_command(&platform, "claude", Path::new("/r"), &[], &present, false);
             let gone = removed(&o.command);
             for name in [
                 "VISDOM_SESSION_ID",
@@ -491,5 +622,179 @@ mod tests {
             Some(exe.clone())
         );
         assert_eq!(find_program("/nonexistent/tool", Some(&path)), None);
+    }
+
+    #[test]
+    fn a_gateway_session_opens_the_app_by_its_link_on_every_platform() {
+        let present = vec!["VISDOM_GATEWAY_SESSION".to_string()];
+        for (platform, program, before) in [
+            (Platform::MacOs, "open", vec![]),
+            (Platform::WindowsX64, "cmd", vec!["/C", "start", ""]),
+            (Platform::Linux, "xdg-open", vec![]),
+        ] {
+            let o = open_command(&platform, "claude", Path::new("/r"), &[], &present, true);
+            assert_eq!(o.command.get_program(), program);
+            let mut expected: Vec<String> = before.iter().map(|a| a.to_string()).collect();
+            expected.push(CODE_NEW_LINK.to_string());
+            assert_eq!(args_of(&o.command), expected);
+            assert!(o.detached && !o.needs_terminal);
+            assert_eq!(o.choose_folder.as_deref(), Some(Path::new("/r")));
+            // Nothing of the calling shell's session reaches the app.
+            let gone = removed(&o.command);
+            assert!(
+                gone.contains(&"VISDOM_GATEWAY_SESSION".to_string()),
+                "{gone:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_gateway_lines_say_what_was_read_and_nothing_more() {
+        let traced = Closing::OpenedTraced;
+        assert_eq!(
+            gateway_closing_line(
+                &GatewayClosing::Configured {
+                    project: "payments".into(),
+                    seen: false
+                },
+                &traced,
+                Some(Path::new("/r"))
+            ),
+            "visdom: opened Claude Desktop; the app is configured for the AI Gateway project \
+             \"payments\". Sessions there are traced by hooks. Choose this folder in the app: /r"
+        );
+        let seen = gateway_closing_line(
+            &GatewayClosing::Configured {
+                project: "payments".into(),
+                seen: true,
+            },
+            &traced,
+            None,
+        );
+        assert!(
+            seen.contains("The last desktop session went through it."),
+            "{seen}"
+        );
+        let file = PathBuf::from("/state/visdom/claude-desktop-gateway.json");
+        let not_set_up = gateway_closing_line(
+            &GatewayClosing::NotSetUp {
+                file: Some(file.clone()),
+                enforced: true,
+            },
+            &traced,
+            None,
+        );
+        assert!(
+            not_set_up.contains("NOT on the AI Gateway yet"),
+            "{not_set_up}"
+        );
+        assert!(not_set_up.contains("/state/visdom/claude-desktop-gateway.json"));
+        assert!(
+            not_set_up.contains("go directly to Anthropic"),
+            "{not_set_up}"
+        );
+        let chosen = gateway_closing_line(
+            &GatewayClosing::NotSetUp {
+                file: Some(file),
+                enforced: false,
+            },
+            &traced,
+            None,
+        );
+        assert!(!chosen.contains("requires the gateway"), "{chosen}");
+        let managed = gateway_closing_line(
+            &GatewayClosing::NotSetUp {
+                file: None,
+                enforced: false,
+            },
+            &traced,
+            None,
+        );
+        assert!(managed.contains("set by your organisation"), "{managed}");
+        let cannot = gateway_closing_line(
+            &GatewayClosing::CannotTell("x cannot be read".into()),
+            &traced,
+            None,
+        );
+        assert!(cannot.contains("x cannot be read"), "{cannot}");
+        assert!(
+            cannot.contains("visdom doctor --surface desktop"),
+            "{cannot}"
+        );
+        // Only a session that was seen is said to have gone through.
+        for unseen in [
+            GatewayClosing::Configured {
+                project: "p".into(),
+                seen: false,
+            },
+            GatewayClosing::OtherCredential,
+            GatewayClosing::CannotTell("why".into()),
+            GatewayClosing::NotSetUp {
+                file: None,
+                enforced: true,
+            },
+        ] {
+            let line = gateway_closing_line(&unseen, &traced, None);
+            assert!(
+                !line.contains("went through") && !line.contains("goes through"),
+                "{line}"
+            );
+        }
+        // Hooks that do not work are said in the same line.
+        let broken = gateway_closing_line(
+            &GatewayClosing::OtherCredential,
+            &Closing::OpenedNotTraced(vec!["no hooks".into()]),
+            None,
+        );
+        assert!(broken.contains("NOT traced by hooks: no hooks"), "{broken}");
+    }
+
+    #[test]
+    fn only_an_app_that_is_not_set_up_is_a_failure() {
+        assert_eq!(
+            GatewayClosing::NotSetUp {
+                file: None,
+                enforced: false
+            }
+            .exit_code(),
+            EXIT_NOT_SET_UP
+        );
+        for fine in [
+            GatewayClosing::Configured {
+                project: "p".into(),
+                seen: false,
+            },
+            GatewayClosing::OtherCredential,
+            GatewayClosing::CannotTell("why".into()),
+        ] {
+            assert_eq!(fine.exit_code(), 0);
+        }
+    }
+
+    #[test]
+    fn the_warning_names_both_projects_where_the_cost_goes_and_the_way_out() {
+        let text = other_project_warning("billing", "payments");
+        assert_eq!(
+            text,
+            "visdom: warning: the Claude app is set to AI Gateway project \"billing\"; this \
+             repository belongs to \"payments\".\n  \
+             Model calls from the app, in every folder including this one, are billed and \
+             recorded under \"billing\".\n  \
+             The session itself is still traced to this repository by the hooks.\n  \
+             To move the whole app to \"payments\": visdom desktop config, then import the file \
+             in the app and relaunch."
+        );
+    }
+
+    #[test]
+    fn a_gateway_finding_does_not_make_the_hooks_untraced() {
+        let mut finding = Finding::new("desktop", "desktop.gateway_config", Severity::Error, "x");
+        finding.surface = None;
+        assert_eq!(closing_for(&[finding]), Closing::OpenedTraced);
+        let hooks = Finding::new("desktop", "desktop.hook_path", Severity::Error, "y");
+        assert_eq!(
+            closing_for(&[hooks]),
+            Closing::OpenedNotTraced(vec!["y".into()])
+        );
     }
 }

@@ -122,6 +122,11 @@ impl Sandbox {
             // Nor is the machine's Claude Desktop: none unless a test puts
             // one there ([`Sandbox::fake_app`]).
             .env("VISDOM_CLAUDE_DESKTOP_APP", self.fake_app_path())
+            // Nor is the machine's managed Claude Desktop configuration.
+            .env(
+                "VISDOM_CLAUDE_DESKTOP_MANAGED",
+                self.home.path().join("claude-desktop-managed.json"),
+            )
             .env("XDG_DATA_HOME", self.home.path().join(".local/share"))
             .stdin(Stdio::null());
         for name in [

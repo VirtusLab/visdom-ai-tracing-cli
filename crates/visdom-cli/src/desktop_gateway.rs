@@ -279,40 +279,65 @@ const LIBRARY_META: &str = "_meta.json";
 const LINUX_MANAGED: &str = "/etc/claude-desktop/managed-settings.json";
 const MACOS_DOMAIN: &str = "com.anthropic.claudefordesktop";
 
+/// Names a file to read as the managed configuration instead of the
+/// platform's own place (tests; an administrator trying a file out).
+pub const MANAGED_ENV: &str = "VISDOM_CLAUDE_DESKTOP_MANAGED";
+
 /// Where to look on this machine. On macOS and Windows the managed
 /// configuration is asked of the platform's own tool here.
 pub fn sources(platform: &Platform, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Sources {
+    match env(MANAGED_ENV).filter(|file| !file.trim().is_empty()) {
+        Some(file) => Sources {
+            managed: Managed::File(PathBuf::from(file)),
+            // Not asked of the platform's tool: the file stands in for it.
+            ..sources_of(&Platform::Other(String::new()), home, env)
+        }
+        .with_library_of(platform, home, env),
+        None => sources_of(platform, home, env),
+    }
+}
+
+impl Sources {
+    fn with_library_of(
+        mut self,
+        platform: &Platform,
+        home: &Path,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Sources {
+        self.config_library = library_dir(platform, home, env);
+        self
+    }
+}
+
+/// The app's own store of third-party configurations on `platform`.
+fn library_dir(
+    platform: &Platform,
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
     let set = |name: &str| {
         env(name)
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
     };
-    match platform {
-        Platform::Linux => Sources {
-            managed: Managed::File(PathBuf::from(LINUX_MANAGED)),
-            config_library: Some(
-                set("XDG_CONFIG_HOME")
-                    .unwrap_or_else(|| home.join(".config"))
-                    .join(APP_DATA)
-                    .join(LIBRARY),
-            ),
+    let data = match platform {
+        Platform::Linux => set("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")),
+        Platform::MacOs => home.join("Library/Application Support"),
+        Platform::WindowsX64 => set("APPDATA")?,
+        Platform::Other(_) => return None,
+    };
+    Some(data.join(APP_DATA).join(LIBRARY))
+}
+
+fn sources_of(platform: &Platform, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Sources {
+    Sources {
+        managed: match platform {
+            Platform::Linux => Managed::File(PathBuf::from(LINUX_MANAGED)),
+            Platform::MacOs => Managed::Json(macos_managed(env("USER").as_deref())),
+            Platform::WindowsX64 => Managed::Json(windows_managed()),
+            Platform::Other(_) => Managed::None,
         },
-        Platform::MacOs => Sources {
-            managed: Managed::Json(macos_managed(env("USER").as_deref())),
-            config_library: Some(
-                home.join("Library/Application Support")
-                    .join(APP_DATA)
-                    .join(LIBRARY),
-            ),
-        },
-        Platform::WindowsX64 => Sources {
-            managed: Managed::Json(windows_managed()),
-            config_library: set("APPDATA").map(|dir| dir.join(APP_DATA).join(LIBRARY)),
-        },
-        Platform::Other(_) => Sources {
-            managed: Managed::None,
-            config_library: None,
-        },
+        config_library: library_dir(platform, home, env),
     }
 }
 
@@ -573,6 +598,31 @@ fn is_visdom(helper: &str) -> bool {
 }
 
 pub fn judge(applied: &Applied, wanted: &Wanted) -> State {
+    judge_for(
+        applied,
+        &wanted.llm_url,
+        &wanted.console_url,
+        &wanted.project_id,
+    )
+}
+
+/// The gateway address an applied configuration names, whatever gateway it
+/// is: for saying that the app is on one while the mode is hooks.
+pub fn gateway_address(applied: &Applied) -> Option<String> {
+    match applied {
+        Applied::Config { json, .. }
+            if json.get(PROVIDER_KEY).and_then(Value::as_str) == Some("gateway") =>
+        {
+            json.get("inferenceGatewayBaseUrl")
+                .and_then(Value::as_str)
+                .map(base_url)
+        }
+        _ => None,
+    }
+}
+
+/// [`judge`] against a gateway and project named by their addresses and id.
+pub fn judge_for(applied: &Applied, llm_url: &str, console_url: &str, project_id: &str) -> State {
     let (origin, config) = match applied {
         Applied::None => return State::NotApplied,
         Applied::Unreadable(why) => return State::CannotTell(why.clone()),
@@ -589,7 +639,7 @@ pub fn judge(applied: &Applied, wanted: &Wanted) -> State {
     let Some(address) = text("inferenceGatewayBaseUrl") else {
         return State::CannotTell("the applied configuration names no gateway address".to_string());
     };
-    if base_url(address) != base_url(&wanted.llm_url) {
+    if base_url(address) != base_url(llm_url) {
         return State::OtherEndpoint {
             origin,
             names: base_url(address),
@@ -608,9 +658,9 @@ pub fn judge(applied: &Applied, wanted: &Wanted) -> State {
         .and_then(|args| args.iter().map(Value::as_str).collect());
     match (by_visdom, args.as_deref()) {
         (true, Some([HELPER_COMMAND, "--console", console, "--project", project]))
-            if base_url(console) == base_url(&wanted.console_url) =>
+            if base_url(console) == base_url(console_url) =>
         {
-            if *project == wanted.project_id {
+            if *project == project_id {
                 State::Matches(origin)
             } else {
                 State::OtherProject {
@@ -1160,5 +1210,37 @@ mod tests {
             values["inferenceCredentialHelperArgs"],
             json!(["gateway-key"])
         );
+    }
+
+    #[test]
+    fn the_places_looked_in_follow_the_platform_and_the_override() {
+        let none = |_: &str| None;
+        let home = Path::new("/home/dev");
+        let linux = sources(&Platform::Linux, home, &none);
+        assert_eq!(
+            linux.managed,
+            Managed::File("/etc/claude-desktop/managed-settings.json".into())
+        );
+        assert_eq!(
+            linux.config_library,
+            Some("/home/dev/.config/Claude-3p/configLibrary".into())
+        );
+        let xdg = |name: &str| (name == "XDG_CONFIG_HOME").then(|| "/x".to_string());
+        assert_eq!(
+            sources(&Platform::Linux, home, &xdg).config_library,
+            Some("/x/Claude-3p/configLibrary".into())
+        );
+        let named = |name: &str| (name == MANAGED_ENV).then(|| "/tmp/managed.json".to_string());
+        for platform in [Platform::Linux, Platform::MacOs] {
+            let found = sources(&platform, home, &named);
+            assert_eq!(found.managed, Managed::File("/tmp/managed.json".into()));
+            assert!(found.config_library.is_some());
+        }
+        assert_eq!(
+            sources(&Platform::MacOs, home, &named).config_library,
+            Some("/home/dev/Library/Application Support/Claude-3p/configLibrary".into())
+        );
+        let other = sources(&Platform::Other("freebsd".into()), home, &none);
+        assert_eq!((other.managed, other.config_library), (Managed::None, None));
     }
 }

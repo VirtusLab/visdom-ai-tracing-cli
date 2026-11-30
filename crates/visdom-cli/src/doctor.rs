@@ -583,6 +583,7 @@ impl Session {
                 self.ctx.agent,
                 &self.mode,
                 crate::launch::session_billing(self),
+                self.gateway.as_ref(),
             ));
         }
         findings.extend(bazaar::check(
@@ -672,6 +673,10 @@ fn desktop_facts(env: &Environment, claude: &str) -> DesktopFacts {
         hook_path,
         bundled_version: bundled_version(&env.config_root),
         evidence: tracevault_cli::desktop_evidence::load(&env.config_root),
+        applied: crate::desktop_gateway::applied(&crate::desktop_gateway::sources(
+            &platform, &env.home, &read,
+        )),
+        gateway_helper: None,
         platform,
     }
 }
