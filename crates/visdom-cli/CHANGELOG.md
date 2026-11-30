@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/visdom-v1.2.0...visdom-v1.3.0) - 2026-11-30
+
+### Added
+
+- *(visdom)* init asks where the agent opens; document the desktop surface
+- sessions not started by visdom are told about Visdom's tools by the session-start hook
+- *(visdom)* doctor verifies a desktop setup and shows whether a desktop session was traced
+- *(visdom)* open Claude Desktop instead of the terminal agent
+- *(visdom)* what the desktop surface supports, and how it refuses the rest
+- *(visdom)* the surface setting (terminal or desktop)
+
+### Fixed
+
+- *(visdom)* desktop checks after review
+
+### Other
+
+- desktop surface verified on Linux with the built binary; the opener drops two more session variables
+
 ## [1.2.0](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/visdom-v1.1.1...visdom-v1.2.0) - 2026-11-27
 
 ### Added

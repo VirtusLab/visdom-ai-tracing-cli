@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.10](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.9...v0.29.10) - 2026-11-30
+
+### Added
+
+- sessions not started by visdom are told about Visdom's tools by the session-start hook
+- *(visdom)* doctor verifies a desktop setup and shows whether a desktop session was traced
+
+### Fixed
+
+- *(visdom)* desktop checks after review
+
 ## [0.29.9](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.8...v0.29.9) - 2026-11-27
 
 ### Other
