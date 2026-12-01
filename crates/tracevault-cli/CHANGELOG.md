@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.13](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.12...v0.29.13) - 2026-12-01
+
+### Added
+
+- *(auth)* add the auth token command
+- *(auth)* resolve and render the token for other programs
+- *(auth)* report the expiry of a handed-out bearer token
+
+### Other
+
+- *(auth)* pin visdom auth token at the process level
+
 ## [0.29.12](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.11...v0.29.12) - 2026-12-01
 
 ### Added
