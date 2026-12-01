@@ -629,7 +629,9 @@ pub fn applied_helper(applied: &Applied, platform: &Platform) -> Option<(PathBuf
         .iter()
         .map(|arg| arg.as_str().map(String::from))
         .collect::<Option<_>>()?;
-    (is_visdom(helper) && args.first().map(String::as_str) == Some(HELPER_COMMAND))
+    // Options of `visdom` itself may stand before the command
+    // (`visdom --billing project gateway-key …`): it is still this helper.
+    (is_visdom(helper) && args.iter().any(|arg| arg == HELPER_COMMAND))
         .then(|| (PathBuf::from(helper), args))
 }
 
@@ -816,13 +818,23 @@ pub fn judge_for(
 mod tests {
     use super::*;
 
+    /// An absolute path of `visdom` on the machine the tests run on: a path
+    /// without a drive is not absolute on Windows.
+    fn visdom_path() -> PathBuf {
+        PathBuf::from(if cfg!(windows) {
+            r"C:\tools\visdom.exe"
+        } else {
+            "/usr/local/bin/visdom"
+        })
+    }
+
     fn wanted() -> Wanted {
         Wanted {
             llm_url: "https://llm.example/v1/".into(),
             console_url: "https://console.example".into(),
             project_id: "p-1".into(),
             project_slug: "payments".into(),
-            visdom: PathBuf::from("/usr/local/bin/visdom"),
+            visdom: visdom_path(),
             models: vec!["b".into(), "a".into()],
         }
     }
@@ -839,7 +851,7 @@ mod tests {
             json!({
                 "inferenceProvider": "gateway",
                 "inferenceGatewayBaseUrl": "https://llm.example",
-                "inferenceCredentialHelper": "/usr/local/bin/visdom",
+                "inferenceCredentialHelper": visdom_path().to_string_lossy(),
                 "inferenceCredentialHelperArgs":
                     ["gateway-key", "--console", "https://console.example", "--project", "p-1"],
                 "inferenceCredentialHelperTtlSec": 300,
@@ -850,14 +862,7 @@ mod tests {
 
     #[test]
     fn windows_also_names_the_helper_for_windows() {
-        let w = Wanted {
-            visdom: if cfg!(windows) {
-                PathBuf::from(r"C:\tools\visdom.exe")
-            } else {
-                PathBuf::from("/usr/local/bin/visdom")
-            },
-            ..wanted()
-        };
+        let w = wanted();
         let config = config_json(&w, &Platform::WindowsX64).unwrap();
         assert_eq!(
             config["inferenceCredentialHelperWindows"],
@@ -1108,8 +1113,16 @@ mod tests {
             )
         };
         let (program, args) = found(generated()).unwrap();
-        assert_eq!(program, PathBuf::from("/usr/local/bin/visdom"));
+        assert_eq!(program, visdom_path());
         assert_eq!(args, helper_args("https://console.example", "p-1"));
+        // Options of visdom's own before the command are still its helper.
+        let (_, args) = found(with(
+            generated(),
+            "inferenceCredentialHelperArgs",
+            json!(["--billing", "project", "gateway-key", "--project", "p-1"]),
+        ))
+        .unwrap();
+        assert_eq!(args[0], "--billing");
         assert_eq!(
             found(with(
                 generated(),

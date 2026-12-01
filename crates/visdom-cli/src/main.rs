@@ -1827,7 +1827,7 @@ fn check_and_launch(
     let env = Environment::current();
     let mut session = choices.gather(&env, &runtime);
     // What the desktop cannot do is said before anything is changed.
-    let desktop =
+    let mut desktop =
         (session.surface == Surface::Desktop).then(|| desktop_open(&session, &env, agent_args));
     check_subscription(&mut session, &runtime, false, agent_args);
     let findings = session.collect();
@@ -1835,6 +1835,11 @@ fn check_and_launch(
     let policy = policy_for(false, yes, false, stdin_is_tty());
     if fix(&findings, policy, &mut RealExecutor::new(false, policy)).applied {
         session = choices.gather(&env, &runtime);
+        // A fix may have changed what the session is (a login that shows a
+        // policy requiring the gateway): the app is opened as that session
+        // is, not as the one before the fixes was.
+        desktop =
+            (session.surface == Surface::Desktop).then(|| desktop_open(&session, &env, agent_args));
         check_subscription(&mut session, &runtime, false, agent_args);
         // What is still open, once, above the agent.
         print_attention(&session.collect());

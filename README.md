@@ -537,7 +537,9 @@ never falls back to hooks on its own.
 `visdom doctor --surface desktop` reports the same as separate findings: `desktop.gateway_config`
 (what the app is configured for) and `desktop.gateway_helper` (whether the key helper the app is
 configured with answers when run the way the app runs it, outside any repository; with none of
-visdom's applied, the helper `visdom desktop config` would give it, said as such). A managed
+visdom's applied, the helper `visdom desktop config` would give it, said as such). An app that
+shows this gateway a static key runs no helper: that key is tried instead and reported as
+`desktop.gateway_key`. A managed
 configuration that cannot be read makes the first "cannot tell": it may override what you
 imported. In hooks mode an app that is on a
 gateway is reported as information.

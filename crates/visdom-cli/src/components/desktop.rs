@@ -53,6 +53,9 @@ pub struct HelperCheck {
     /// or (the app having none of visdom's) the one `visdom desktop config`
     /// would give it.
     pub of_the_app: bool,
+    /// No helper was run: the app shows this gateway a static key from its
+    /// configuration, and that key was tried as it is. `command` is empty.
+    pub static_key: bool,
     /// The command, without its arguments' values being of any secrecy: a
     /// program path, a console address and a project id.
     pub command: String,
@@ -265,7 +268,28 @@ fn gateway_findings(
         ),
     };
     let mut findings = vec![config];
-    if let Some(helper) = &facts.gateway_helper {
+    if let Some(key) = facts
+        .gateway_helper
+        .as_ref()
+        .filter(|check| check.static_key)
+    {
+        const KEY: &str = "desktop.gateway_key";
+        findings.push(match &key.result {
+            Ok(()) => finding(
+                KEY,
+                Severity::Ok,
+                "the AI Gateway takes the static key the Claude app is configured with",
+            ),
+            Err(why) => finding(
+                KEY,
+                Severity::Error,
+                format!(
+                    "the AI Gateway does not take the static key the Claude app is configured \
+                     with, so sessions in the app cannot use it: {why}"
+                ),
+            ),
+        });
+    } else if let Some(helper) = &facts.gateway_helper {
         const HELPER: &str = "desktop.gateway_helper";
         let which = if helper.of_the_app {
             "the key helper the Claude app is configured with"
@@ -319,6 +343,20 @@ pub fn run_key_helper(
         &facts.platform,
     )
     .on_this_gateway();
+    // An app that shows this gateway a static key runs no helper: that key
+    // is what is tried. Running the helper `visdom desktop config` would
+    // give instead says nothing of the app, and could issue a key in the
+    // static one's place.
+    if let Some(key) =
+        desktop_gateway::static_key(&facts.applied, &facts.platform).filter(|_| on_this_gateway)
+    {
+        return HelperCheck {
+            of_the_app: true,
+            static_key: true,
+            command: String::new(),
+            result: taken(&key),
+        };
+    }
     let applied = desktop_gateway::applied_helper(&facts.applied, &facts.platform)
         .filter(|_| on_this_gateway);
     let of_the_app = applied.is_some();
@@ -330,6 +368,7 @@ pub fn run_key_helper(
     });
     HelperCheck {
         of_the_app,
+        static_key: false,
         command: command_line(&program.to_string_lossy(), &args),
         result: run_helper(&program, &args).and_then(|key| {
             taken(&key)
@@ -1023,6 +1062,7 @@ mod tests {
         let helper = |of_the_app: bool, result: Result<(), String>| {
             Some(HelperCheck {
                 of_the_app,
+                static_key: false,
                 command: "/usr/local/bin/visdom gateway-key --project p-9".into(),
                 result,
             })

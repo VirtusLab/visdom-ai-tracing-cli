@@ -3231,6 +3231,48 @@ fn doctor_does_not_call_a_refused_key_a_working_helper() {
     assert!(!out.contains("sk-personal"), "{out}");
 }
 
+/// An app that shows this gateway a static key runs no helper: doctor tries
+/// that key, says so under its own finding, and runs no helper in its place.
+#[test]
+fn doctor_tries_the_apps_static_key_and_runs_no_helper_for_it() {
+    let settings = policy("per_agent");
+    let server = MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        ONE_PROJECT,
+        ISSUE,
+        ("GET /v1/models", 401, r#"{"error":"revoked"}"#),
+    ]);
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceGatewayApiKey": "sk-static-secret",
+        }),
+    );
+    let output = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .args(["doctor", "--surface", "desktop", "--mode", "gateway"])
+        .output()
+        .unwrap();
+    let out = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        out.contains("does not take the static key the Claude app is configured with"),
+        "{out}"
+    );
+    assert!(!out.contains("the key helper"), "{out}");
+    assert!(!out.contains("sk-static-secret"), "{out}");
+    // No key was issued in the static one's place.
+    assert!(server
+        .requests()
+        .iter()
+        .all(|r| r.route != "POST /api/me/keys"));
+}
+
 #[test]
 fn an_app_on_another_endpoint_is_not_on_the_gateway() {
     let server = desktop_gateway_server("per_agent");
