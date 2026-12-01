@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/visdom-v1.4.0...visdom-v1.5.0) - 2026-12-01
+
+### Added
+
+- warn about a newer visdom in init; tracevault's deprecation is a warning
+- *(visdom-cli)* offer to update at launch and stop across a major version
+- *(visdom-cli)* read the published visdom version per install channel
+- *(visdom-cli)* decide whether a newer visdom is published
+
+### Fixed
+
+- *(visdom-cli)* the update check cannot hold up a launch; remember a failed lookup
+- *(visdom-cli)* keep the major block through a partial update; update output to stderr
+- *(visdom-cli)* a build without a strict version skips the update check
+
 ## [1.4.0](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/visdom-v1.3.0...visdom-v1.4.0) - 2026-12-01
 
 ### Added
