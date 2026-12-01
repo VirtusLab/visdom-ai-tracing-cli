@@ -1536,9 +1536,10 @@ fn open_desktop(open: desktop::DesktopOpen, session: &Session) -> ! {
 
 /// Open Claude Desktop for a gateway session. The app reaches the gateway
 /// only through its own configuration, which `visdom` writes as a file and
-/// the developer imports: so the app is opened either way, and the last line
-/// says which of the two states it is in. Nothing here falls back to hooks:
-/// a gateway that cannot be used stops the launch.
+/// the developer imports: so an app that is not set up yet is opened all the
+/// same, for the import to be done there, and the last line says which state
+/// it is in. Nothing here falls back to hooks: a gateway that cannot be used
+/// stops the launch, and so does an app whose key helper gives no key.
 fn open_desktop_gateway(
     open: desktop::DesktopOpen,
     session: &Session,
@@ -1559,6 +1560,13 @@ fn open_desktop_gateway(
             &platform,
         );
         let helper = visdom_cli::components::desktop::run_applied_helper(&facts.applied, &platform);
+        // The app gets its key from the helper it is configured with. One
+        // that fails leaves every session in the app without a model, and
+        // what mends it is outside the app: so the app is not opened.
+        if let (State::Matches(_) | State::OtherProject { .. }, Some(Err(why))) = (&state, &helper)
+        {
+            not_opened(&desktop::no_key_refusal(why));
+        }
         if let (State::OtherProject { project_id, .. }, Some(Ok(()))) = (state, helper) {
             eprintln!(
                 "{}",
@@ -1623,22 +1631,10 @@ fn open_desktop_gateway(
         eprintln!("{}", desktop_gateway::import_steps(&file));
     };
     let platform = Platform::current();
-    // The key the gateway was just asked with is this repository's, got by
-    // this program. The app gets its own from the helper it is configured
-    // with, which may be another file and another project: that one is run
-    // before the app is said to be set up.
+    // The app's own key helper was run above, before anything was written:
+    // a state that names it here has one that works.
     let state = desktop_gateway::judge(&applied, &wanted, &platform);
-    let no_key = matches!(state, State::Matches(_) | State::OtherProject { .. })
-        .then(|| visdom_cli::components::desktop::run_applied_helper(&applied, &platform))
-        .flatten()
-        .and_then(Result::err);
     let closing = match state {
-        State::Matches(_) | State::OtherProject { .. } if no_key.is_some() => {
-            GatewayClosing::NoKey {
-                why: no_key.unwrap_or_default(),
-                file: file.clone(),
-            }
-        }
         State::Matches(_) => GatewayClosing::Configured {
             project: wanted.project_slug.clone(),
             seen: false,

@@ -63,7 +63,8 @@ G7. **Back.** After `visdom desktop reset` and its steps: the Anthropic sign-in 
     earlier sessions are there.
 G8. **`visdom` itself.** `visdom --surface desktop --mode gateway`: before the import exit 3 and
     "NOT on the AI Gateway yet"; after it exit 0 and "configured for the AI Gateway project";
-    in a repository of another project the warning. `visdom doctor --surface desktop --mode
+    in a repository of another project the warning. With the app's key helper made to fail
+    (`visdom logout`): exit 1, "was not opened … CANNOT get an AI Gateway key", no app window. `visdom doctor --surface desktop --mode
     gateway`: `desktop.gateway_config` and `desktop.gateway_helper`.
 
 ### Not verified (as of the VIS-1396 pull request)

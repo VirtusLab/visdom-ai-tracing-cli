@@ -509,10 +509,13 @@ The last line of a launch says what `visdom` read, and no more than that:
   does not claim that a session went through the gateway on the strength of it.
 - `the app is NOT on the AI Gateway yet: import …` — exit 3. Where the workspace requires the
   gateway, the line adds that sessions in the app go directly to Anthropic until the import.
-- `the app CANNOT get an AI Gateway key: the key helper it is configured with fails (…)` — exit
-  3. The app gets its key from the helper in *its* configuration (that program file, that
-  project), so `visdom` runs that one before saying the app is set up: a `visdom` that was
-  moved or removed, or a project you lost access to, shows up here.
+- `Claude Desktop was not opened: the app CANNOT get an AI Gateway key: the key helper it is
+  configured with fails (…)` — exit 1, and the app is **not** opened, also where the workspace
+  requires the gateway. The app gets its key from the helper in *its* configuration (that
+  program file, that project), so `visdom` runs that one first: a `visdom` that was moved or
+  removed, a login that ran out, or a project you lost access to, shows up here. Sessions in
+  the app would not work, and what mends it is outside the app: `visdom login`, or a new
+  `visdom desktop config` to import.
 - `configured for the AI Gateway with a credential that is not visdom's` — an administrator's key
   or helper: the traffic goes to this gateway; whose key and which project, `visdom` cannot say.
 - `visdom could not read the app's configuration` — the app's store is not documented; an

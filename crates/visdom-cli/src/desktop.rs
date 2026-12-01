@@ -297,23 +297,28 @@ pub enum GatewayClosing {
         file: Option<PathBuf>,
         enforced: bool,
     },
-    /// Configured for this gateway with `visdom` as the key helper, and that
-    /// helper, run as the app runs it, gives no key: why. `file`: what to
-    /// import to give the app a helper that works.
-    NoKey {
-        why: String,
-        file: PathBuf,
-    },
     CannotTell(String),
 }
 
 impl GatewayClosing {
     pub fn exit_code(&self) -> i32 {
         match self {
-            GatewayClosing::NotSetUp { .. } | GatewayClosing::NoKey { .. } => EXIT_NOT_SET_UP,
+            GatewayClosing::NotSetUp { .. } => EXIT_NOT_SET_UP,
             _ => 0,
         }
     }
+}
+
+/// Why the app is not opened when the key helper it is configured with, run
+/// as the app runs it, gives no key (`why`): sessions there would not work,
+/// and what mends it is outside the app.
+pub fn no_key_refusal(why: &str) -> String {
+    format!(
+        "the app CANNOT get an AI Gateway key: the key helper it is configured with fails \
+         ({why}), so sessions there would not work. Correct it (visdom login), or write a new \
+         configuration with visdom desktop config and import it in the app; or use --surface \
+         terminal"
+    )
 }
 
 /// The last line `visdom` prints after opening the app for a gateway
@@ -360,13 +365,6 @@ pub fn gateway_closing_line(
             } else {
                 ""
             }
-        ),
-        GatewayClosing::NoKey { why, file } => format!(
-            "visdom: opened Claude Desktop, but the app CANNOT get an AI Gateway key: the key \
-             helper it is configured with fails ({why}). Sessions there will not work until \
-             that is fixed: correct it (visdom login), or import {} in the app and relaunch \
-             it.{hooks}",
-            file.display()
         ),
         GatewayClosing::CannotTell(why) => format!(
             "visdom: opened Claude Desktop; visdom could not read the app's configuration \
@@ -764,24 +762,21 @@ mod tests {
     }
 
     #[test]
-    fn a_helper_that_gives_no_key_is_said_and_is_a_failure() {
-        let closing = GatewayClosing::NoKey {
-            why: "run `visdom login`".into(),
-            file: PathBuf::from("/state/visdom/claude-desktop-gateway.json"),
-        };
-        let line = gateway_closing_line(&closing, &Closing::OpenedTraced, None);
+    fn a_helper_that_gives_no_key_is_a_refusal_that_says_what_mends_it() {
+        let why = no_key_refusal("run `visdom login`");
         for part in [
             "CANNOT get an AI Gateway key",
             "run `visdom login`",
-            "/state/visdom/claude-desktop-gateway.json",
+            "visdom desktop config",
+            "--surface terminal",
         ] {
-            assert!(line.contains(part), "{part}: {line}");
+            assert!(why.contains(part), "{part}: {why}");
         }
+        let line = closing_line(&Closing::NotOpened(why), None);
         assert!(
-            !line.contains("is configured for the AI Gateway project"),
+            line.starts_with("visdom: Claude Desktop was not opened: "),
             "{line}"
         );
-        assert_eq!(closing.exit_code(), EXIT_NOT_SET_UP);
     }
 
     #[test]

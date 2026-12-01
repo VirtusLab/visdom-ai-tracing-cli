@@ -2831,7 +2831,7 @@ fn an_app_set_to_another_project_is_opened_with_a_warning() {
 /// `visdom` that was just run: a helper that is gone gives the app no key,
 /// whatever this repository's key does.
 #[test]
-fn an_app_whose_key_helper_fails_is_not_said_to_be_set_up() {
+fn an_app_whose_key_helper_fails_is_not_opened() {
     let server = desktop_gateway_server("per_agent");
     let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
     apply_in_the_app(
@@ -2846,18 +2846,18 @@ fn an_app_whose_key_helper_fails_is_not_said_to_be_set_up() {
     );
     let output = desktop_gateway_launch(&sb, &path, &[]);
     let err = stderr(&output);
-    assert_eq!(output.status.code(), Some(3), "{err}");
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("Claude Desktop was not opened"), "{err}");
     assert!(err.contains("CANNOT get an AI Gateway key"), "{err}");
     assert!(err.contains("/nonexistent/old/visdom"), "{err}");
     assert!(
         !err.contains("the app is configured for the AI Gateway project"),
         "{err}"
     );
-    assert!(
-        err.contains(&generated_file(&sb).display().to_string()),
-        "{err}"
-    );
-    assert_eq!(lines(&opener_log), ["claude://code/new"]);
+    assert!(err.contains("visdom desktop config"), "{err}");
+    // Not opened, and nothing asked of the gateway for this launch's sake.
+    assert!(lines(&opener_log).is_empty(), "{:?}", lines(&opener_log));
+    assert!(!generated_file(&sb).exists());
 }
 
 #[test]
