@@ -654,12 +654,14 @@ cargo install tracevault-cli visdom-cli
 
 ### Updates
 
-Plain `visdom` checks whether a newer version is published (at most every six hours, with a
-two-second timeout; no network is no message) and offers to update it, with
-`brew upgrade VirtusLab/visdom/visdom` or `cargo install visdom-cli`. A newer major version
-is required: the agent is not started until you update. `visdom init` only warns about a
-newer version and carries on. An install from a release tarball is told which command to run.
-Set `VISDOM_NO_UPDATE_CHECK=1` to turn all of it off.
+Plain `visdom` checks whether a newer version is published and offers to update it, with
+`brew upgrade VirtusLab/visdom/visdom` or `cargo install visdom-cli`. The lookup has a
+two-second timeout; a successful one is kept for six hours, and a failed one is not retried for
+an hour. Without a network nothing is said and nothing is blocked. A newer major version is
+required: plain `visdom` does not start the agent until you update. With no terminal to ask on,
+`visdom --yes` runs that update itself. `visdom init` only warns about a newer version and
+carries on. An install from a release tarball is told which command to run. Set
+`VISDOM_NO_UPDATE_CHECK=1` to turn all of it off.
 
 ## Quick start
 

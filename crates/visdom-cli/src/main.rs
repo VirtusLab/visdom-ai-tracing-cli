@@ -84,7 +84,7 @@ fn main() {
             // A repository, the whole machine or a folder of checkouts: said
             // with a flag, else asked. Whichever it is, the rest of the setup
             // (login, bazaar, the tracing mode, the gateway) is the same.
-            init_update_warning(&runtime);
+            init_update_warning();
             let scope = init_scope(&args);
             let typed = init_agent_typed.then_some(args.agent).or(cli.agent);
             args.agent = init_agent(typed);
@@ -204,7 +204,7 @@ struct Fetched {
 /// The shared first half of every update check: `None` when the check is
 /// switched off, the running version or install cannot be told, or nothing
 /// is known to be published (no network, a bad answer, ...).
-fn fetch_published(runtime: &tokio::runtime::Runtime) -> Option<Fetched> {
+fn fetch_published() -> Option<Fetched> {
     let var = |name: &str| std::env::var(name).ok();
     if update::check_disabled(var) {
         return None;
@@ -226,13 +226,22 @@ fn fetch_published(runtime: &tokio::runtime::Runtime) -> Option<Fetched> {
         var("VISDOM_INSTALL_CHANNEL").as_deref(),
     );
     let cache = update::cache_path_in(&env.config_root);
+    // A runtime of its own, left without waiting for it: a name lookup still
+    // running past the timeout must not hold up the launch when the main
+    // runtime is dropped.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
     let published = runtime.block_on(update::published(
         &update::http_client(),
         channel,
         &update::Sources::from_env(var),
         &cache,
         now(),
-    ))?;
+    ));
+    runtime.shutdown_background();
+    let published = published?;
     Some(Fetched {
         running,
         published,
@@ -244,8 +253,8 @@ fn fetch_published(runtime: &tokio::runtime::Runtime) -> Option<Fetched> {
 
 /// `visdom init`, before it asks or does anything: a newer published version
 /// is warned about, whatever the major, and `init` goes on. Never fails.
-fn init_update_warning(runtime: &tokio::runtime::Runtime) {
-    let Some(found) = fetch_published(runtime) else {
+fn init_update_warning() {
+    let Some(found) = fetch_published() else {
         return;
     };
     if matches!(
@@ -280,7 +289,7 @@ fn update_gate(
         channel,
         exe,
         cache,
-    }) = fetch_published(&runtime)
+    }) = fetch_published()
     else {
         return runtime;
     };
@@ -301,7 +310,12 @@ fn update_gate(
     );
     match gate {
         Gate::Launch => runtime,
-        Gate::Refuse => exit(2),
+        Gate::Refuse => {
+            // Asked again next time: a major withdrawn meanwhile no longer
+            // blocks.
+            update::forget_cache(&cache);
+            exit(2)
+        }
         Gate::Relaunch(path) => {
             update::forget_cache(&cache);
             drop(runtime);

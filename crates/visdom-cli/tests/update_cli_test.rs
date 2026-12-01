@@ -67,6 +67,11 @@ fn checking(sb: &Sandbox, server: &MockServer) -> Command {
     cmd
 }
 
+/// Where `visdom` keeps the last answer, beside the user config.
+fn update_cache(sb: &Sandbox) -> PathBuf {
+    sb.user_config().with_file_name("update-check.json")
+}
+
 fn agent_runs(log: &Path) -> usize {
     std::fs::read_to_string(log)
         .unwrap_or_default()
@@ -106,6 +111,8 @@ fn a_newer_major_stops_the_launch() {
         "{err}"
     );
     assert_eq!(agent_runs(&log), 0);
+    // A major withdrawn after this does not keep blocking from the cache.
+    assert!(!update_cache(&sb).exists());
 }
 
 #[test]
@@ -140,6 +147,10 @@ fn yes_on_a_major_runs_the_update_and_refuses_when_nothing_changed() {
         err.contains("the update did not change the installed version"),
         "{err}"
     );
+    assert!(
+        err.contains("  Run `brew update` first, then try again"),
+        "{err}"
+    );
     // The update's own output stays off stdout, the agent's channel.
     assert!(
         !stdout(&output).contains("brew progress"),
@@ -154,14 +165,18 @@ fn yes_on_a_major_runs_the_update_and_refuses_when_nothing_changed() {
 #[test]
 fn an_unreachable_index_changes_nothing() {
     let (sb, log) = sandbox_with_agent();
-    let output = run(sb
-        .visdom(sb.repo.path())
-        .env_remove("VISDOM_NO_UPDATE_CHECK")
-        .env("VISDOM_UPDATE_INDEX_URL", "http://127.0.0.1:1/x"));
-    let err = stderr(&output);
-    assert!(output.status.success(), "{err}");
-    assert!(!err.contains("is available"), "{err}");
-    assert_eq!(agent_runs(&log), 1, "{err}");
+    // Twice: the second run reads the remembered failure.
+    for runs in 1..=2 {
+        let output = run(sb
+            .visdom(sb.repo.path())
+            .env_remove("VISDOM_NO_UPDATE_CHECK")
+            .env("VISDOM_UPDATE_INDEX_URL", "http://127.0.0.1:1/x")
+            .env("VISDOM_UPDATE_FORMULA_URL", "http://127.0.0.1:1/x"));
+        let err = stderr(&output);
+        assert!(output.status.success(), "{err}");
+        assert!(!err.contains("is available"), "{err}");
+        assert_eq!(agent_runs(&log), runs, "{err}");
+    }
 }
 
 #[test]

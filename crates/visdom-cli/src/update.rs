@@ -150,15 +150,17 @@ pub fn update_hint(channel: Channel) -> &'static str {
     }
 }
 
-/// What to start after an update: for brew, the stable `<prefix>/bin/visdom`
-/// instead of the versioned `<prefix>/Cellar/visdom/<v>/bin/visdom` that the
-/// upgrade removes; otherwise `exe` itself.
+/// What to start after an update: for brew, the formula's stable
+/// `<prefix>/opt/visdom/bin/visdom` instead of the versioned
+/// `<prefix>/Cellar/visdom/<v>/bin/visdom` that the upgrade removes (not
+/// `<prefix>/bin/visdom`, which is whatever is linked there); otherwise `exe`
+/// itself.
 pub fn relaunch_path(channel: Channel, exe: &Path) -> PathBuf {
     if channel == Channel::Brew {
         let mut prefix = PathBuf::new();
         for component in exe.components() {
             if component.as_os_str() == "Cellar" {
-                return prefix.join("bin").join("visdom");
+                return prefix.join("opt").join("visdom").join("bin").join("visdom");
             }
             prefix.push(component);
         }
@@ -314,6 +316,11 @@ pub fn gate(
                     "visdom: the update did not change the installed version ({})",
                     now_installed.unwrap_or(running)
                 );
+                // `brew upgrade` on a stale tap (auto-update off) succeeds
+                // and installs nothing new.
+                if channel == Channel::Brew {
+                    let _ = writeln!(out, "  Run `brew update` first, then try again");
+                }
             }
             _ => {}
         }
@@ -331,6 +338,9 @@ pub const NO_CHECK_ENV: &str = "VISDOM_NO_UPDATE_CHECK";
 
 /// How long a fetched version is trusted.
 pub const CACHE_TTL_SECS: i64 = 6 * 60 * 60;
+
+/// How long a failed lookup is remembered: no new request until then.
+pub const FAILURE_TTL_SECS: i64 = 60 * 60;
 
 const DEFAULT_INDEX_URL: &str = "https://index.crates.io/vi/sd/visdom-cli";
 const DEFAULT_FORMULA_URL: &str =
@@ -381,7 +391,8 @@ pub fn http_client() -> reqwest::Client {
 }
 
 /// The version published in `channel`, from the cache when it is fresh, else
-/// fetched and cached. `None` on any failure.
+/// fetched and cached. `None` on any failure; a failure is remembered for
+/// [`FAILURE_TTL_SECS`], and answers `None` without a request until then.
 pub async fn published(
     http: &reqwest::Client,
     channel: Channel,
@@ -389,12 +400,27 @@ pub async fn published(
     cache: &Path,
     now: i64,
 ) -> Option<Version> {
-    if let Some(version) = read_cache(cache, channel, now) {
-        return Some(version);
+    match read_cache(cache, channel, now) {
+        Some(Cached::Version(version)) => return Some(version),
+        Some(Cached::Failed) => return None,
+        None => {}
     }
-    let version = fetch(http, channel, sources).await?;
-    write_cache(cache, channel, version, now);
-    Some(version)
+    match fetch(http, channel, sources).await {
+        Some(version) => {
+            write_cache(cache, channel, version, now);
+            Some(version)
+        }
+        None => {
+            write_failure(cache, channel, now);
+            None
+        }
+    }
+}
+
+/// A usable cache entry.
+enum Cached {
+    Version(Version),
+    Failed,
 }
 
 /// Drop the cached answer, e.g. after an update. Best effort.
@@ -418,17 +444,21 @@ async fn fetch(http: &reqwest::Client, channel: Channel, sources: &Sources) -> O
     }
 }
 
-fn read_cache(cache: &Path, channel: Channel, now: i64) -> Option<Version> {
+fn read_cache(cache: &Path, channel: Channel, now: i64) -> Option<Cached> {
     let entry: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(cache).ok()?).ok()?;
     if entry.get("channel")?.as_str()? != channel.name() {
         return None;
     }
-    let age = now.checked_sub(entry.get("checked_at")?.as_i64()?)?;
-    if !(0..CACHE_TTL_SECS).contains(&age) {
-        return None;
+    let fresh = |field: &str, ttl: i64| {
+        let age = now.checked_sub(entry.get(field)?.as_i64()?)?;
+        (0..ttl).contains(&age).then_some(())
+    };
+    if entry.get("failed_at").is_some() {
+        return fresh("failed_at", FAILURE_TTL_SECS).map(|()| Cached::Failed);
     }
-    Version::parse(entry.get("version")?.as_str()?)
+    fresh("checked_at", CACHE_TTL_SECS)?;
+    Version::parse(entry.get("version")?.as_str()?).map(Cached::Version)
 }
 
 fn write_cache(cache: &Path, channel: Channel, version: Version, now: i64) {
@@ -436,6 +466,14 @@ fn write_cache(cache: &Path, channel: Channel, version: Version, now: i64) {
         "channel": channel.name(),
         "version": version.to_string(),
         "checked_at": now,
+    });
+    let _ = write_atomically(cache, &entry.to_string());
+}
+
+fn write_failure(cache: &Path, channel: Channel, now: i64) {
+    let entry = serde_json::json!({
+        "channel": channel.name(),
+        "failed_at": now,
     });
     let _ = write_atomically(cache, &entry.to_string());
 }
@@ -588,7 +626,7 @@ mod tests {
                 Channel::Brew,
                 Path::new("/opt/homebrew/Cellar/visdom/1.3.0/bin/visdom")
             ),
-            PathBuf::from("/opt/homebrew/bin/visdom")
+            PathBuf::from("/opt/homebrew/opt/visdom/bin/visdom")
         );
         assert_eq!(
             relaunch_path(Channel::Brew, Path::new("/tmp/visdom")),
@@ -710,28 +748,105 @@ mod tests {
         assert_eq!(server.requests().len(), 2);
     }
 
+    fn remembered_failure(cache: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(cache).unwrap()).unwrap()
+    }
+
     #[tokio::test]
-    async fn failures_give_none_and_cache_nothing() {
+    async fn failures_give_none_and_are_remembered() {
         let server =
             MockServer::start(&[("GET /index", 500, "boom"), ("GET /formula", 200, "<html>")]);
         let http = http_client();
         let dir = tempfile::TempDir::new().unwrap();
-        let cache = cache_path_in(dir.path());
+        let at = |name: &str| dir.path().join(name);
         let mut s = sources(&server);
         assert_eq!(
-            published(&http, Channel::Cargo, &s, &cache, 1000).await,
+            published(&http, Channel::Cargo, &s, &at("a"), 1000).await,
             None
         );
         assert_eq!(
-            published(&http, Channel::Brew, &s, &cache, 1000).await,
+            published(&http, Channel::Brew, &s, &at("b"), 1000).await,
             None
         );
         s.index_url = "http://127.0.0.1:1".to_string();
         assert_eq!(
-            published(&http, Channel::Cargo, &s, &cache, 1000).await,
+            published(&http, Channel::Cargo, &s, &at("c"), 1000).await,
             None
         );
-        assert!(!cache.exists());
+        for (name, channel) in [("a", "cargo"), ("b", "brew"), ("c", "cargo")] {
+            assert_eq!(
+                remembered_failure(&at(name)),
+                serde_json::json!({"channel": channel, "failed_at": 1000}),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remembered_failure_answers_without_a_request() {
+        let server = MockServer::start(&[("GET /index", 500, "boom")]);
+        let http = http_client();
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = cache_path_in(dir.path());
+        let s = sources(&server);
+        published(&http, Channel::Cargo, &s, &cache, 1000).await;
+        let again = published(
+            &http,
+            Channel::Cargo,
+            &s,
+            &cache,
+            1000 + FAILURE_TTL_SECS - 1,
+        )
+        .await;
+        assert_eq!(again, None);
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_remembered_failure_is_retried_after_an_hour() {
+        let server =
+            MockServer::start(&[("GET /index", 500, "boom"), ("GET /index", 200, INDEX_BODY)]);
+        let http = http_client();
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = cache_path_in(dir.path());
+        let s = sources(&server);
+        published(&http, Channel::Cargo, &s, &cache, 1000).await;
+        let retried = published(&http, Channel::Cargo, &s, &cache, 1000 + FAILURE_TTL_SECS).await;
+        assert_eq!(retried, v("1.10.0"));
+        // The success replaced the failure.
+        let kept = published(&http, Channel::Cargo, &s, &cache, 1001 + FAILURE_TTL_SECS).await;
+        assert_eq!(kept, v("1.10.0"));
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failure_remembered_for_another_channel_is_ignored() {
+        let server = server();
+        let http = http_client();
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = cache_path_in(dir.path());
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, r#"{"channel":"brew","failed_at":1000}"#).unwrap();
+        assert_eq!(
+            published(&http, Channel::Cargo, &sources(&server), &cache, 1001).await,
+            v("1.10.0")
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failure_remembered_in_the_future_is_ignored() {
+        let server = server();
+        let http = http_client();
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = cache_path_in(dir.path());
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, r#"{"channel":"cargo","failed_at":1100}"#).unwrap();
+        assert_eq!(
+            published(&http, Channel::Cargo, &sources(&server), &cache, 1000).await,
+            v("1.10.0")
+        );
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[test]
@@ -1081,6 +1196,29 @@ mod tests {
             "{}",
             run.out
         );
+        assert!(!run.out.contains("brew update"), "{}", run.out);
+    }
+
+    #[test]
+    fn a_brew_update_that_changes_nothing_suggests_brew_update() {
+        let run = run_gate(
+            major(),
+            Channel::Brew,
+            CELLAR_EXE,
+            (true, false),
+            b"y\n",
+            Ok(()),
+            Some(RUNNING),
+        );
+        assert_eq!(run.gate, Gate::Refuse);
+        assert!(
+            run.out.contains(
+                "visdom: the update did not change the installed version (1.4.0)\n  Run \
+                 `brew update` first, then try again\n"
+            ),
+            "{}",
+            run.out
+        );
     }
 
     #[test]
@@ -1121,7 +1259,7 @@ mod tests {
         );
         assert_eq!(
             run.gate,
-            Gate::Relaunch(PathBuf::from("/opt/homebrew/bin/visdom"))
+            Gate::Relaunch(PathBuf::from("/opt/homebrew/opt/visdom/bin/visdom"))
         );
         assert_eq!(run.updates, [Channel::Brew]);
     }
