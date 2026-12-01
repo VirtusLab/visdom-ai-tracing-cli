@@ -295,7 +295,7 @@ pub fn run_key_helper(facts: &DesktopFacts, visdom: &Path, plan: &GatewayPlan) -
     HelperCheck {
         of_the_app,
         command: command_line(&program.to_string_lossy(), &args),
-        result: run_helper(&program, &args),
+        result: run_helper(&program, &args).map(drop),
     }
 }
 
@@ -304,19 +304,30 @@ pub fn run_key_helper(facts: &DesktopFacts, visdom: &Path, plan: &GatewayPlan) -
 /// before saying the app is set up: the app gets its key from this program
 /// and this project, which need not be the ones of the session.
 pub fn run_applied_helper(applied: &Applied, platform: &Platform) -> Option<Result<(), String>> {
+    applied_helper_key(applied, platform).map(|key| key.map(drop))
+}
+
+/// [`run_applied_helper`], with the key the helper gave: what the app would
+/// send the gateway. For asking the gateway whether it takes that key; it is
+/// never printed or written.
+pub fn applied_helper_key(
+    applied: &Applied,
+    platform: &Platform,
+) -> Option<Result<String, String>> {
     desktop_gateway::applied_helper(applied, platform)
         .map(|(program, args)| run_helper(&program, &args))
 }
 
-fn run_helper(visdom: &Path, args: &[String]) -> Result<(), String> {
+fn run_helper(visdom: &Path, args: &[String]) -> Result<String, String> {
     let output = std::process::Command::new(visdom)
         .args(args)
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("{} could not be run: {e}", visdom.display()))?;
-    if output.status.success() && !output.stdout.iter().all(u8::is_ascii_whitespace) {
-        return Ok(());
+    let key = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if output.status.success() && !key.is_empty() {
+        return Ok(key);
     }
     let said = String::from_utf8_lossy(&output.stderr);
     let said = said.lines().next().unwrap_or("").trim();

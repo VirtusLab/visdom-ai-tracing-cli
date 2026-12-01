@@ -1534,6 +1534,49 @@ fn open_desktop(open: desktop::DesktopOpen, session: &Session) -> ! {
     }
 }
 
+/// Whether the app has a `visdom` key helper whose key the gateway takes:
+/// `false` when the app has no helper of visdom's (nothing to ask). A helper
+/// that gives no key, or a key the gateway (`llm_url`) does not take, stops
+/// the launch here. A kept key the gateway rejects is set aside and the
+/// helper asked once more, as a terminal launch does, so that the app does
+/// not go on being handed it.
+fn app_key_is_taken(
+    session: &Session,
+    runtime: &tokio::runtime::Runtime,
+    applied: &desktop_gateway::Applied,
+    platform: &Platform,
+    llm_url: &str,
+) -> bool {
+    let ask = || visdom_cli::components::desktop::applied_helper_key(applied, platform);
+    let Some(first) = ask() else {
+        return false;
+    };
+    let no_key = |why: String| -> ! { not_opened(&desktop::no_key_refusal(&why)) };
+    let http = launch::key_http_client();
+    let taken = |key: &str| runtime.block_on(visdom_cli::gateway::models(&http, llm_url, key));
+    let key = first.unwrap_or_else(|why| no_key(why));
+    let refused = match taken(&key) {
+        Ok(_) => return true,
+        Err(refused) => refused,
+    };
+    let again = refused.rejected.then(|| {
+        let store = KeyStore::at(key_store_path_in(&session.config_root));
+        if let Ok(_lock) = store.lock() {
+            let _ = store.refuse(&key);
+        }
+        ask()
+    });
+    let why = match again.flatten() {
+        Some(Ok(key)) => match taken(&key) {
+            Ok(_) => return true,
+            Err(refused) => refused.why,
+        },
+        Some(Err(why)) => no_key(why),
+        None => refused.why,
+    };
+    not_opened(&desktop::key_not_taken_refusal(&why))
+}
+
 /// Open Claude Desktop for a gateway session. The app reaches the gateway
 /// only through its own configuration, which `visdom` writes as a file and
 /// the developer imports: so an app that is not set up yet is opened all the
@@ -1559,15 +1602,19 @@ fn open_desktop_gateway(
             &plan.project.id,
             &platform,
         );
-        let helper = visdom_cli::components::desktop::run_applied_helper(&facts.applied, &platform);
-        // The app gets its key from the helper it is configured with. One
-        // that fails leaves every session in the app without a model, and
-        // what mends it is outside the app: so the app is not opened.
-        if let (State::Matches(_) | State::OtherProject { .. }, Some(Err(why))) = (&state, &helper)
-        {
-            not_opened(&desktop::no_key_refusal(why));
-        }
-        if let (State::OtherProject { project_id, .. }, Some(Ok(()))) = (state, helper) {
+        // The app gets its key from the helper it is configured with, and
+        // sends it to the gateway itself. A helper that fails, or a key the
+        // gateway does not take, leaves every session in the app without a
+        // model, and what mends it is outside the app: so the app is not
+        // opened. This holds for any `visdom` helper on this gateway,
+        // whatever its arguments say about the project.
+        let on_this_gateway = matches!(
+            state,
+            State::Matches(_) | State::OtherProject { .. } | State::OtherCredential(_)
+        );
+        let verified = on_this_gateway
+            && app_key_is_taken(session, runtime, &facts.applied, &platform, &plan.llm_url);
+        if let (State::OtherProject { project_id, .. }, true) = (state, verified) {
             eprintln!(
                 "{}",
                 desktop::other_project_warning(&project_id, &plan.project.slug)

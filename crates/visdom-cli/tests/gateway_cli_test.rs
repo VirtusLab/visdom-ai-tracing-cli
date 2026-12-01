@@ -2860,6 +2860,78 @@ fn an_app_whose_key_helper_fails_is_not_opened() {
     assert!(!generated_file(&sb).exists());
 }
 
+/// Any `visdom` helper on this gateway is the app's source of keys, also one
+/// whose arguments `visdom` does not read a project from: when it fails the
+/// app is not opened, whatever this repository's own key does.
+#[test]
+fn a_failing_helper_with_other_arguments_stops_the_launch_too() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": "/nonexistent/old/visdom",
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--project", "p-1", "--console", server.url, "--billing", "project"],
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("Claude Desktop was not opened"), "{err}");
+    assert!(err.contains("CANNOT get an AI Gateway key"), "{err}");
+    assert!(lines(&opener_log).is_empty(), "{:?}", lines(&opener_log));
+}
+
+/// A helper that prints a key is not yet a gateway that takes it: the key
+/// the app would send is tried on the gateway before the app is opened, also
+/// for another project, where no key of this repository's is asked for.
+#[test]
+fn a_key_the_gateway_does_not_take_stops_the_launch() {
+    let settings = policy("enforced");
+    let server = MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        ONE_PROJECT,
+        ISSUE,
+        ("GET /v1/models", 401, r#"{"error":"revoked"}"#),
+    ]);
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": env!("CARGO_BIN_EXE_visdom"),
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--console", server.url, "--project", "p-other"],
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("Claude Desktop was not opened"), "{err}");
+    assert!(
+        err.contains("cannot be used with the key the app gets"),
+        "{err}"
+    );
+    assert!(!err.contains("sk-personal"), "{err}");
+    assert!(lines(&opener_log).is_empty(), "{:?}", lines(&opener_log));
+    // The rejected key was set aside and another asked for, once; all for
+    // the app's project.
+    let issued: Vec<String> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.route == "POST /api/me/keys")
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(issued.len(), 2, "{issued:?}");
+    assert!(issued.iter().all(|b| b.contains("p-other")), "{issued:?}");
+}
+
 #[test]
 fn an_app_on_another_endpoint_is_not_on_the_gateway() {
     let server = desktop_gateway_server("per_agent");
