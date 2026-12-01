@@ -72,6 +72,11 @@ pub enum Command {
     Login(LoginArgs),
     /// Log out from the Visdom server
     Logout,
+    /// Credentials for other programs: `auth token` prints a bearer token.
+    Auth {
+        #[command(subcommand)]
+        cmd: AuthCmd,
+    },
     /// Push commit metadata to the server.
     /// Installed into .git/hooks/post-commit by `init` and
     /// invoked by git after every commit — not intended to be run manually.
@@ -227,6 +232,28 @@ pub struct InitArgs {
 }
 
 /// Arguments of `login`.
+#[derive(clap::Subcommand)]
+pub enum AuthCmd {
+    /// Print a bearer token for the Visdom server, for another program to
+    /// authenticate with as you.
+    ///
+    /// This is the supported way to reuse the login: the credentials file is
+    /// private to the CLI. A session token is short-lived — ask again before
+    /// `expires_at` instead of storing it. An API-key credential is printed
+    /// as is and does not expire.
+    Token {
+        /// Print a JSON object (token, expires_at, server_url, kind) instead
+        /// of the bare token.
+        #[arg(long)]
+        json: bool,
+        /// Refresh the token first when it is valid for less than this many
+        /// seconds. The server decides how long a token lives, so a value
+        /// above that still gets the longest-lived token there is.
+        #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+        min_ttl: u32,
+    },
+}
+
 #[derive(clap::Args)]
 pub struct LoginArgs {
     /// Visdom server URL
@@ -943,6 +970,20 @@ pub async fn run(cmd: Command) {
                 std::process::exit(1);
             }
         }
+        Command::Auth {
+            cmd: AuthCmd::Token { json, min_ttl },
+        } => {
+            let cwd = env::current_dir().expect("Cannot determine current directory");
+            // stdout carries the token and nothing else: whoever called this
+            // captures it.
+            match commands::auth::token(&cwd, i64::from(min_ttl)).await {
+                Ok(out) => println!("{}", out.render(json)),
+                Err(e) => {
+                    eprintln!("{CLI} auth token: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Command::CommitPush => {
             let cwd = env::current_dir().expect("Cannot determine current directory");
             let project_root = crate::paths::resolve_project_root(&cwd).root;
@@ -1065,7 +1106,7 @@ pub async fn run(cmd: Command) {
 
 #[cfg(test)]
 mod tests {
-    use super::{deprecation_notice, Command};
+    use super::{deprecation_notice, AuthCmd, Command};
     use clap::Parser;
 
     #[derive(Parser)]
@@ -1073,6 +1114,42 @@ mod tests {
     struct Cli {
         #[command(subcommand)]
         _command: Command,
+    }
+
+    #[test]
+    fn auth_token_defaults() {
+        let cli = Cli::try_parse_from(["tracevault", "auth", "token"])
+            .unwrap_or_else(|e| panic!("must parse: {e}"));
+        assert!(matches!(
+            cli._command,
+            Command::Auth {
+                cmd: AuthCmd::Token {
+                    json: false,
+                    min_ttl: 60
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn auth_token_flags() {
+        let cli =
+            Cli::try_parse_from(["tracevault", "auth", "token", "--json", "--min-ttl", "300"])
+                .unwrap_or_else(|e| panic!("must parse: {e}"));
+        assert!(matches!(
+            cli._command,
+            Command::Auth {
+                cmd: AuthCmd::Token {
+                    json: true,
+                    min_ttl: 300
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn auth_token_rejects_a_negative_min_ttl() {
+        assert!(Cli::try_parse_from(["tracevault", "auth", "token", "--min-ttl=-1"]).is_err());
     }
 
     #[test]

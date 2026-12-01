@@ -37,6 +37,7 @@ Commands:
   stats           Show local session statistics
   login           Log in to a Visdom server
   logout          Log out from the Visdom server
+  auth            Credentials for other programs: `auth token` prints a bearer token
   flush           Force-sync all pending events to server
   verify          Verify commits are registered and sealed on the Visdom server
   verify-start    Open (or re-open) a verification phase for the current session
@@ -188,4 +189,66 @@ fn the_capture_hook_records_nothing_for_a_gateway_session() {
             "{environment:?}: a session not through the gateway is recorded locally"
         );
     }
+}
+
+/// `tracevault auth token` on a machine of its own: an empty config directory,
+/// an empty working directory, and only the variables given.
+fn auth_token(args: &[&str], env: &[(&str, &str)]) -> Output {
+    let config = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tracevault"));
+    command
+        .args(["auth", "token"])
+        .args(args)
+        .current_dir(cwd.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("HOME", config.path())
+        .env_remove("TRACEVAULT_API_KEY")
+        .env_remove("TRACEVAULT_SERVER_URL");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().expect("failed to run tracevault")
+}
+
+const CI_LOGIN: [(&str, &str); 2] = [
+    ("TRACEVAULT_API_KEY", "tvk_ci"),
+    ("TRACEVAULT_SERVER_URL", "https://ci.example.com"),
+];
+
+/// Whoever calls this captures stdout as the token: one line, nothing else.
+#[test]
+fn auth_token_prints_only_the_token() {
+    let output = auth_token(&[], &CI_LOGIN);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout(&output), "tvk_ci\n");
+}
+
+#[test]
+fn auth_token_json_prints_only_the_object() {
+    let output = auth_token(&["--json"], &CI_LOGIN);
+    assert!(output.status.success(), "{output:?}");
+    let out = stdout(&output);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "token": "tvk_ci",
+            "expires_at": null,
+            "server_url": "https://ci.example.com",
+            "kind": "api_key",
+        })
+    );
+}
+
+/// A failure must not leave anything on stdout to be mistaken for a token.
+#[test]
+fn auth_token_without_a_login_fails_with_an_empty_stdout() {
+    let output = auth_token(&[], &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("tracevault auth token:"), "{stderr}");
+    assert!(stderr.contains("login"), "{stderr}");
 }
