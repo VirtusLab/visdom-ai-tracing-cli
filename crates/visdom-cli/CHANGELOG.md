@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/visdom-v1.3.0...visdom-v1.4.0) - 2026-12-01
+
+### Added
+
+- *(desktop)* gateway sessions in the Claude Desktop app (VIS-1396)
+- *(desktop)* generate and judge the Claude Desktop gateway configuration
+- *(desktop)* gateway mode is supported when the project pays (VIS-1396)
+
+### Fixed
+
+- *(desktop)* a subscription helper is of no use to the app; read the project in any order
+- *(desktop)* address the second Copilot review
+- *(desktop)* a hive without a Policies key has no policy; test the helper's environment
+- *(desktop)* address the independent review of the desktop gateway
+- *(desktop)* try a static app key on the gateway; doctor asks the gateway too
+- *(desktop)* address the Copilot review of the desktop gateway launch
+- *(desktop)* try the app's own key on the gateway before opening the app
+- *(desktop)* an app whose key helper fails is not opened
+- *(desktop)* the mode is not where desktop sessions go; no unused key
+- *(desktop)* judge the helper the app really runs
+- *(desktop)* say only what was read about the app's gateway setup
+
+### Other
+
+- the Claude Desktop app on the AI Gateway (VIS-1396)
+- *(gateway-key)* the helper answers the way Claude Desktop runs it
+
 ## [1.3.0](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/visdom-v1.2.0...visdom-v1.3.0) - 2026-11-30
 
 ### Added
