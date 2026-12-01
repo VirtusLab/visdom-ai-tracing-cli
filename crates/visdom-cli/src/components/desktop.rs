@@ -359,6 +359,19 @@ pub fn run_key_helper(
     }
     let applied = desktop_gateway::applied_helper(&facts.applied, &facts.platform)
         .filter(|_| on_this_gateway);
+    // A helper that asks for a subscription key is not run: whatever it
+    // gives, the app cannot use it.
+    if let Some((program, args)) = applied
+        .as_ref()
+        .filter(|_| desktop_gateway::helper_bills_subscription(&facts.applied, &facts.platform))
+    {
+        return HelperCheck {
+            of_the_app: true,
+            static_key: false,
+            command: command_line(&program.to_string_lossy(), args),
+            result: Err(crate::desktop::SUBSCRIPTION_HELPER.to_string()),
+        };
+    }
     let of_the_app = applied.is_some();
     let (program, args) = applied.unwrap_or_else(|| {
         (

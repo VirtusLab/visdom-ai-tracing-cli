@@ -327,6 +327,14 @@ pub fn no_key_refusal(why: &str) -> String {
     )
 }
 
+/// Why a `visdom` helper that asks for a subscription key is of no use to
+/// the app.
+pub const SUBSCRIPTION_HELPER: &str =
+    "the key helper the app is configured with asks for a key paid by a Claude subscription \
+     (--billing subscription), which the Claude app cannot use: on a gateway it has no claude.ai \
+     sign-in. Write a configuration for a project that pays with visdom desktop config and \
+     import it in the app";
+
 /// Why the app is not opened when the gateway does not take the key the app
 /// would show it (its helper's, or a static one), or does not answer (`why`).
 pub fn key_not_taken_refusal(why: &str) -> String {

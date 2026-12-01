@@ -3273,6 +3273,61 @@ fn doctor_tries_the_apps_static_key_and_runs_no_helper_for_it() {
         .all(|r| r.route != "POST /api/me/keys"));
 }
 
+/// A helper that asks for a subscription key gives the app nothing it can
+/// use, whatever the gateway says of the key: the app is not opened, and
+/// the helper is not run.
+#[test]
+fn an_app_whose_helper_asks_for_a_subscription_key_is_not_opened() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": env!("CARGO_BIN_EXE_visdom"),
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--console", server.url, "--project", "p-1",
+                 "--billing", "subscription"],
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("Claude Desktop was not opened"), "{err}");
+    assert!(err.contains("paid by a Claude subscription"), "{err}");
+    assert!(lines(&opener_log).is_empty(), "{:?}", lines(&opener_log));
+    assert!(server
+        .requests()
+        .iter()
+        .all(|r| r.route != "POST /api/me/keys"));
+}
+
+/// The cross-project warning does not depend on how the helper's options
+/// are ordered.
+#[test]
+fn another_project_is_warned_of_whatever_the_order_of_the_options() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": env!("CARGO_BIN_EXE_visdom"),
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--project", "p-other", "--console", server.url],
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("warning: the Claude app is set to AI Gateway project \"p-other\""),
+        "{err}"
+    );
+}
+
 #[test]
 fn an_app_on_another_endpoint_is_not_on_the_gateway() {
     let server = desktop_gateway_server("per_agent");

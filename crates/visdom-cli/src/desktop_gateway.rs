@@ -797,21 +797,49 @@ pub fn judge_for(
         .get("inferenceCredentialHelperArgs")
         .and_then(Value::as_array)
         .and_then(|args| args.iter().map(Value::as_str).collect());
-    match (by_visdom, args.as_deref()) {
-        (true, Some([HELPER_COMMAND, "--console", console, "--project", project]))
-            if base_url(console) == base_url(console_url) =>
-        {
-            if *project == project_id {
-                State::Matches(origin)
-            } else {
-                State::OtherProject {
-                    origin,
-                    project_id: project.to_string(),
-                }
-            }
-        }
-        _ => State::OtherCredential(origin),
+    // The project is read from the options wherever they stand: the helper
+    // takes them in any order, and visdom's own options before the command.
+    let args = args.unwrap_or_default();
+    // A helper asking for a subscription key is not a project's key: it is
+    // told apart by [`helper_bills_subscription`] and never called set up.
+    let subscription = helper_option(&args, "--billing") == Some("subscription");
+    let named = (by_visdom && !subscription && args.contains(&HELPER_COMMAND))
+        .then(|| {
+            helper_option(&args, "--console")
+                .filter(|console| base_url(console) == base_url(console_url))
+                .and(helper_option(&args, "--project"))
+        })
+        .flatten();
+    match named {
+        Some(project) if project == project_id => State::Matches(origin),
+        Some(project) => State::OtherProject {
+            origin,
+            project_id: project.to_string(),
+        },
+        None => State::OtherCredential(origin),
     }
+}
+
+/// The value of the option `name` among a helper's arguments, given as
+/// `--name value` or `--name=value`, wherever it stands.
+fn helper_option<'a, S: AsRef<str>>(args: &'a [S], name: &str) -> Option<&'a str> {
+    args.iter().enumerate().find_map(|(i, arg)| {
+        let arg = arg.as_ref();
+        if arg == name {
+            args.get(i + 1).map(AsRef::as_ref)
+        } else {
+            arg.strip_prefix(name)?.strip_prefix('=')
+        }
+    })
+}
+
+/// Whether the `visdom` helper the app is configured with asks for a key
+/// paid by a Claude subscription. The app cannot use one: a subscription
+/// call needs the claude.ai sign-in, which an app on a gateway does not
+/// have.
+pub fn helper_bills_subscription(applied: &Applied, platform: &Platform) -> bool {
+    applied_helper(applied, platform)
+        .is_some_and(|(_, args)| helper_option(&args, "--billing") == Some("subscription"))
 }
 
 #[cfg(test)]
@@ -1629,5 +1657,87 @@ mod tests {
         );
         assert_eq!(key(json!({"inferenceProvider": "gateway"})), None);
         assert_eq!(static_key(&Applied::None, &Platform::Linux), None);
+    }
+
+    #[test]
+    fn the_project_is_read_from_the_helpers_options_in_any_order() {
+        let w = wanted();
+        let judged = |args: Value| {
+            judge(
+                &applied_local(with(generated(), "inferenceCredentialHelperArgs", args)),
+                &w,
+                &Platform::Linux,
+            )
+        };
+        let console = "https://console.example";
+        assert_eq!(
+            judged(json!([
+                "--billing",
+                "project",
+                "gateway-key",
+                "--project",
+                "p-1",
+                "--console",
+                console
+            ])),
+            State::Matches(Origin::Local)
+        );
+        assert_eq!(
+            judged(json!([
+                "gateway-key",
+                "--project=p-2",
+                format!("--console={console}")
+            ])),
+            State::OtherProject {
+                origin: Origin::Local,
+                project_id: "p-2".into()
+            }
+        );
+        // Another console, or no project named: not ours to name a project of.
+        assert_eq!(
+            judged(json!([
+                "gateway-key",
+                "--console",
+                "https://other.example",
+                "--project",
+                "p-1"
+            ])),
+            State::OtherCredential(Origin::Local)
+        );
+        assert_eq!(
+            judged(json!(["gateway-key", "--console", console])),
+            State::OtherCredential(Origin::Local)
+        );
+    }
+
+    #[test]
+    fn a_helper_asking_for_a_subscription_key_is_told_apart() {
+        let asks = |args: Value| {
+            helper_bills_subscription(
+                &applied_local(with(generated(), "inferenceCredentialHelperArgs", args)),
+                &Platform::Linux,
+            )
+        };
+        assert!(asks(json!([
+            "gateway-key",
+            "--project",
+            "p-1",
+            "--billing",
+            "subscription"
+        ])));
+        assert!(asks(json!([
+            "--billing=subscription",
+            "gateway-key",
+            "--project",
+            "p-1"
+        ])));
+        assert!(!asks(json!([
+            "gateway-key",
+            "--project",
+            "p-1",
+            "--billing",
+            "project"
+        ])));
+        assert!(!asks(json!(["gateway-key", "--project", "p-1"])));
     }
 }

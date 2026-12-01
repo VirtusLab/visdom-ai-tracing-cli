@@ -1571,6 +1571,14 @@ fn app_key_is_taken(
     platform: &Platform,
     llm_url: &str,
 ) -> bool {
+    // A subscription key would be taken by the gateway and still be of no
+    // use to the app: said before the helper is run.
+    if desktop_gateway::helper_bills_subscription(applied, platform) {
+        not_opened(&format!(
+            "{}; or use --surface terminal",
+            desktop::SUBSCRIPTION_HELPER
+        ));
+    }
     let ask = || visdom_cli::components::desktop::applied_helper_key(applied, platform);
     let http = launch::key_http_client();
     let taken = |key: &str| runtime.block_on(visdom_cli::gateway::models(&http, llm_url, key));
