@@ -1,5 +1,6 @@
 //! Deciding whether a newer `visdom` is published, and how to update to it.
-//! Pure functions only: fetching and caching live elsewhere.
+//! The decision code is pure; fetching the published version and its small
+//! on-disk cache sit at the end.
 
 use std::path::{Path, PathBuf};
 
@@ -164,6 +165,132 @@ pub fn relaunch_path(channel: Channel, exe: &Path) -> PathBuf {
     exe.to_path_buf()
 }
 
+/// Set to a non-empty value to turn the update check off.
+pub const NO_CHECK_ENV: &str = "VISDOM_NO_UPDATE_CHECK";
+
+/// How long a fetched version is trusted.
+pub const CACHE_TTL_SECS: i64 = 6 * 60 * 60;
+
+const DEFAULT_INDEX_URL: &str = "https://index.crates.io/vi/sd/visdom-cli";
+const DEFAULT_FORMULA_URL: &str =
+    "https://raw.githubusercontent.com/VirtusLab/homebrew-visdom/HEAD/Formula/visdom.rb";
+
+/// Whether the check is turned off (`get` reads an environment variable).
+pub fn check_disabled(get: impl Fn(&str) -> Option<String>) -> bool {
+    get(NO_CHECK_ENV).is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Where the last answer is kept, beside `config.toml`.
+pub fn cache_path_in(config_root: &Path) -> PathBuf {
+    config_root.join("visdom").join("update-check.json")
+}
+
+/// Where the published version is read from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sources {
+    /// The crates.io sparse-index entry of `visdom-cli`.
+    pub index_url: String,
+    /// The Homebrew formula.
+    pub formula_url: String,
+}
+
+impl Sources {
+    /// The public sources; `VISDOM_UPDATE_INDEX_URL` and
+    /// `VISDOM_UPDATE_FORMULA_URL` override them (tests).
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Sources {
+        let pick = |name: &str, default: &str| {
+            get(name)
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| default.to_string())
+        };
+        Sources {
+            index_url: pick("VISDOM_UPDATE_INDEX_URL", DEFAULT_INDEX_URL),
+            formula_url: pick("VISDOM_UPDATE_FORMULA_URL", DEFAULT_FORMULA_URL),
+        }
+    }
+}
+
+/// The client for version lookups: 2 s for the whole request.
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .user_agent(concat!("visdom-cli/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .unwrap_or_default()
+}
+
+/// The version published in `channel`, from the cache when it is fresh, else
+/// fetched and cached. `None` on any failure.
+pub async fn published(
+    http: &reqwest::Client,
+    channel: Channel,
+    sources: &Sources,
+    cache: &Path,
+    now: i64,
+) -> Option<Version> {
+    if let Some(version) = read_cache(cache, channel, now) {
+        return Some(version);
+    }
+    let version = fetch(http, channel, sources).await?;
+    write_cache(cache, channel, version, now);
+    Some(version)
+}
+
+/// Drop the cached answer, e.g. after an update. Best effort.
+pub fn forget_cache(cache: &Path) {
+    let _ = std::fs::remove_file(cache);
+}
+
+async fn fetch(http: &reqwest::Client, channel: Channel, sources: &Sources) -> Option<Version> {
+    let url = match channel {
+        Channel::Brew => &sources.formula_url,
+        Channel::Cargo | Channel::Unknown => &sources.index_url,
+    };
+    let response = http.get(url).send().await.ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let body = response.text().await.ok()?;
+    match channel {
+        Channel::Brew => version_in_formula(&body),
+        Channel::Cargo | Channel::Unknown => latest_in_index(&body),
+    }
+}
+
+fn read_cache(cache: &Path, channel: Channel, now: i64) -> Option<Version> {
+    let entry: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cache).ok()?).ok()?;
+    if entry.get("channel")?.as_str()? != channel.name() {
+        return None;
+    }
+    let age = now.checked_sub(entry.get("checked_at")?.as_i64()?)?;
+    if !(0..CACHE_TTL_SECS).contains(&age) {
+        return None;
+    }
+    Version::parse(entry.get("version")?.as_str()?)
+}
+
+fn write_cache(cache: &Path, channel: Channel, version: Version, now: i64) {
+    let entry = serde_json::json!({
+        "channel": channel.name(),
+        "version": version.to_string(),
+        "checked_at": now,
+    });
+    let _ = write_atomically(cache, &entry.to_string());
+}
+
+fn write_atomically(path: &Path, body: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, body)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +437,160 @@ mod tests {
             relaunch_path(Channel::Cargo, Path::new("/home/u/.cargo/bin/visdom")),
             PathBuf::from("/home/u/.cargo/bin/visdom")
         );
+    }
+
+    use crate::test_http::MockServer;
+
+    const INDEX_BODY: &str =
+        "{\"vers\":\"1.9.0\",\"yanked\":false}\n{\"vers\":\"1.10.0\",\"yanked\":false}\n";
+    const FORMULA_BODY: &str = "class Visdom < Formula\n  version \"1.4.0\"\nend\n";
+
+    fn sources(server: &MockServer) -> Sources {
+        Sources {
+            index_url: format!("{}/index", server.url),
+            formula_url: format!("{}/formula", server.url),
+        }
+    }
+
+    fn server() -> MockServer {
+        MockServer::start(&[
+            ("GET /index", 200, INDEX_BODY),
+            ("GET /formula", 200, FORMULA_BODY),
+        ])
+    }
+
+    fn v(s: &str) -> Option<Version> {
+        Version::parse(s)
+    }
+
+    #[tokio::test]
+    async fn cargo_and_unknown_read_the_index_brew_reads_the_formula() {
+        let server = server();
+        let s = sources(&server);
+        let dir = tempfile::TempDir::new().unwrap();
+        let http = http_client();
+        let at = |name: &str| dir.path().join(name);
+        assert_eq!(
+            published(&http, Channel::Cargo, &s, &at("a"), 1000).await,
+            v("1.10.0")
+        );
+        assert_eq!(
+            published(&http, Channel::Unknown, &s, &at("b"), 1000).await,
+            v("1.10.0")
+        );
+        assert_eq!(
+            published(&http, Channel::Brew, &s, &at("c"), 1000).await,
+            v("1.4.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_cache_answers_without_a_request() {
+        let server = server();
+        let s = sources(&server);
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = cache_path_in(dir.path());
+        let http = http_client();
+        let first = published(&http, Channel::Cargo, &s, &cache, 1000).await;
+        let second = published(&http, Channel::Cargo, &s, &cache, 1000 + CACHE_TTL_SECS - 1).await;
+        assert_eq!(first, v("1.10.0"));
+        assert_eq!(second, first);
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stale_cache_is_refetched() {
+        let server = server();
+        let s = sources(&server);
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = cache_path_in(dir.path());
+        let http = http_client();
+        published(&http, Channel::Cargo, &s, &cache, 1000).await;
+        let again = published(&http, Channel::Cargo, &s, &cache, 1000 + CACHE_TTL_SECS).await;
+        assert_eq!(again, v("1.10.0"));
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cache_for_another_channel_is_not_used() {
+        let server = server();
+        let s = sources(&server);
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = cache_path_in(dir.path());
+        let http = http_client();
+        published(&http, Channel::Cargo, &s, &cache, 1000).await;
+        let brew = published(&http, Channel::Brew, &s, &cache, 1001).await;
+        assert_eq!(brew, v("1.4.0"));
+        assert_eq!(server.routes(), ["GET /index", "GET /formula"]);
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_or_future_cache_is_ignored() {
+        let server = server();
+        let s = sources(&server);
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = cache_path_in(dir.path());
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        let http = http_client();
+        std::fs::write(&cache, "not json").unwrap();
+        assert_eq!(
+            published(&http, Channel::Cargo, &s, &cache, 1000).await,
+            v("1.10.0")
+        );
+        std::fs::write(
+            &cache,
+            r#"{"channel":"cargo","version":"9.9.9","checked_at":1100}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            published(&http, Channel::Cargo, &s, &cache, 1000).await,
+            v("1.10.0")
+        );
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failures_give_none_and_cache_nothing() {
+        let server =
+            MockServer::start(&[("GET /index", 500, "boom"), ("GET /formula", 200, "<html>")]);
+        let http = http_client();
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = cache_path_in(dir.path());
+        let mut s = sources(&server);
+        assert_eq!(
+            published(&http, Channel::Cargo, &s, &cache, 1000).await,
+            None
+        );
+        assert_eq!(
+            published(&http, Channel::Brew, &s, &cache, 1000).await,
+            None
+        );
+        s.index_url = "http://127.0.0.1:1".to_string();
+        assert_eq!(
+            published(&http, Channel::Cargo, &s, &cache, 1000).await,
+            None
+        );
+        assert!(!cache.exists());
+    }
+
+    #[test]
+    fn check_disabled_reads_a_non_empty_value() {
+        let env = |value: Option<&'static str>| move |_: &str| value.map(String::from);
+        assert!(check_disabled(env(Some("1"))));
+        assert!(!check_disabled(env(Some(""))));
+        assert!(!check_disabled(env(Some("  "))));
+        assert!(!check_disabled(env(None)));
+    }
+
+    #[test]
+    fn sources_default_and_override() {
+        let none = Sources::from_env(|_| None);
+        assert_eq!(none.index_url, DEFAULT_INDEX_URL);
+        assert_eq!(none.formula_url, DEFAULT_FORMULA_URL);
+        let set = Sources::from_env(|k| {
+            (k == "VISDOM_UPDATE_INDEX_URL").then(|| "http://x/i".to_string())
+        });
+        assert_eq!(set.index_url, "http://x/i");
+        assert_eq!(set.formula_url, DEFAULT_FORMULA_URL);
     }
 }
