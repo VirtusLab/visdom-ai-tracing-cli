@@ -944,6 +944,49 @@ fn a_key_helper_that_cannot_renew_fails_without_printing_anything() {
     );
 }
 
+/// What the Claude Desktop app runs as its credential helper: outside any
+/// repository, with next to nothing in the environment. The key, and nothing
+/// else, is what it reads.
+#[test]
+fn the_key_helper_answers_outside_any_repository_with_a_bare_environment() {
+    let server = MockServer::start(&[ISSUE]);
+    let (sb, _log) = sandbox(&server);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let as_the_app = |sb: &Sandbox| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_visdom"))
+            .current_dir(elsewhere.path())
+            .env_clear()
+            .env("HOME", sb.home.path())
+            .env("XDG_CONFIG_HOME", sb.home.path().join(".config"))
+            .env("XDG_STATE_HOME", sb.home.path().join(".local/state"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("CLAUDE_HELPER_CONTEXT", "interactive")
+            .stdin(std::process::Stdio::null())
+            .args(["gateway-key", "--console", &server.url, "--project", "p-1"])
+            .output()
+            .unwrap()
+    };
+    // A new key is issued with the stored login...
+    let output = as_the_app(&sb);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "sk-personal\n");
+    assert_eq!(stderr(&output), "");
+    // ...and the kept one is handed out without asking anybody.
+    let output = as_the_app(&sb);
+    assert_eq!(stdout(&output), "sk-personal\n");
+    assert_eq!(stderr(&output), "");
+    assert_eq!(server.requests().len(), 1);
+
+    // Without a login: nothing on stdout, and one line that says what to do.
+    let anonymous = Sandbox::new();
+    let output = as_the_app(&anonymous);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    let said = stderr(&output);
+    assert!(said.contains("visdom login"), "{said}");
+    assert_eq!(said.trim_end().lines().count(), 1, "{said}");
+}
+
 #[test]
 fn logging_out_forgets_the_kept_keys() {
     let server = MockServer::start(&[ISSUE]);
@@ -2590,4 +2633,915 @@ fn exited(child: &mut std::process::Child) -> std::process::ExitStatus {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+/// A sandbox for a gateway session in the Claude Desktop app: logged in to
+/// `server`, the app installed, a stand-in for the terminal CLI and a
+/// stand-in link opener. Returns the `PATH` to run with and the opener's log.
+fn desktop_gateway_sandbox(
+    server: &MockServer,
+) -> (Sandbox, std::ffi::OsString, std::path::PathBuf) {
+    let (sb, _log) = sandbox(server);
+    sb.fake_app();
+    let (opener_dir, opener_log) = sb.fake_opener(0);
+    let mut dirs = vec![opener_dir];
+    dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    (sb, std::env::join_paths(dirs).unwrap(), opener_log)
+}
+
+fn desktop_gateway_server(policy_name: &str) -> MockServer {
+    let settings = policy(policy_name);
+    MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        ONE_PROJECT,
+        ISSUE,
+        MODELS,
+    ])
+}
+
+fn generated_file(sb: &Sandbox) -> std::path::PathBuf {
+    sb.home
+        .path()
+        .join(".local/state/visdom/claude-desktop-gateway.json")
+}
+
+/// Put `config` where the app keeps the configuration it has applied.
+fn apply_in_the_app(sb: &Sandbox, config: &serde_json::Value) {
+    let library = sb.home.path().join(".config/Claude-3p/configLibrary");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(library.join("cfg-1.json"), config.to_string()).unwrap();
+    std::fs::write(
+        library.join("_meta.json"),
+        serde_json::json!({ "appliedId": "cfg-1" }).to_string(),
+    )
+    .unwrap();
+}
+
+fn desktop_gateway_launch(
+    sb: &Sandbox,
+    path: &std::ffi::OsStr,
+    more: &[&str],
+) -> std::process::Output {
+    sb.visdom(sb.repo.path())
+        .env("PATH", path)
+        .args(["--surface", "desktop", "--mode", "gateway"])
+        .args(more)
+        .output()
+        .unwrap()
+}
+
+/// The first launch: the app is not on the gateway, and nothing says it is.
+/// The file to import is written (without a key), the steps are printed, the
+/// app is opened so they can be done, and the exit code says "not yet".
+#[test]
+fn a_desktop_gateway_launch_writes_the_configuration_and_says_the_app_is_not_set_up() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(3), "{err}");
+
+    let file = generated_file(&sb);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(config["inferenceProvider"], "gateway");
+    assert_eq!(config["inferenceGatewayBaseUrl"], server.url.as_str());
+    assert_eq!(
+        config["inferenceCredentialHelperArgs"],
+        serde_json::json!(["gateway-key", "--console", server.url, "--project", "p-1"])
+    );
+    assert_eq!(config["inferenceCredentialHelperTtlSec"], 300);
+    assert_eq!(
+        config["inferenceModels"],
+        serde_json::json!(["claude-sonnet", "gpt-general"])
+    );
+    let helper = config["inferenceCredentialHelper"].as_str().unwrap();
+    assert!(Path::new(helper).is_absolute(), "{helper}");
+    assert!(!text.contains("sk-personal"), "no key in the file: {text}");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    for part in [
+        "Enable Developer Mode",
+        "Import configuration…",
+        "Relaunch now",
+        "the app is NOT on the AI Gateway yet",
+        "Choose this folder in the app:",
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    assert!(err.contains(&file.display().to_string()), "{err}");
+    assert!(!err.contains("sk-personal"), "{err}");
+    assert!(!err.contains("requires the gateway"), "{err}");
+    assert_eq!(lines(&opener_log), ["claude://code/new"]);
+}
+
+#[test]
+fn where_the_workspace_requires_the_gateway_the_line_says_what_happens_until_the_import() {
+    let server = desktop_gateway_server("enforced");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    let output = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .args(["--surface", "desktop"])
+        .output()
+        .unwrap();
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(3), "{err}");
+    assert!(err.contains("The workspace requires the gateway"), "{err}");
+    assert!(err.contains("do not go through it"), "{err}");
+}
+
+/// Once the developer has imported the file, the launch says what the app is
+/// configured for: no more, since no session was seen using it.
+#[test]
+fn a_desktop_gateway_launch_into_an_app_that_is_set_up_says_so() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    assert_eq!(
+        desktop_gateway_launch(&sb, &path, &[]).status.code(),
+        Some(3)
+    );
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(generated_file(&sb)).unwrap()).unwrap();
+    apply_in_the_app(&sb, &config);
+
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains(
+            "opened Claude Desktop; the app is configured for the AI Gateway project \"alpha\"."
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("went through"), "{err}");
+    assert!(!err.contains("Import configuration"), "{err}");
+    assert_eq!(lines(&opener_log).len(), 2);
+}
+
+/// The app has one project for every folder. In a repository of another one
+/// the launch says so, clearly, and opens the app all the same.
+#[test]
+fn an_app_set_to_another_project_is_opened_with_a_warning() {
+    let server = desktop_gateway_server("enforced");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": env!("CARGO_BIN_EXE_visdom"),
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--console", server.url, "--project", "p-other"],
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    for part in [
+        "warning: the Claude app is set to AI Gateway project \"p-other\"; this repository \
+         belongs to \"alpha\".",
+        "are billed and recorded under \"p-other\"",
+        "still traced to this repository by the hooks",
+        "To move the whole app to \"alpha\": visdom desktop config",
+        "the app is configured for the AI Gateway project \"p-other\"",
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    assert_eq!(lines(&opener_log), ["claude://code/new"]);
+    // The app uses its own project's key: none was asked for this
+    // repository's project, and no file to import was written.
+    let issued: Vec<String> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.route == "POST /api/me/keys")
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(issued.len(), 1, "{issued:?}");
+    assert!(issued[0].contains("p-other"), "{issued:?}");
+    assert!(!generated_file(&sb).exists());
+}
+
+/// The app gets its key from the helper it is configured with, not from the
+/// `visdom` that was just run: a helper that is gone gives the app no key,
+/// whatever this repository's key does.
+#[test]
+fn an_app_whose_key_helper_fails_is_not_opened() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": "/nonexistent/old/visdom",
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--console", server.url, "--project", "p-1"],
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("Claude Desktop was not opened"), "{err}");
+    assert!(err.contains("CANNOT get an AI Gateway key"), "{err}");
+    assert!(err.contains("/nonexistent/old/visdom"), "{err}");
+    assert!(
+        !err.contains("the app is configured for the AI Gateway project"),
+        "{err}"
+    );
+    assert!(err.contains("visdom desktop config"), "{err}");
+    // Not opened, and nothing asked of the gateway for this launch's sake.
+    assert!(lines(&opener_log).is_empty(), "{:?}", lines(&opener_log));
+    assert!(!generated_file(&sb).exists());
+}
+
+/// Any `visdom` helper on this gateway is the app's source of keys, also one
+/// whose arguments `visdom` does not read a project from: when it fails the
+/// app is not opened, whatever this repository's own key does.
+#[test]
+fn a_failing_helper_with_other_arguments_stops_the_launch_too() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": "/nonexistent/old/visdom",
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--project", "p-1", "--console", server.url, "--billing", "project"],
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("Claude Desktop was not opened"), "{err}");
+    assert!(err.contains("CANNOT get an AI Gateway key"), "{err}");
+    assert!(lines(&opener_log).is_empty(), "{:?}", lines(&opener_log));
+}
+
+/// A helper that prints a key is not yet a gateway that takes it: the key
+/// the app would send is tried on the gateway before the app is opened, also
+/// for another project, where no key of this repository's is asked for.
+#[test]
+fn a_key_the_gateway_does_not_take_stops_the_launch() {
+    let settings = policy("enforced");
+    let server = MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        ONE_PROJECT,
+        ISSUE,
+        ("GET /v1/models", 401, r#"{"error":"revoked"}"#),
+    ]);
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": env!("CARGO_BIN_EXE_visdom"),
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--console", server.url, "--project", "p-other"],
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("Claude Desktop was not opened"), "{err}");
+    assert!(
+        err.contains("cannot be used with the key the app is configured to show it"),
+        "{err}"
+    );
+    assert!(!err.contains("sk-personal"), "{err}");
+    assert!(lines(&opener_log).is_empty(), "{:?}", lines(&opener_log));
+    // The rejected key was set aside and another asked for, once; all for
+    // the app's project.
+    let issued: Vec<String> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.route == "POST /api/me/keys")
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(issued.len(), 2, "{issued:?}");
+    assert!(issued.iter().all(|b| b.contains("p-other")), "{issued:?}");
+}
+
+/// This gateway's address with no key and no key helper is not a credential
+/// of somebody else's: the app has nothing to show the gateway.
+#[test]
+fn an_app_on_this_gateway_with_no_credential_is_not_set_up() {
+    let server = desktop_gateway_server("enforced");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(3), "{err}");
+    for part in [
+        "with no key and no key helper",
+        "Import configuration",
+        "the app is NOT on the AI Gateway yet",
+        "until then sessions in the app do not go through it",
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    assert!(!err.contains("directly to Anthropic"), "{err}");
+    assert!(!err.contains("credential that is not visdom's"), "{err}");
+}
+
+/// An app on this gateway with somebody else's key helper (an
+/// administrator's) needs nothing of this repository's session: it is opened
+/// although no key can be issued here, and no file is written for an import
+/// nobody asked for.
+#[test]
+fn an_app_with_somebody_elses_helper_is_opened_without_a_key_of_this_repository() {
+    let settings = policy("per_agent");
+    let server = MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        ONE_PROJECT,
+        ("POST /api/me/keys", 403, r#"{"error":"no key for you"}"#),
+        MODELS,
+    ]);
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": "/opt/corp/get-key",
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    assert!(err.contains("credential that is not visdom's"), "{err}");
+    assert_eq!(lines(&opener_log), ["claude://code/new"]);
+    assert_eq!(count(&server, "POST /api/me/keys"), 0);
+    assert!(!generated_file(&sb).exists());
+}
+
+/// The app runs its key helper without this terminal session's variables,
+/// so the launch does too: a helper that answers only with them would not
+/// answer the app.
+#[test]
+fn the_apps_helper_is_run_without_this_sessions_variables() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    let dir = sb.home.path().join("helper");
+    std::fs::create_dir_all(&dir).unwrap();
+    let helper = dir.join("visdom");
+    let log = dir.join("env.log");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\nenv > '{}'\necho sk-from-the-helper\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": helper,
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--console", server.url, "--project", "p-1"],
+        }),
+    );
+    let output = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .env("VISDOM_SESSION_ID", "s-1")
+        .env("CLAUDE_CODE_SOMETHING", "1")
+        .env("KEPT_FOR_THE_HELPER", "1")
+        .args(["--surface", "desktop", "--mode", "gateway"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let seen = std::fs::read_to_string(&log).unwrap();
+    assert!(seen.contains("KEPT_FOR_THE_HELPER=1"), "{seen}");
+    assert!(!seen.contains("VISDOM_SESSION_ID"), "{seen}");
+    assert!(!seen.contains("CLAUDE_CODE_SOMETHING"), "{seen}");
+}
+
+/// An app whose configuration cannot be read may still need the import: the
+/// file is written, and the launch says where it is and what to do with it.
+#[test]
+fn an_app_that_cannot_be_read_is_told_where_the_file_is() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    let library = sb.home.path().join(".config/Claude-3p/configLibrary");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(library.join("_meta.json"), r#"{"somethingElse":1}"#).unwrap();
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    let file = generated_file(&sb);
+    assert!(file.exists());
+    for part in [
+        "could not be read",
+        "Import configuration…",
+        "cannot say whether the app is on the AI Gateway",
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    assert!(err.contains(&file.display().to_string()), "{err}");
+    assert_eq!(lines(&opener_log), ["claude://code/new"]);
+}
+
+/// `doctor` shows this gateway only the key of a helper that is for this
+/// gateway. An app on another one has a helper for that one: it is not run,
+/// and its key is not sent here.
+#[test]
+fn doctor_does_not_try_the_helper_of_another_gateway_here() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": "https://elsewhere.example",
+            "inferenceCredentialHelper": "/nonexistent/other/visdom",
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--console", "https://console.elsewhere.example", "--project", "p-x"],
+        }),
+    );
+    let output = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .args([
+            "doctor",
+            "--surface",
+            "desktop",
+            "--mode",
+            "gateway",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let text = stdout(&output);
+    let found: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let helper = found
+        .as_array()
+        .or_else(|| found["findings"].as_array())
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "desktop.gateway_helper")
+        .unwrap_or_else(|| panic!("no desktop.gateway_helper in {text}"))
+        .clone();
+    let message = helper["message"].as_str().unwrap();
+    assert_eq!(helper["severity"], "ok", "{helper}");
+    assert!(message.contains("not what it runs today"), "{helper}");
+    assert!(!message.contains("/nonexistent/other/visdom"), "{helper}");
+}
+
+/// A matching app is opened on the strength of its own key: this
+/// repository's session is not prepared a second time, so no other key is
+/// issued behind the app's back.
+#[test]
+fn a_matching_app_is_opened_without_another_key() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    desktop_gateway_launch(&sb, &path, &[]);
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(generated_file(&sb)).unwrap()).unwrap();
+    apply_in_the_app(&sb, &config);
+    let issued = |server: &MockServer| {
+        server
+            .requests()
+            .into_iter()
+            .filter(|r| r.route == "POST /api/me/keys")
+            .count()
+    };
+    let before = issued(&server);
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(issued(&server), before);
+}
+
+/// `desktop config` says "nothing to import" only when the app has the very
+/// settings of the file: a helper at another path is still to be imported.
+#[test]
+fn desktop_config_does_not_call_a_moved_helper_applied() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    let config = |sb: &Sandbox| {
+        let output = sb
+            .visdom(sb.repo.path())
+            .env("PATH", &path)
+            .args(["desktop", "config"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    config(&sb);
+    let mut applied: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(generated_file(&sb)).unwrap()).unwrap();
+    apply_in_the_app(&sb, &applied);
+    assert!(config(&sb).contains("nothing to import"));
+    applied["inferenceCredentialHelper"] = serde_json::json!("/old/place/visdom");
+    apply_in_the_app(&sb, &applied);
+    let out = config(&sb);
+    assert!(!out.contains("nothing to import"), "{out}");
+    assert!(
+        out.contains("import it to bring the app up to date"),
+        "{out}"
+    );
+}
+
+/// A static key in the app's configuration is what the app shows the
+/// gateway: it is tried as it is, and one the gateway refuses stops the
+/// launch whatever this repository's own key would do. It is never shown.
+#[test]
+fn a_static_key_the_gateway_does_not_take_stops_the_launch() {
+    let settings = policy("per_agent");
+    let server = MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        ONE_PROJECT,
+        ISSUE,
+        ("GET /v1/models", 401, r#"{"error":"revoked"}"#),
+    ]);
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceGatewayApiKey": "sk-static-secret",
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("Claude Desktop was not opened"), "{err}");
+    assert!(!err.contains("sk-static-secret"), "{err}");
+    assert!(lines(&opener_log).is_empty(), "{:?}", lines(&opener_log));
+    // No key was asked for this repository on the app's behalf.
+    assert!(server
+        .requests()
+        .iter()
+        .all(|r| r.route != "POST /api/me/keys"));
+}
+
+/// Doctor asks the gateway too: a helper that prints a key the gateway does
+/// not take is not reported as working.
+#[test]
+fn doctor_does_not_call_a_refused_key_a_working_helper() {
+    let settings = policy("per_agent");
+    let server = MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        ONE_PROJECT,
+        ISSUE,
+        ("GET /v1/models", 401, r#"{"error":"revoked"}"#),
+    ]);
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    let output = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .args(["doctor", "--surface", "desktop", "--mode", "gateway"])
+        .output()
+        .unwrap();
+    let out = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        out.contains("the key it gives is not one the AI Gateway takes"),
+        "{out}"
+    );
+    assert!(!out.contains("and the AI Gateway takes its key"), "{out}");
+    assert!(!out.contains("sk-personal"), "{out}");
+}
+
+/// An app that shows this gateway a static key runs no helper: doctor tries
+/// that key, says so under its own finding, and runs no helper in its place.
+#[test]
+fn doctor_tries_the_apps_static_key_and_runs_no_helper_for_it() {
+    let settings = policy("per_agent");
+    let server = MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        ONE_PROJECT,
+        ISSUE,
+        ("GET /v1/models", 401, r#"{"error":"revoked"}"#),
+    ]);
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceGatewayApiKey": "sk-static-secret",
+        }),
+    );
+    let output = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .args(["doctor", "--surface", "desktop", "--mode", "gateway"])
+        .output()
+        .unwrap();
+    let out = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        out.contains("does not take the static key the Claude app is configured with"),
+        "{out}"
+    );
+    assert!(!out.contains("the key helper"), "{out}");
+    assert!(!out.contains("sk-static-secret"), "{out}");
+    // No key was issued in the static one's place.
+    assert!(server
+        .requests()
+        .iter()
+        .all(|r| r.route != "POST /api/me/keys"));
+}
+
+/// A helper that asks for a subscription key gives the app nothing it can
+/// use, whatever the gateway says of the key: the app is not opened, and
+/// the helper is not run.
+#[test]
+fn an_app_whose_helper_asks_for_a_subscription_key_is_not_opened() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": env!("CARGO_BIN_EXE_visdom"),
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--console", server.url, "--project", "p-1",
+                 "--billing", "subscription"],
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("Claude Desktop was not opened"), "{err}");
+    assert!(err.contains("paid by a Claude subscription"), "{err}");
+    assert!(lines(&opener_log).is_empty(), "{:?}", lines(&opener_log));
+    assert!(server
+        .requests()
+        .iter()
+        .all(|r| r.route != "POST /api/me/keys"));
+}
+
+/// The cross-project warning does not depend on how the helper's options
+/// are ordered.
+#[test]
+fn another_project_is_warned_of_whatever_the_order_of_the_options() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": env!("CARGO_BIN_EXE_visdom"),
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--project", "p-other", "--console", server.url],
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("warning: the Claude app is set to AI Gateway project \"p-other\""),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_app_on_another_endpoint_is_not_on_the_gateway() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": "https://elsewhere.example",
+            "inferenceGatewayApiKey": "sk-static-secret",
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(3), "{err}");
+    assert!(
+        err.contains("configured for https://elsewhere.example"),
+        "{err}"
+    );
+    assert!(err.contains("NOT on the AI Gateway yet"), "{err}");
+    assert!(!err.contains("sk-static-secret"), "{err}");
+}
+
+/// A gateway session is opened by the app's link, which carries no
+/// arguments: said before anything is asked of the gateway or written.
+#[test]
+fn a_desktop_gateway_launch_takes_no_arguments() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    let output = desktop_gateway_launch(&sb, &path, &["--", "--continue"]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("--continue"), "{err}");
+    assert!(err.contains("--surface terminal"), "{err}");
+    assert!(!generated_file(&sb).exists());
+    assert!(lines(&opener_log).is_empty());
+    assert_eq!(count(&server, "POST /api/me/keys"), 0);
+}
+
+/// A gateway that cannot be used stops the launch: a desktop session never
+/// falls back to hooks behind the developer's back.
+#[test]
+fn a_gateway_that_cannot_be_used_opens_nothing() {
+    let settings = policy("per_agent");
+    let server = MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        NO_PROJECT,
+    ]);
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("Claude Desktop was not opened"), "{err}");
+    assert!(err.contains("--mode hooks"), "{err}");
+    assert!(lines(&opener_log).is_empty());
+    assert!(!generated_file(&sb).exists());
+}
+
+#[test]
+fn desktop_config_writes_or_prints_the_file_and_reset_removes_it() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    let run = |args: &[&str]| {
+        sb.visdom(sb.repo.path())
+            .env("PATH", &path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // For an administrator: the JSON and nothing else, and no file.
+    let printed = run(&["desktop", "config", "--print"]);
+    assert_eq!(printed.status.code(), Some(0), "{}", stderr(&printed));
+    let config: serde_json::Value = serde_json::from_str(&stdout(&printed)).unwrap();
+    assert_eq!(config["inferenceProvider"], "gateway");
+    assert!(config.get("inferenceGatewayApiKey").is_none());
+    assert!(!stdout(&printed).contains("sk-personal"));
+    assert!(!generated_file(&sb).exists());
+
+    let written = run(&["desktop", "config"]);
+    assert_eq!(written.status.code(), Some(0), "{}", stderr(&written));
+    let said = stdout(&written);
+    assert!(generated_file(&sb).exists());
+    for part in [
+        "\"alpha\"",
+        "Import configuration…",
+        "It holds no key",
+        "visdom desktop reset",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(
+        said.contains(&generated_file(&sb).display().to_string()),
+        "{said}"
+    );
+    // The app is not opened by either.
+    assert!(lines(&opener_log).is_empty());
+
+    // The way back leaves the app's own files alone.
+    apply_in_the_app(&sb, &config);
+    let reset = run(&["desktop", "reset"]);
+    assert_eq!(reset.status.code(), Some(0), "{}", stderr(&reset));
+    assert!(
+        stdout(&reset).contains("Anthropic sign-in"),
+        "{}",
+        stdout(&reset)
+    );
+    assert!(!generated_file(&sb).exists());
+    assert!(sb
+        .home
+        .path()
+        .join(".config/Claude-3p/configLibrary/cfg-1.json")
+        .exists());
+    // And once more, with nothing to remove.
+    assert_eq!(run(&["desktop", "reset"]).status.code(), Some(0));
+}
+
+#[test]
+fn desktop_config_refuses_a_subscription() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    let output = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .args(["--billing", "subscription", "desktop", "config"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("--billing project"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!generated_file(&sb).exists());
+}
+
+/// `doctor` keeps the facts apart: what the app is configured for, and
+/// whether the key helper answers the way the app runs it.
+#[test]
+fn doctor_reports_the_apps_configuration_and_the_key_helper() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    let doctor = || {
+        let output = sb
+            .visdom(sb.repo.path())
+            .env("PATH", &path)
+            .args([
+                "doctor",
+                "--surface",
+                "desktop",
+                "--mode",
+                "gateway",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let text = stdout(&output);
+        assert!(!text.contains("sk-personal"), "{text}");
+        let found: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let by_id = |id: &str| {
+            found
+                .as_array()
+                .or_else(|| found["findings"].as_array())
+                .unwrap()
+                .iter()
+                .find(|f| f["id"] == id)
+                .unwrap_or_else(|| panic!("no {id} in {text}"))
+                .clone()
+        };
+        (
+            by_id("desktop.gateway_config"),
+            by_id("desktop.gateway_helper"),
+        )
+    };
+    // The mode is what is asked for; on the desktop it is not said to be
+    // where sessions go.
+    let text = stdout(
+        &sb.visdom(sb.repo.path())
+            .env("PATH", &path)
+            .args(["doctor", "--surface", "desktop", "--mode", "gateway"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        !text.contains("sessions go through the AI Gateway"),
+        "{text}"
+    );
+    assert!(
+        text.contains("sessions are to go through the AI Gateway"),
+        "{text}"
+    );
+    let (config, helper) = doctor();
+    assert_eq!(config["severity"], "error", "{config}");
+    assert!(
+        config["message"]
+            .as_str()
+            .unwrap()
+            .contains("visdom desktop config"),
+        "{config}"
+    );
+    assert_eq!(helper["severity"], "ok", "{helper}");
+
+    let written = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .args(["desktop", "config", "--print"])
+        .output()
+        .unwrap();
+    apply_in_the_app(&sb, &serde_json::from_str(&stdout(&written)).unwrap());
+    let (config, _) = doctor();
+    assert_eq!(config["severity"], "ok", "{config}");
+    assert!(
+        config["message"].as_str().unwrap().contains("\"alpha\""),
+        "{config}"
+    );
 }

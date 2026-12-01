@@ -566,12 +566,19 @@ impl Session {
     /// Tracing, then the mode and the gateway, then bazaar.
     pub fn collect(&self) -> Vec<Finding> {
         let mut findings = tracing::check(&self.ctx);
-        findings.extend(gateway_checks::check(
-            &self.mode,
-            &self.policy,
-            self.gateway.as_ref(),
-            self.ctx.agent,
-        ));
+        findings.extend(
+            gateway_checks::check(
+                &self.mode,
+                &self.policy,
+                self.gateway.as_ref(),
+                self.ctx.agent,
+            )
+            .into_iter()
+            .map(|finding| match self.surface {
+                Surface::Desktop => for_the_desktop(finding),
+                Surface::Terminal => finding,
+            }),
+        );
         findings.extend(gateway_checks::billing_finding(
             &self.billing,
             &self.billing_use,
@@ -582,6 +589,8 @@ impl Session {
                 facts,
                 self.ctx.agent,
                 &self.mode,
+                crate::launch::session_billing(self),
+                self.gateway.as_ref(),
             ));
         }
         findings.extend(bazaar::check(
@@ -645,6 +654,38 @@ pub fn hook_instructions(env: &Environment) -> Option<String> {
     })
 }
 
+/// The mode finding, for the desktop surface. In the terminal `visdom` sends
+/// the agent through the gateway itself, so the mode says where sessions go.
+/// The Claude app goes where its own configuration says: there the mode is
+/// what is asked for, and the desktop findings say what the app is set to.
+fn for_the_desktop(mut finding: Finding) -> Finding {
+    if finding.id == "gateway.mode" {
+        finding.message = finding.message.replace(
+            "sessions go through the AI Gateway",
+            "sessions are to go through the AI Gateway — in the Claude app that depends on the \
+             app's own configuration, reported under Desktop",
+        );
+    }
+    // The terminal falls back to hooks when the gateway cannot be used and
+    // is not required. The app is not opened for a gateway session then.
+    if finding.id.starts_with("gateway.") {
+        for (terminal, desktop) in [
+            (
+                "the agent will be started with hooks tracing instead",
+                "the Claude app will not be opened for a gateway session (nothing falls back \
+                 to hooks there; use --mode hooks to ask for them)",
+            ),
+            (
+                "the agent will not be started",
+                "the Claude app will not be opened",
+            ),
+        ] {
+            finding.message = finding.message.replace(terminal, desktop);
+        }
+    }
+    finding
+}
+
 /// What the desktop surface is checked against on this machine, `claude`
 /// being the terminal CLI `visdom` opens the app with.
 fn desktop_facts(env: &Environment, claude: &str) -> DesktopFacts {
@@ -671,6 +712,10 @@ fn desktop_facts(env: &Environment, claude: &str) -> DesktopFacts {
         hook_path,
         bundled_version: bundled_version(&env.config_root),
         evidence: tracevault_cli::desktop_evidence::load(&env.config_root),
+        applied: crate::desktop_gateway::applied(&crate::desktop_gateway::sources(
+            &platform, &env.home, &read,
+        )),
+        gateway_helper: None,
         platform,
     }
 }
@@ -1028,5 +1073,31 @@ mod tests {
         });
         assert_eq!(result, Ok(()));
         assert!(tmp.path().join("here").exists());
+    }
+
+    #[test]
+    fn the_desktop_is_not_promised_the_terminals_fallback_to_hooks() {
+        let said = |message: &str| {
+            for_the_desktop(Finding::new(
+                "AI Gateway",
+                "gateway.project",
+                crate::finding::Severity::Error,
+                message,
+            ))
+            .message
+        };
+        let open = said("no project — the agent will be started with hooks tracing instead");
+        assert!(!open.contains("hooks tracing instead"), "{open}");
+        assert!(
+            open.contains("will not be opened for a gateway session"),
+            "{open}"
+        );
+        let required = said(
+            "no project — the workspace requires the AI Gateway, so the agent will not be started",
+        );
+        assert!(
+            required.ends_with("so the Claude app will not be opened"),
+            "{required}"
+        );
     }
 }

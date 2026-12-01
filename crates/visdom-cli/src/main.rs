@@ -9,9 +9,10 @@ use tracevault_cli::commands::stream::LAUNCHED_BY_VISDOM_ENV;
 use visdom_cli::agents::via_gateway::AgentCommand;
 use visdom_cli::agents::McpScope;
 use visdom_cli::billing::{self, Billing, BillingUse};
-use visdom_cli::cli::{VisdomCli, VisdomCommand};
+use visdom_cli::cli::{DesktopCommand, VisdomCli, VisdomCommand};
 use visdom_cli::components::CredentialState;
-use visdom_cli::desktop::{self, Closing};
+use visdom_cli::desktop::{self, Closing, GatewayClosing};
+use visdom_cli::desktop_gateway::{self, State, Wanted};
 use visdom_cli::doctor::git_toplevel;
 use visdom_cli::doctor::{fix, print_attention, Environment, RealExecutor, Session};
 use visdom_cli::finding::FixAction;
@@ -134,6 +135,23 @@ fn main() {
             project,
             billing,
         }) => gateway_key(&runtime, &console, &project, billing),
+        Some(VisdomCommand::Desktop {
+            command: DesktopCommand::Config { print },
+        }) => desktop_config(
+            &runtime,
+            Choices {
+                agent: cli.agent,
+                // The app's gateway configuration is what was asked for,
+                // whatever mode sessions here usually run in.
+                mode: Some(TracingMode::Gateway),
+                billing: cli.billing,
+                surface: Some(Surface::Desktop),
+            },
+            print,
+        ),
+        Some(VisdomCommand::Desktop {
+            command: DesktopCommand::Reset,
+        }) => desktop_reset(),
         Some(VisdomCommand::Env { agent }) => {
             env_script(&runtime, agent.or(cli.agent), cli.billing)
         }
@@ -330,11 +348,21 @@ fn init_surface(flag: Option<Surface>) {
         }
     };
     match interactive::save_surface(&path, surface) {
-        Ok(()) => eprintln!(
-            "Saved surface = \"{}\" to {}",
-            surface.name(),
-            path.display()
-        ),
+        Ok(()) => {
+            eprintln!(
+                "Saved surface = \"{}\" to {}",
+                surface.name(),
+                path.display()
+            );
+            if surface == Surface::Desktop {
+                // No new question: what desktop + gateway means, in a line.
+                eprintln!(
+                    "  Where sessions use the AI Gateway (tracing_mode = gateway), the whole \
+                     Claude app uses it: no claude.ai sign-in, the project pays, and one import \
+                     in the app (visdom desktop config)."
+                );
+            }
+        }
         Err(e) => {
             eprintln!("visdom: the surface could not be saved: {e}");
             eprintln!(
@@ -380,6 +408,7 @@ fn doctor(
     let env = Environment::current();
     let mut session = choices.gather(&env, runtime);
     check_subscription(&mut session, runtime, true, &[]);
+    check_desktop_key_helper(&mut session, runtime);
     let mut findings = session.collect();
     let policy = policy_for(fix_flag, yes, true, stdin_is_tty());
     if policy != FixPolicy::Never && findings.iter().any(|f| f.fix.is_some()) {
@@ -388,6 +417,7 @@ fn doctor(
         if fix(&findings, policy, &mut RealExecutor::new(json, policy)).applied {
             session = choices.gather(&env, runtime);
             check_subscription(&mut session, runtime, true, &[]);
+            check_desktop_key_helper(&mut session, runtime);
             findings = session.collect();
         }
     }
@@ -397,6 +427,184 @@ fn doctor(
         print!("{}", render_text(&findings));
     }
     exit(exit_code(&findings))
+}
+
+/// `doctor`, for a gateway session in the Claude Desktop app: run the key
+/// helper the way the app does, and keep whether it answered. Nothing for
+/// any other session, or one the desktop refuses.
+fn check_desktop_key_helper(session: &mut Session, runtime: &tokio::runtime::Runtime) {
+    if session.mode.mode != TracingMode::Gateway {
+        return;
+    }
+    let supported = surface::supports(
+        session.surface,
+        session.ctx.agent,
+        &session.mode,
+        launch::session_billing(session),
+        &Platform::current(),
+    )
+    .is_ok();
+    let (Some(Ok(plan)), Some(facts), true) =
+        (&session.gateway, session.desktop.as_mut(), supported)
+    else {
+        return;
+    };
+    let http = launch::key_http_client();
+    facts.gateway_helper = Some(visdom_cli::components::desktop::run_key_helper(
+        facts,
+        &helper_visdom(),
+        plan,
+        &|key| {
+            runtime
+                .block_on(visdom_cli::gateway::models(&http, &plan.llm_url, key))
+                .map(drop)
+                .map_err(|refused| refused.why)
+        },
+    ));
+}
+
+/// The `visdom` the Claude Desktop app is given as its key helper.
+fn helper_visdom() -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap_or_else(|_| "visdom".into());
+    desktop_gateway::helper_path(&exe, std::env::var_os("PATH").as_deref())
+}
+
+/// What the app must be set to for this session, with what the developer
+/// should know: the gateway is asked for a key and its models first, as for
+/// a terminal session.
+fn desktop_wanted(
+    session: &Session,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<(Wanted, Vec<String>), String> {
+    let visdom = helper_visdom();
+    let prepared = launch::prepare_gateway(session, runtime, &visdom, now())?;
+    let Some(Ok(plan)) = &session.gateway else {
+        return Err("this session is not in gateway mode".to_string());
+    };
+    Ok((
+        Wanted {
+            llm_url: plan.llm_url.clone(),
+            console_url: plan.console_url.clone(),
+            project_id: plan.project.id.clone(),
+            project_slug: plan.project.slug.clone(),
+            visdom,
+            models: desktop_gateway::models_in_order(
+                prepared.launch.model.as_deref(),
+                &prepared.pickable,
+            ),
+        },
+        prepared.notes,
+    ))
+}
+
+/// A session the desktop cannot run through the gateway: said, and exit 1.
+fn stop_unless_desktop_gateway(session: &Session) {
+    if session.mode.mode != TracingMode::Gateway {
+        eprintln!(
+            "visdom: sessions here are traced by hooks ({}), so the Claude Desktop app needs \
+             no AI Gateway configuration",
+            match session.mode.overruled {
+                Some(_) => "the workspace's AI traffic policy does not allow the gateway",
+                None => "the tracing mode",
+            }
+        );
+        exit(1);
+    }
+    if let Err(why) = surface::supports(
+        Surface::Desktop,
+        session.ctx.agent,
+        &session.mode,
+        launch::session_billing(session),
+        &Platform::current(),
+    ) {
+        eprintln!("{}", surface::refusal(&why));
+        exit(1);
+    }
+}
+
+/// `visdom desktop config`: the app's gateway configuration for this
+/// project, written where `visdom` keeps its private files (or printed), and
+/// the steps that load it in the app. The import is the developer's: nothing
+/// here changes the app.
+fn desktop_config(runtime: &tokio::runtime::Runtime, choices: Choices, print: bool) -> ! {
+    let env = Environment::current();
+    let session = choices.gather(&env, runtime);
+    stop_unless_desktop_gateway(&session);
+    let fail = |why: &str| -> ! {
+        eprintln!("visdom: {why}");
+        exit(1)
+    };
+    let (wanted, notes) = desktop_wanted(&session, runtime).unwrap_or_else(|why| fail(&why));
+    for note in notes {
+        eprintln!("visdom: warning: {note}");
+    }
+    let config = desktop_gateway::config_json(&wanted, &Platform::current())
+        .unwrap_or_else(|why| fail(&why));
+    if print {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&config).unwrap_or_else(|e| fail(&e.to_string()))
+        );
+        exit(0)
+    }
+    let dir = launch::private_dir(&session.config_root);
+    let file = desktop_gateway::write_config(&dir, &config).unwrap_or_else(|e| {
+        fail(&format!(
+            "the configuration could not be written to {}: {e}",
+            dir.display()
+        ))
+    });
+    println!(
+        "Wrote the Claude Desktop configuration for the AI Gateway project \"{}\" to {}",
+        wanted.project_slug,
+        file.display()
+    );
+    println!("It holds no key: the app asks visdom for one when it needs it.");
+    println!("To load it:");
+    println!("{}", desktop_gateway::import_steps(&file));
+    let applied = session.desktop.as_ref().map(|facts| &facts.applied);
+    let same = applied.is_some_and(|applied| desktop_gateway::has_all_of(applied, &config));
+    match applied.map(|applied| desktop_gateway::judge(applied, &wanted, &Platform::current())) {
+        Some(State::Matches(_)) if same => {
+            println!("The app already has this configuration applied: nothing to import.")
+        }
+        Some(State::Matches(_)) => println!(
+            "The app is set to this project with other settings than this file's (the key \
+             helper's path or the models): import it to bring the app up to date."
+        ),
+        Some(State::OtherProject { project_id, .. }) => println!(
+            "The app is now set to the AI Gateway project \"{project_id}\": importing this moves \
+             the whole app, in every folder, to \"{}\".",
+            wanted.project_slug
+        ),
+        _ => {}
+    }
+    println!("To go back to the claude.ai sign-in: visdom desktop reset");
+    exit(0)
+}
+
+/// `visdom desktop reset`: the way back. The app's own files are the app's;
+/// only the file `visdom` wrote is removed.
+fn desktop_reset() -> ! {
+    let env = Environment::current();
+    let dir = launch::private_dir(&env.config_root);
+    println!("To take the Claude Desktop app back to the claude.ai sign-in:");
+    println!("{}", desktop_gateway::reset_steps());
+    match desktop_gateway::remove_config(&dir) {
+        Ok(true) => println!(
+            "Removed {}",
+            dir.join(desktop_gateway::CONFIG_FILE).display()
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!(
+                "visdom: {} could not be removed: {e}",
+                dir.join(desktop_gateway::CONFIG_FILE).display()
+            );
+            exit(1)
+        }
+    }
+    exit(0)
 }
 
 /// Check that a session on the developer's Claude subscription can work here
@@ -1215,12 +1423,31 @@ fn desktop_open(
     agent_args: &[String],
 ) -> desktop::DesktopOpen {
     let platform = Platform::current();
-    let args = surface::supports(session.surface, session.ctx.agent, &session.mode, &platform)
-        .and_then(|()| surface::desktop_args(&platform, agent_args))
-        .unwrap_or_else(|why| {
-            eprintln!("{}", surface::refusal(&why));
-            exit(1)
-        });
+    // An app in third-party mode, whatever sent it there and whatever this
+    // session's mode, has no claude.ai sign-in for `claude --desktop`: it is
+    // opened by link, which carries no arguments.
+    let by_link = session.mode.mode == TracingMode::Gateway
+        || session
+            .desktop
+            .as_ref()
+            .is_some_and(|facts| desktop_gateway::third_party(&facts.applied));
+    let opened_as = if by_link {
+        TracingMode::Gateway
+    } else {
+        session.mode.mode
+    };
+    let args = surface::supports(
+        session.surface,
+        session.ctx.agent,
+        &session.mode,
+        launch::session_billing(session),
+        &platform,
+    )
+    .and_then(|()| surface::desktop_args(&platform, opened_as, agent_args))
+    .unwrap_or_else(|why| {
+        eprintln!("{}", surface::refusal(&why));
+        exit(1)
+    });
     let back = format!(
         "use --surface terminal (or {}=terminal)",
         surface::SURFACE_ENV
@@ -1247,6 +1474,7 @@ fn desktop_open(
         &session.ctx.workdir.start_dir,
         &args,
         &names,
+        by_link,
     );
     if open.needs_terminal && !(stdin_is_tty() && std::io::stdout().is_terminal()) {
         not_opened(&format!(
@@ -1262,6 +1490,21 @@ fn desktop_open(
 fn open_desktop(open: desktop::DesktopOpen, session: &Session) -> ! {
     let closing = desktop::closing_for(&session.collect());
     let choose = open.choose_folder.clone();
+    // A hooks session in an app that is on a gateway: worth a line, since
+    // the app's model calls go there whatever this session's mode is.
+    let on_gateway = session
+        .desktop
+        .as_ref()
+        .and_then(|facts| desktop_gateway::gateway_address(&facts.applied));
+    let closing_line = |closing: &Closing, choose: Option<&std::path::Path>| {
+        let mut line = desktop::closing_line(closing, choose);
+        if let (Some(address), false) = (&on_gateway, matches!(closing, Closing::NotOpened(_))) {
+            line.push_str(&format!(
+                " The app is configured for a gateway ({address})."
+            ));
+        }
+        line
+    };
     // What `visdom doctor` measures a traced session against. Best effort.
     let opened = || {
         let _ = tracevault_cli::desktop_evidence::record_opened(
@@ -1275,7 +1518,7 @@ fn open_desktop(open: desktop::DesktopOpen, session: &Session) -> ! {
             not_opened(&why);
         }
         opened();
-        eprintln!("{}", desktop::closing_line(&closing, choose.as_deref()));
+        eprintln!("{}", closing_line(&closing, choose.as_deref()));
         exit(0)
     }
     // `claude --desktop` has this terminal, and says itself what it opened
@@ -1285,7 +1528,7 @@ fn open_desktop(open: desktop::DesktopOpen, session: &Session) -> ! {
     match command.status() {
         Ok(status) if status.success() => {
             opened();
-            eprintln!("{}", desktop::closing_line(&closing, choose.as_deref()));
+            eprintln!("{}", closing_line(&closing, choose.as_deref()));
             exit(0)
         }
         Ok(status) => {
@@ -1315,6 +1558,270 @@ fn open_desktop(open: desktop::DesktopOpen, session: &Session) -> ! {
     }
 }
 
+/// Whether the app has a key `visdom` can try (a `visdom` helper's, or a
+/// static one) and the gateway takes it: `false` when there is nothing to
+/// ask (somebody else's helper). A helper that gives no key, or a key the
+/// gateway (`llm_url`) does not take, stops the launch here. A kept key the gateway rejects is set aside and the
+/// helper asked once more, as a terminal launch does, so that the app does
+/// not go on being handed it.
+fn app_key_is_taken(
+    session: &Session,
+    runtime: &tokio::runtime::Runtime,
+    applied: &desktop_gateway::Applied,
+    platform: &Platform,
+    llm_url: &str,
+) -> bool {
+    // A subscription key would be taken by the gateway and still be of no
+    // use to the app: said before the helper is run.
+    if desktop_gateway::helper_bills_subscription(applied, platform) {
+        not_opened(&format!(
+            "{}; or use --surface terminal",
+            desktop::SUBSCRIPTION_HELPER
+        ));
+    }
+    let ask = || visdom_cli::components::desktop::applied_helper_key(applied, platform);
+    let http = launch::key_http_client();
+    let taken = |key: &str| runtime.block_on(visdom_cli::gateway::models(&http, llm_url, key));
+    let Some(first) = ask() else {
+        // No helper of visdom's. A static key is what the app shows the
+        // gateway then: it is tried as it is. Somebody else's helper is
+        // never run, so nothing can be said of its key.
+        let Some(key) = desktop_gateway::static_key(applied, platform) else {
+            return false;
+        };
+        return match taken(&key) {
+            Ok(_) => true,
+            Err(refused) => not_opened(&desktop::key_not_taken_refusal(&refused.why)),
+        };
+    };
+    let no_key = |why: String| -> ! { not_opened(&desktop::no_key_refusal(&why)) };
+    let key = first.unwrap_or_else(|why| no_key(why));
+    let refused = match taken(&key) {
+        Ok(_) => return true,
+        Err(refused) => refused,
+    };
+    let again = refused.rejected.then(|| {
+        let store = KeyStore::at(key_store_path_in(&session.config_root));
+        if let Ok(_lock) = store.lock() {
+            let _ = store.refuse(&key);
+        }
+        ask()
+    });
+    let why = match again.flatten() {
+        Some(Ok(key)) => match taken(&key) {
+            Ok(_) => return true,
+            Err(refused) => refused.why,
+        },
+        Some(Err(why)) => no_key(why),
+        None => refused.why,
+    };
+    not_opened(&desktop::key_not_taken_refusal(&why))
+}
+
+/// Open Claude Desktop for a gateway session. The app reaches the gateway
+/// only through its own configuration, which `visdom` writes as a file and
+/// the developer imports: so an app that is not set up yet is opened all the
+/// same, for the import to be done there, and the last line says which state
+/// it is in. Nothing here falls back to hooks: a gateway that cannot be used
+/// stops the launch, and so does an app whose key helper gives no key.
+fn open_desktop_gateway(
+    open: desktop::DesktopOpen,
+    session: &Session,
+    runtime: &tokio::runtime::Runtime,
+) -> ! {
+    let enforced = session.mode.reason == ModeReason::Policy(TrafficPolicy::Enforced);
+    let traced = desktop::closing_for(&session.collect());
+    // An app that is on this gateway with a `visdom` key helper that works
+    // needs nothing of this repository's session: no key is asked for it
+    // (for another project it may not be issuable, and the app would not
+    // use it).
+    if let (Some(Ok(plan)), Some(facts)) = (&session.gateway, &session.desktop) {
+        let platform = Platform::current();
+        let state = desktop_gateway::judge_for(
+            &facts.applied,
+            &plan.llm_url,
+            &plan.console_url,
+            &plan.project.id,
+            &platform,
+        );
+        // The app gets its key from the helper it is configured with, and
+        // sends it to the gateway itself. A helper that fails, or a key the
+        // gateway does not take, leaves every session in the app without a
+        // model, and what mends it is outside the app: so the app is not
+        // opened. This holds for any `visdom` helper on this gateway,
+        // whatever its arguments say about the project.
+        // An app on this gateway is opened on the strength of its own
+        // credential, and nothing more is asked of the gateway. Its key was
+        // tried and works; or it comes from somebody else's helper, which
+        // is never run, so there is nothing to try. Preparing this
+        // repository's own session here could issue another key and leave
+        // the app's helper with a stale one; and the app would not use that
+        // key, so a repository that cannot get one must not keep an app
+        // that needs none of it from being opened.
+        if state.on_this_gateway() {
+            app_key_is_taken(session, runtime, &facts.applied, &platform, &plan.llm_url);
+            let closing = match state {
+                State::OtherProject { project_id, .. } => {
+                    eprintln!(
+                        "{}",
+                        desktop::other_project_warning(&project_id, &plan.project.slug)
+                    );
+                    GatewayClosing::Configured {
+                        project: project_id,
+                        seen: false,
+                    }
+                }
+                State::Matches(_) => GatewayClosing::Configured {
+                    project: plan.project.slug.clone(),
+                    seen: false,
+                },
+                _ => GatewayClosing::OtherCredential,
+            };
+            let choose = open.choose_folder.clone();
+            if let Err(why) = desktop::spawn_detached(open.command) {
+                not_opened(&why);
+            }
+            let _ = tracevault_cli::desktop_evidence::record_opened(
+                &session.config_root,
+                &session.ctx.workdir.start_dir,
+                now(),
+            );
+            eprintln!(
+                "{}",
+                desktop::gateway_closing_line(&closing, &traced, choose.as_deref())
+            );
+            exit(closing.exit_code())
+        }
+    }
+    let (wanted, notes) = desktop_wanted(session, runtime).unwrap_or_else(|why| {
+        // A gateway that could not be planned was already reported with the
+        // findings; say here only what was not.
+        if matches!(session.gateway, Some(Ok(_))) {
+            eprintln!("visdom: {why}");
+        }
+        not_opened(if enforced {
+            "the workspace requires the AI Gateway, which cannot be used (above): see visdom \
+             doctor --surface desktop, or use --surface terminal"
+        } else {
+            "the AI Gateway cannot be used (above): see visdom doctor --surface desktop, or \
+             use --mode hooks"
+        })
+    });
+    for note in notes {
+        eprintln!("visdom: warning: {note}");
+    }
+    let dir = launch::private_dir(&session.config_root);
+    let file = desktop_gateway::config_json(&wanted, &Platform::current())
+        .and_then(|config| {
+            desktop_gateway::write_config(&dir, &config).map_err(|e| {
+                format!(
+                    "the app's configuration could not be written to {}: {e}",
+                    dir.display()
+                )
+            })
+        })
+        .unwrap_or_else(|why| not_opened(&why));
+    let applied = session
+        .desktop
+        .as_ref()
+        .map_or(desktop_gateway::Applied::None, |facts| {
+            facts.applied.clone()
+        });
+    let steps = |why: &str| {
+        eprintln!("visdom: {why}. To put the whole app on the AI Gateway:");
+        eprintln!("{}", desktop_gateway::import_steps(&file));
+    };
+    let platform = Platform::current();
+    // The app's own key helper was run above, before anything was written:
+    // a state that names it here has one that works.
+    let state = desktop_gateway::judge(&applied, &wanted, &platform);
+    let closing = match state {
+        State::Matches(_) => GatewayClosing::Configured {
+            project: wanted.project_slug.clone(),
+            seen: false,
+        },
+        State::OtherProject { project_id, .. } => {
+            eprintln!(
+                "{}",
+                desktop::other_project_warning(&project_id, &wanted.project_slug)
+            );
+            GatewayClosing::Configured {
+                project: project_id,
+                seen: false,
+            }
+        }
+        State::OtherCredential(_) => GatewayClosing::OtherCredential,
+        State::NoCredential(desktop_gateway::Origin::Managed) => {
+            eprintln!(
+                "visdom: the Claude app is set by your organisation to this AI Gateway with no \
+                 key and no key helper; only the organisation can change that"
+            );
+            GatewayClosing::NotSetUp {
+                file: None,
+                enforced,
+            }
+        }
+        State::NoCredential(_) => {
+            steps("the Claude app is configured for this AI Gateway with no key and no key helper");
+            GatewayClosing::NotSetUp {
+                file: Some(file.clone()),
+                enforced,
+            }
+        }
+        State::OtherEndpoint {
+            origin: desktop_gateway::Origin::Managed,
+            names,
+        } => {
+            eprintln!(
+                "visdom: the Claude app is set by your organisation to {names}, not to this AI \
+                 Gateway; only the organisation can change that"
+            );
+            GatewayClosing::NotSetUp {
+                file: None,
+                enforced,
+            }
+        }
+        State::OtherEndpoint { names, .. } => {
+            steps(&format!("the Claude app is configured for {names}"));
+            GatewayClosing::NotSetUp {
+                file: Some(file.clone()),
+                enforced,
+            }
+        }
+        State::NotApplied => {
+            steps("the Claude app is not configured for the AI Gateway");
+            GatewayClosing::NotSetUp {
+                file: Some(file.clone()),
+                enforced,
+            }
+        }
+        State::CannotTell(why) => {
+            // Whether the import is still to be done is not known: the file
+            // was written all the same, and the developer is told where.
+            eprintln!(
+                "visdom: the Claude app's configuration could not be read, so the app may not \
+                 be on the AI Gateway. If it is not, to put the whole app on it:"
+            );
+            eprintln!("{}", desktop_gateway::import_steps(&file));
+            GatewayClosing::CannotTell(why)
+        }
+    };
+    let choose = open.choose_folder.clone();
+    if let Err(why) = desktop::spawn_detached(open.command) {
+        not_opened(&why);
+    }
+    let _ = tracevault_cli::desktop_evidence::record_opened(
+        &session.config_root,
+        &session.ctx.workdir.start_dir,
+        now(),
+    );
+    eprintln!(
+        "{}",
+        desktop::gateway_closing_line(&closing, &traced, choose.as_deref())
+    );
+    exit(closing.exit_code())
+}
+
 /// Plain `visdom`: check, offer the fixes, start the agent. Findings never
 /// stop the agent from starting; only a gateway the workspace requires and
 /// that cannot be used does.
@@ -1328,7 +1835,7 @@ fn check_and_launch(
     let env = Environment::current();
     let mut session = choices.gather(&env, &runtime);
     // What the desktop cannot do is said before anything is changed.
-    let desktop =
+    let mut desktop =
         (session.surface == Surface::Desktop).then(|| desktop_open(&session, &env, agent_args));
     check_subscription(&mut session, &runtime, false, agent_args);
     let findings = session.collect();
@@ -1336,6 +1843,11 @@ fn check_and_launch(
     let policy = policy_for(false, yes, false, stdin_is_tty());
     if fix(&findings, policy, &mut RealExecutor::new(false, policy)).applied {
         session = choices.gather(&env, &runtime);
+        // A fix may have changed what the session is (a login that shows a
+        // policy requiring the gateway): the app is opened as that session
+        // is, not as the one before the fixes was.
+        desktop =
+            (session.surface == Surface::Desktop).then(|| desktop_open(&session, &env, agent_args));
         check_subscription(&mut session, &runtime, false, agent_args);
         // What is still open, once, above the agent.
         print_attention(&session.collect());
@@ -1357,6 +1869,10 @@ fn check_and_launch(
                 "visdom: --no-instructions has no effect on the desktop surface: set \
                  agent_instructions = false in the user config"
             );
+        }
+        if session.mode.mode == TracingMode::Gateway {
+            stop_on_billing(&session);
+            open_desktop_gateway(open, &session, &runtime)
         }
         drop(runtime);
         open_desktop(open, &session)

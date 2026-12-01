@@ -523,12 +523,20 @@ fn doctor_all_reports_both_and_json_says_which() {
 }
 
 #[test]
-fn doctor_desktop_in_gateway_mode_exits_1_with_the_refusal_text() {
+fn doctor_desktop_gateway_with_a_subscription_exits_1_with_the_refusal_text() {
     let sb = Sandbox::new();
     sb.fake_app();
     let output = sb
         .visdom(sb.repo.path())
-        .args(["doctor", "--surface", "desktop", "--mode", "gateway"])
+        .args([
+            "doctor",
+            "--surface",
+            "desktop",
+            "--mode",
+            "gateway",
+            "--billing",
+            "subscription",
+        ])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
@@ -536,8 +544,9 @@ fn doctor_desktop_in_gateway_mode_exits_1_with_the_refusal_text() {
     assert!(text.contains("Desktop\n"), "{text}");
     assert!(
         text.contains(
-            "gateway mode was chosen, and gateway sessions in the Claude Desktop app are not \
-             supported yet (VIS-1396): use --surface terminal, or --mode hooks"
+            "the Claude Desktop app reaches the AI Gateway only with the project paying (it has \
+             no claude.ai sign-in there): use --billing project, or --surface terminal to keep \
+             the subscription, or --mode hooks"
         ),
         "{text}"
     );

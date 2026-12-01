@@ -32,17 +32,24 @@ fn desktop_sandbox() -> (Sandbox, std::ffi::OsString, PathBuf, PathBuf) {
 }
 
 #[test]
-fn desktop_in_gateway_mode_is_refused_and_nothing_is_opened() {
+fn desktop_gateway_with_a_subscription_is_refused_and_nothing_is_opened() {
     let (sb, path, agent_log, opener_log) = desktop_sandbox();
     let output = sb
         .visdom(sb.repo.path())
         .env("PATH", &path)
-        .args(["--surface", "desktop", "--mode", "gateway"])
+        .args([
+            "--surface",
+            "desktop",
+            "--mode",
+            "gateway",
+            "--billing",
+            "subscription",
+        ])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let err = stderr(&output);
-    assert!(err.contains("VIS-1396"), "{err}");
+    assert!(err.contains("--billing project"), "{err}");
     assert!(err.contains("--surface terminal"), "{err}");
     assert!(err.contains("--mode hooks"), "{err}");
     assert!(log_lines(&opener_log).is_empty() && log_lines(&agent_log).is_empty());

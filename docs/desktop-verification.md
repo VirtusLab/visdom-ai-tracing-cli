@@ -32,9 +32,54 @@ below only. The environment holds the developer's sign-in token.
 5. **Linux: the link.** With the app closed: `xdg-open "claude://code/new?path=<absolute dir>"`.
    Is that folder selected for the new session? Does `xdg-open` return while the app runs?
 6. **`visdom` itself.** With `surface = "desktop"`: `visdom` opens the app and ends with one of its
-   three closing lines; `visdom --mode gateway` refuses and names VIS-1396;
+   three closing lines; `visdom --mode gateway --billing subscription` refuses and names
+   `--billing project`;
    `visdom doctor --surface desktop` reports the app, the hook path, and whether a desktop session
    was traced.
+
+## Checks for gateway mode (VIS-1396)
+
+The app reaches a gateway through its third-party inference configuration, which `visdom` writes
+and a person imports. What follows is the vendor's behaviour and must be seen on a real machine.
+Print variable names only, plus the values of `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_ENTRYPOINT` and
+`CLAUDE_CODE_USE_*`.
+
+G1. **Import.** `visdom desktop config`, then the steps it prints. Does the app come up in
+    third-party mode and list the models? Record the shape of
+    `<app data>/Claude-3p/configLibrary/_meta.json` and `<id>.json` (key names only): `visdom`
+    reads them to say what the app is configured for, and reports "cannot tell" on a shape it
+    does not know.
+G2. **The key helper.** Is `visdom gateway-key …` run by the app? With which working directory,
+    `HOME`, `PATH` and `CLAUDE_HELPER_CONTEXT`? (A wrapper script that logs names is enough.)
+G3. **A Code session.** Do the `visdom trace` hooks fire (`.visdom/sessions/<id>/`)? Which
+    variables does the Claude Code process have (names; the three values above), and which
+    options? This decides whether a hook can record "this desktop session used the gateway".
+G4. **The gateway.** Does a prompt get an answer through the real gateway, including the
+    small-model calls? Which model names are asked for? Does the gateway's record show the key's
+    owner and project?
+G5. **The Chat tab.** Does it answer? (Informative.)
+G6. **The link.** With the app in third-party mode: `claude://code/new` opens it?
+G7. **Back.** After `visdom desktop reset` and its steps: the Anthropic sign-in works and the
+    earlier sessions are there.
+G8. **`visdom` itself.** `visdom --surface desktop --mode gateway`: before the import exit 3 and
+    "NOT on the AI Gateway yet"; after it exit 0 and "configured for the AI Gateway project";
+    in a repository of another project the warning. With the app's key helper made to fail
+    (`visdom logout`): exit 1, "was not opened … CANNOT get an AI Gateway key", no app window. `visdom doctor --surface desktop --mode
+    gateway`: `desktop.gateway_config` and `desktop.gateway_helper`.
+
+### Not verified (as of the VIS-1396 pull request)
+
+- **G1–G7 have not been run on any platform.** Until G1 is run, the shape `visdom` expects of the
+  app's own store is the documented flat keys plus a guess at how `_meta.json` names the applied
+  configuration; an unknown shape gives "cannot tell", not a wrong answer.
+- **macOS**: reading the managed preferences (`plutil` on
+  `/Library/Managed Preferences/[<user>/]com.anthropic.claudefordesktop.plist`), the app data
+  directory (`~/Library/Application Support/Claude-3p`), opening by `open claude://code/new`.
+- **Windows**: reading the policy keys (`reg query HKLM|HKCU\SOFTWARE\Policies\Claude`), the app
+  data directory (`%APPDATA%\Claude-3p`, which a packaged install may redirect),
+  `inferenceCredentialHelperWindows`, opening by `cmd /C start "" claude://code/new`.
+- Whether a desktop session can be *seen* to have used the gateway: nothing records it yet, so
+  `visdom` says "configured", never "went through".
 
 ## Runs
 
