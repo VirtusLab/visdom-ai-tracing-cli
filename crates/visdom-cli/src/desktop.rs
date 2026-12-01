@@ -321,11 +321,11 @@ pub fn no_key_refusal(why: &str) -> String {
     )
 }
 
-/// Why the app is not opened when the gateway does not take the key the
-/// app's helper gives, or does not answer (`why`).
+/// Why the app is not opened when the gateway does not take the key the app
+/// would show it (its helper's, or a static one), or does not answer (`why`).
 pub fn key_not_taken_refusal(why: &str) -> String {
     format!(
-        "the AI Gateway cannot be used with the key the app gets from its key helper ({why}), \
+        "the AI Gateway cannot be used with the key the app is configured to show it ({why}), \
          so sessions there would not work. See visdom doctor --surface desktop, or use \
          --surface terminal"
     )

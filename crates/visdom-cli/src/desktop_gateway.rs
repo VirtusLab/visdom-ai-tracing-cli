@@ -665,6 +665,23 @@ fn effective_helper<'a>(config: &'a Value, platform: &Platform) -> Option<&'a st
     }
 }
 
+/// The static gateway key an applied configuration holds, when that is what
+/// the app shows the gateway: it names no key helper. For asking the gateway
+/// whether it takes the key; never printed or written.
+pub fn static_key(applied: &Applied, platform: &Platform) -> Option<String> {
+    let Applied::Config { json, .. } = applied else {
+        return None;
+    };
+    if effective_helper(json, platform).is_some_and(|helper| !helper.trim().is_empty()) {
+        return None;
+    }
+    json.get("inferenceGatewayApiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(String::from)
+}
+
 /// Whether the app is in third-party inference mode, whatever the provider:
 /// such an app has no claude.ai sign-in, which `claude --desktop` needs, so
 /// it is opened by link.
@@ -1490,5 +1507,23 @@ mod tests {
         )));
         assert!(!third_party(&Applied::None));
         assert!(!third_party(&Applied::Unreadable("x".into())));
+    }
+
+    #[test]
+    fn a_static_key_is_the_apps_credential_only_without_a_helper() {
+        let key = |config: Value| static_key(&applied_local(config), &Platform::Linux);
+        assert_eq!(
+            key(json!({"inferenceProvider": "gateway", "inferenceGatewayApiKey": " sk-x "})),
+            Some("sk-x".to_string())
+        );
+        assert_eq!(
+            key(
+                json!({"inferenceProvider": "gateway", "inferenceGatewayApiKey": "sk-x",
+                       "inferenceCredentialHelper": "/opt/other/helper"})
+            ),
+            None
+        );
+        assert_eq!(key(json!({"inferenceProvider": "gateway"})), None);
+        assert_eq!(static_key(&Applied::None, &Platform::Linux), None);
     }
 }

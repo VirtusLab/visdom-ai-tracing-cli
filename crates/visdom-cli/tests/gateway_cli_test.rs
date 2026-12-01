@@ -2915,7 +2915,7 @@ fn a_key_the_gateway_does_not_take_stops_the_launch() {
     assert_eq!(output.status.code(), Some(1), "{err}");
     assert!(err.contains("Claude Desktop was not opened"), "{err}");
     assert!(
-        err.contains("cannot be used with the key the app gets"),
+        err.contains("cannot be used with the key the app is configured to show it"),
         "{err}"
     );
     assert!(!err.contains("sk-personal"), "{err}");
@@ -3013,6 +3013,71 @@ fn desktop_config_does_not_call_a_moved_helper_applied() {
         out.contains("import it to bring the app up to date"),
         "{out}"
     );
+}
+
+/// A static key in the app's configuration is what the app shows the
+/// gateway: it is tried as it is, and one the gateway refuses stops the
+/// launch whatever this repository's own key would do. It is never shown.
+#[test]
+fn a_static_key_the_gateway_does_not_take_stops_the_launch() {
+    let settings = policy("per_agent");
+    let server = MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        ONE_PROJECT,
+        ISSUE,
+        ("GET /v1/models", 401, r#"{"error":"revoked"}"#),
+    ]);
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceGatewayApiKey": "sk-static-secret",
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains("Claude Desktop was not opened"), "{err}");
+    assert!(!err.contains("sk-static-secret"), "{err}");
+    assert!(lines(&opener_log).is_empty(), "{:?}", lines(&opener_log));
+    // No key was asked for this repository on the app's behalf.
+    assert!(server
+        .requests()
+        .iter()
+        .all(|r| r.route != "POST /api/me/keys"));
+}
+
+/// Doctor asks the gateway too: a helper that prints a key the gateway does
+/// not take is not reported as working.
+#[test]
+fn doctor_does_not_call_a_refused_key_a_working_helper() {
+    let settings = policy("per_agent");
+    let server = MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        ONE_PROJECT,
+        ISSUE,
+        ("GET /v1/models", 401, r#"{"error":"revoked"}"#),
+    ]);
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    let output = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .args(["doctor", "--surface", "desktop", "--mode", "gateway"])
+        .output()
+        .unwrap();
+    let out = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        out.contains("the key it gives is not one the AI Gateway takes"),
+        "{out}"
+    );
+    assert!(!out.contains("and the AI Gateway takes its key"), "{out}");
+    assert!(!out.contains("sk-personal"), "{out}");
 }
 
 #[test]

@@ -408,7 +408,7 @@ fn doctor(
     let env = Environment::current();
     let mut session = choices.gather(&env, runtime);
     check_subscription(&mut session, runtime, true, &[]);
-    check_desktop_key_helper(&mut session);
+    check_desktop_key_helper(&mut session, runtime);
     let mut findings = session.collect();
     let policy = policy_for(fix_flag, yes, true, stdin_is_tty());
     if policy != FixPolicy::Never && findings.iter().any(|f| f.fix.is_some()) {
@@ -417,7 +417,7 @@ fn doctor(
         if fix(&findings, policy, &mut RealExecutor::new(json, policy)).applied {
             session = choices.gather(&env, runtime);
             check_subscription(&mut session, runtime, true, &[]);
-            check_desktop_key_helper(&mut session);
+            check_desktop_key_helper(&mut session, runtime);
             findings = session.collect();
         }
     }
@@ -432,7 +432,7 @@ fn doctor(
 /// `doctor`, for a gateway session in the Claude Desktop app: run the key
 /// helper the way the app does, and keep whether it answered. Nothing for
 /// any other session, or one the desktop refuses.
-fn check_desktop_key_helper(session: &mut Session) {
+fn check_desktop_key_helper(session: &mut Session, runtime: &tokio::runtime::Runtime) {
     if session.mode.mode != TracingMode::Gateway {
         return;
     }
@@ -449,10 +449,17 @@ fn check_desktop_key_helper(session: &mut Session) {
     else {
         return;
     };
+    let http = launch::key_http_client();
     facts.gateway_helper = Some(visdom_cli::components::desktop::run_key_helper(
         facts,
         &helper_visdom(),
         plan,
+        &|key| {
+            runtime
+                .block_on(visdom_cli::gateway::models(&http, &plan.llm_url, key))
+                .map(drop)
+                .map_err(|refused| refused.why)
+        },
     ));
 }
 
@@ -1551,10 +1558,10 @@ fn open_desktop(open: desktop::DesktopOpen, session: &Session) -> ! {
     }
 }
 
-/// Whether the app has a `visdom` key helper whose key the gateway takes:
-/// `false` when the app has no helper of visdom's (nothing to ask). A helper
-/// that gives no key, or a key the gateway (`llm_url`) does not take, stops
-/// the launch here. A kept key the gateway rejects is set aside and the
+/// Whether the app has a key `visdom` can try (a `visdom` helper's, or a
+/// static one) and the gateway takes it: `false` when there is nothing to
+/// ask (somebody else's helper). A helper that gives no key, or a key the
+/// gateway (`llm_url`) does not take, stops the launch here. A kept key the gateway rejects is set aside and the
 /// helper asked once more, as a terminal launch does, so that the app does
 /// not go on being handed it.
 fn app_key_is_taken(
@@ -1565,12 +1572,21 @@ fn app_key_is_taken(
     llm_url: &str,
 ) -> bool {
     let ask = || visdom_cli::components::desktop::applied_helper_key(applied, platform);
-    let Some(first) = ask() else {
-        return false;
-    };
-    let no_key = |why: String| -> ! { not_opened(&desktop::no_key_refusal(&why)) };
     let http = launch::key_http_client();
     let taken = |key: &str| runtime.block_on(visdom_cli::gateway::models(&http, llm_url, key));
+    let Some(first) = ask() else {
+        // No helper of visdom's. A static key is what the app shows the
+        // gateway then: it is tried as it is. Somebody else's helper is
+        // never run, so nothing can be said of its key.
+        let Some(key) = desktop_gateway::static_key(applied, platform) else {
+            return false;
+        };
+        return match taken(&key) {
+            Ok(_) => true,
+            Err(refused) => not_opened(&desktop::key_not_taken_refusal(&refused.why)),
+        };
+    };
+    let no_key = |why: String| -> ! { not_opened(&desktop::no_key_refusal(&why)) };
     let key = first.unwrap_or_else(|why| no_key(why));
     let refused = match taken(&key) {
         Ok(_) => return true,

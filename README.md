@@ -520,9 +520,11 @@ The last line of a launch says what `visdom` read, and no more than that:
   removed, a login that ran out, or a project you lost access to, shows up here. Sessions in
   the app would not work, and what mends it is outside the app: `visdom login`, or a new
   `visdom desktop config` to import.
-- `Claude Desktop was not opened: the AI Gateway cannot be used with the key the app gets from
-  its key helper (…)` — exit 1. A helper that prints a key is not yet a gateway that takes it,
-  so `visdom` asks the gateway with the key the app would send. A kept key the gateway rejects
+- `Claude Desktop was not opened: the AI Gateway cannot be used with the key the app is
+  configured to show it (…)` — exit 1. A helper that prints a key is not yet a gateway that
+  takes it, so `visdom` asks the gateway with the key the app would send: its `visdom` helper's,
+  or a static key in its configuration (never printed). Somebody else's helper is never run, so
+  nothing is said of its key. `visdom doctor --surface desktop` asks the gateway the same way. A kept key the gateway rejects
   is set aside and the helper asked once more before the launch is given up.
 - `configured for the AI Gateway with a credential that is not visdom's` — an administrator's key
   or helper: the traffic goes to this gateway; whose key and which project, `visdom` cannot say.

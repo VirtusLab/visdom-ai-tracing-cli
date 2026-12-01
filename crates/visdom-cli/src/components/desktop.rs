@@ -278,7 +278,8 @@ fn gateway_findings(
                 HELPER,
                 Severity::Ok,
                 format!(
-                    "{which} answers when run outside any repository (`{}`)",
+                    "{which} answers when run outside any repository, and the AI Gateway takes \
+                     its key (`{}`)",
                     helper.command
                 ),
             ),
@@ -286,7 +287,8 @@ fn gateway_findings(
                 HELPER,
                 Severity::Error,
                 format!(
-                    "{which} fails (`{}`), so the app gets no AI Gateway key from it: {why}",
+                    "{which} fails (`{}`), so the app gets no usable AI Gateway key from it: \
+                     {why}",
                     helper.command
                 ),
             ),
@@ -298,9 +300,15 @@ fn gateway_findings(
 /// Run a key helper as the app runs it, outside any repository: the one the
 /// app's applied configuration names when that is a `visdom` (its own path,
 /// its own project), else `visdom` for `plan`'s project, which is what
-/// `visdom desktop config` would configure. The key is read and dropped;
-/// only whether one came is kept.
-pub fn run_key_helper(facts: &DesktopFacts, visdom: &Path, plan: &GatewayPlan) -> HelperCheck {
+/// `visdom desktop config` would configure. The key is shown to `taken`,
+/// which asks the gateway whether it takes it, and dropped; only whether one
+/// came, and was taken, is kept.
+pub fn run_key_helper(
+    facts: &DesktopFacts,
+    visdom: &Path,
+    plan: &GatewayPlan,
+    taken: &dyn Fn(&str) -> Result<(), String>,
+) -> HelperCheck {
     let applied = desktop_gateway::applied_helper(&facts.applied, &facts.platform);
     let of_the_app = applied.is_some();
     let (program, args) = applied.unwrap_or_else(|| {
@@ -312,7 +320,10 @@ pub fn run_key_helper(facts: &DesktopFacts, visdom: &Path, plan: &GatewayPlan) -
     HelperCheck {
         of_the_app,
         command: command_line(&program.to_string_lossy(), &args),
-        result: run_helper(&program, &args).map(drop),
+        result: run_helper(&program, &args).and_then(|key| {
+            taken(&key)
+                .map_err(|why| format!("the key it gives is not one the AI Gateway takes ({why})"))
+        }),
     }
 }
 
