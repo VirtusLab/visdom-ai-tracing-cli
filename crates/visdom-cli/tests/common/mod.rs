@@ -128,6 +128,9 @@ impl Sandbox {
                 self.home.path().join("claude-desktop-managed.json"),
             )
             .env("XDG_DATA_HOME", self.home.path().join(".local/share"))
+            // No test reaches crates.io or GitHub: the update check is off
+            // unless a test turns it on and points it at its own server.
+            .env("VISDOM_NO_UPDATE_CHECK", "1")
             .stdin(Stdio::null());
         for name in [
             "SERVER_URL",
@@ -158,6 +161,10 @@ impl Sandbox {
             "ANTHROPIC_CUSTOM_HEADERS",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CONFIG_DIR",
+            "VISDOM_INSTALL_CHANNEL",
+            "VISDOM_UPDATE_INDEX_URL",
+            "VISDOM_UPDATE_FORMULA_URL",
+            "VISDOM_JUST_UPDATED",
         ] {
             cmd.env_remove(name);
         }
@@ -340,6 +347,19 @@ with open({log:?}, "a") as f:
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         (dir, log)
+    }
+
+    /// An executable `name` running the shell `script`, in the directory the
+    /// other stand-ins are written to: put its parent first on `PATH` to have
+    /// `visdom` run it.
+    pub fn fake_tool(&self, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = self.home.path().join("bin");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
     }
 
     /// An executable standing in for an agent: every invocation appends

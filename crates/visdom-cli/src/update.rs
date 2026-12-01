@@ -2,6 +2,7 @@
 //! The decision code is pure; fetching the published version and its small
 //! on-disk cache sit at the end.
 
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 /// A strict `major.minor.patch` version.
@@ -163,6 +164,158 @@ pub fn relaunch_path(channel: Channel, exe: &Path) -> PathBuf {
         }
     }
     exe.to_path_buf()
+}
+
+/// Set on the process started after an update; `main` removes it and skips
+/// the check once.
+pub const JUST_UPDATED_ENV: &str = "VISDOM_JUST_UPDATED";
+
+/// A `[Y/n]` question: empty, "y" or "yes" (any case) is yes; "n" or "no" is
+/// no; anything else asks again; the end of input is no.
+pub fn ask_update(question: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> bool {
+    loop {
+        let _ = write!(out, "{question} ");
+        let _ = out.flush();
+        let mut line = String::new();
+        match input.read_line(&mut line) {
+            Ok(0) | Err(_) => {
+                let _ = writeln!(out);
+                return false;
+            }
+            Ok(_) => {}
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "" | "y" | "yes" => return true,
+            "n" | "no" => return false,
+            _ => {}
+        }
+    }
+}
+
+/// Run the channel's update command with the terminal attached. `Err`: the
+/// command could not start or exited non-zero.
+pub fn run_update(channel: Channel) -> Result<(), String> {
+    let (program, args) = update_command(channel)
+        .ok_or_else(|| "no update command for this installation".to_string())?;
+    let status = std::process::Command::new(program)
+        .args(args)
+        .status()
+        .map_err(|e| format!("cannot start {program}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(status.to_string())
+    }
+}
+
+/// The version `<path> --version` reports (`visdom 1.4.0`).
+pub fn installed_version(path: &Path) -> Option<Version> {
+    let output = std::process::Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Version::parse(
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .strip_prefix("visdom ")?,
+    )
+}
+
+/// What `visdom` does after the check.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// Go on and start the agent.
+    Launch,
+    /// Start the updated binary at this path in place of this process.
+    Relaunch(PathBuf),
+    /// Stop: the version is too old to be used.
+    Refuse,
+}
+
+/// Whom the gate may ask, and what `--yes` allows.
+pub struct Asking {
+    /// A terminal to ask on.
+    pub interactive: bool,
+    /// `--yes`: update without asking where nobody can be asked, for a
+    /// major version only.
+    pub yes: bool,
+}
+
+/// Everything the check does at launch besides fetching and replacing the
+/// process: tells of a newer version on `out`, asks on `input`, runs
+/// `update`, and reads the result back with `installed`.
+#[allow(clippy::too_many_arguments)]
+pub fn gate(
+    standing: Standing,
+    running: Version,
+    channel: Channel,
+    exe: &Path,
+    asking: Asking,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    update: &mut dyn FnMut(Channel) -> Result<(), String>,
+    installed: &dyn Fn(&Path) -> Option<Version>,
+) -> Gate {
+    let (new, major) = match standing {
+        Standing::Current => return Gate::Launch,
+        Standing::Behind(new) => (new, false),
+        Standing::MajorBehind(new) => (new, true),
+    };
+    let hint = update_hint(channel);
+    if major {
+        let _ = writeln!(
+            out,
+            "visdom: version {new} is available (you have {running}); this version can no \
+             longer be used"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "visdom: version {new} is available (you have {running})"
+        );
+    }
+    let wanted = if channel == Channel::Unknown {
+        false
+    } else if asking.interactive {
+        ask_update(&format!("Update now with `{hint}`? [Y/n]"), input, out)
+    } else {
+        // A script must not start compiling on every minor release.
+        major && asking.yes
+    };
+    let asked = channel != Channel::Unknown && asking.interactive;
+    if !wanted && !asked {
+        let _ = writeln!(out, "  Update with: {hint}");
+    }
+    if wanted {
+        let updated = update(channel);
+        if let Err(why) = &updated {
+            let _ = writeln!(out, "visdom: the update failed: {why}");
+        }
+        let path = relaunch_path(channel, exe);
+        let now_installed = installed(&path);
+        match now_installed {
+            Some(version) if version > running => return Gate::Relaunch(path),
+            _ if updated.is_ok() => {
+                let _ = writeln!(
+                    out,
+                    "visdom: the update did not change the installed version ({})",
+                    now_installed.unwrap_or(running)
+                );
+            }
+            _ => {}
+        }
+    }
+    if major {
+        let _ = writeln!(out, "visdom: the agent is not started: update visdom first");
+        Gate::Refuse
+    } else {
+        Gate::Launch
+    }
 }
 
 /// Set to a non-empty value to turn the update check off.
@@ -592,5 +745,371 @@ mod tests {
         });
         assert_eq!(set.index_url, "http://x/i");
         assert_eq!(set.formula_url, DEFAULT_FORMULA_URL);
+    }
+
+    fn ask(input: &str) -> (bool, String) {
+        let mut out = Vec::new();
+        let answer = ask_update("Update?", &mut input.as_bytes(), &mut out);
+        (answer, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn ask_update_defaults_to_yes() {
+        for input in ["\n", "y\n", "YES\n", " yes \n"] {
+            assert!(ask(input).0, "{input:?}");
+        }
+        for input in ["n\n", "No\n", ""] {
+            assert!(!ask(input).0, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn ask_update_asks_again_on_anything_else() {
+        let (answer, out) = ask("maybe\nn\n");
+        assert!(!answer);
+        assert_eq!(out.matches("Update?").count(), 2, "{out}");
+    }
+
+    const RUNNING: &str = "1.4.0";
+    const NOT_STARTED: &str = "visdom: the agent is not started: update visdom first";
+
+    fn ver(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+
+    struct Gated {
+        gate: Gate,
+        out: String,
+        updates: Vec<Channel>,
+    }
+
+    /// The gate with a running 1.4.0 at `exe`; `update` answers `result`
+    /// and the installed binary then reports `installed`.
+    fn run_gate(
+        standing: Standing,
+        channel: Channel,
+        exe: &str,
+        (interactive, yes): (bool, bool),
+        input: &[u8],
+        result: Result<(), String>,
+        installed: Option<&str>,
+    ) -> Gated {
+        let mut out = Vec::new();
+        let mut updates = Vec::new();
+        let mut update = |channel| {
+            updates.push(channel);
+            result.clone()
+        };
+        let installed = |_: &Path| installed.map(ver);
+        let mut input = input;
+        let gate = gate(
+            standing,
+            ver(RUNNING),
+            channel,
+            Path::new(exe),
+            Asking { interactive, yes },
+            &mut input,
+            &mut out,
+            &mut update,
+            &installed,
+        );
+        Gated {
+            gate,
+            out: String::from_utf8(out).unwrap(),
+            updates,
+        }
+    }
+
+    const EXE: &str = "/home/u/.cargo/bin/visdom";
+    const CELLAR_EXE: &str = "/opt/homebrew/Cellar/visdom/1.4.0/bin/visdom";
+    const ASK_BREW: &str = "Update now with `brew upgrade VirtusLab/visdom/visdom`? [Y/n]";
+    const MINOR_LINE: &str = "visdom: version 1.5.0 is available (you have 1.4.0)";
+    const MAJOR_LINE: &str =
+        "visdom: version 2.0.0 is available (you have 1.4.0); this version can no longer be used";
+
+    fn behind() -> Standing {
+        Standing::Behind(ver("1.5.0"))
+    }
+
+    fn major() -> Standing {
+        Standing::MajorBehind(ver("2.0.0"))
+    }
+
+    #[test]
+    fn current_prints_nothing() {
+        let run = run_gate(
+            Standing::Current,
+            Channel::Brew,
+            CELLAR_EXE,
+            (true, true),
+            b"y\n",
+            Ok(()),
+            Some("2.0.0"),
+        );
+        assert_eq!(run.gate, Gate::Launch);
+        assert_eq!(run.out, "");
+        assert!(run.updates.is_empty());
+    }
+
+    #[test]
+    fn a_minor_on_an_unknown_channel_is_announced_with_the_hint() {
+        let run = run_gate(
+            behind(),
+            Channel::Unknown,
+            "/usr/local/bin/visdom",
+            (true, true),
+            b"y\n",
+            Ok(()),
+            Some("1.5.0"),
+        );
+        assert_eq!(run.gate, Gate::Launch);
+        assert_eq!(
+            run.out,
+            format!(
+                "{MINOR_LINE}\n  Update with: brew upgrade VirtusLab/visdom/visdom, or cargo \
+                 install visdom-cli\n"
+            )
+        );
+        assert!(run.updates.is_empty());
+    }
+
+    #[test]
+    fn a_minor_without_a_terminal_is_announced_even_with_yes() {
+        let run = run_gate(
+            behind(),
+            Channel::Cargo,
+            EXE,
+            (false, true),
+            b"y\n",
+            Ok(()),
+            Some("1.5.0"),
+        );
+        assert_eq!(run.gate, Gate::Launch);
+        assert_eq!(
+            run.out,
+            format!("{MINOR_LINE}\n  Update with: cargo install visdom-cli\n")
+        );
+        assert!(run.updates.is_empty());
+    }
+
+    #[test]
+    fn a_minor_on_a_terminal_is_offered_and_no_launches() {
+        let run = run_gate(
+            behind(),
+            Channel::Brew,
+            CELLAR_EXE,
+            (true, false),
+            b"n\n",
+            Ok(()),
+            Some("1.5.0"),
+        );
+        assert_eq!(run.gate, Gate::Launch);
+        assert_eq!(run.out.lines().next(), Some(MINOR_LINE));
+        assert!(run.out.contains(ASK_BREW), "{}", run.out);
+        assert!(!run.out.contains("Update with:"), "{}", run.out);
+        assert!(run.updates.is_empty());
+    }
+
+    #[test]
+    fn a_minor_on_a_terminal_answered_yes_updates_and_relaunches() {
+        let run = run_gate(
+            behind(),
+            Channel::Cargo,
+            EXE,
+            (true, false),
+            b"\n",
+            Ok(()),
+            Some("1.5.0"),
+        );
+        assert_eq!(run.gate, Gate::Relaunch(PathBuf::from(EXE)));
+        assert!(
+            run.out
+                .contains("Update now with `cargo install visdom-cli`? [Y/n]"),
+            "{}",
+            run.out
+        );
+        assert_eq!(run.updates, [Channel::Cargo]);
+    }
+
+    #[test]
+    fn a_major_on_an_unknown_channel_refuses_without_asking() {
+        let run = run_gate(
+            major(),
+            Channel::Unknown,
+            "/usr/local/bin/visdom",
+            (true, true),
+            b"y\n",
+            Ok(()),
+            Some("2.0.0"),
+        );
+        assert_eq!(run.gate, Gate::Refuse);
+        assert_eq!(
+            run.out,
+            format!(
+                "{MAJOR_LINE}\n  Update with: brew upgrade VirtusLab/visdom/visdom, or cargo \
+                 install visdom-cli\n{NOT_STARTED}\n"
+            )
+        );
+        assert!(run.updates.is_empty());
+    }
+
+    #[test]
+    fn a_major_on_a_terminal_answered_no_refuses() {
+        let run = run_gate(
+            major(),
+            Channel::Brew,
+            CELLAR_EXE,
+            (true, false),
+            b"no\n",
+            Ok(()),
+            Some("2.0.0"),
+        );
+        assert_eq!(run.gate, Gate::Refuse);
+        assert_eq!(run.out.lines().next(), Some(MAJOR_LINE));
+        assert!(run.out.contains(ASK_BREW), "{}", run.out);
+        assert!(
+            run.out.ends_with(&format!("{NOT_STARTED}\n")),
+            "{}",
+            run.out
+        );
+        assert!(run.updates.is_empty());
+    }
+
+    #[test]
+    fn a_major_on_a_terminal_answered_yes_updates() {
+        let run = run_gate(
+            major(),
+            Channel::Cargo,
+            EXE,
+            (true, false),
+            b"y\n",
+            Ok(()),
+            Some("2.0.0"),
+        );
+        assert_eq!(run.gate, Gate::Relaunch(PathBuf::from(EXE)));
+        assert_eq!(run.updates, [Channel::Cargo]);
+        assert!(!run.out.contains(NOT_STARTED), "{}", run.out);
+    }
+
+    #[test]
+    fn a_major_without_a_terminal_updates_with_yes() {
+        let run = run_gate(
+            major(),
+            Channel::Cargo,
+            EXE,
+            (false, true),
+            b"",
+            Ok(()),
+            Some("2.0.0"),
+        );
+        assert_eq!(run.gate, Gate::Relaunch(PathBuf::from(EXE)));
+        assert_eq!(run.updates, [Channel::Cargo]);
+        assert!(!run.out.contains("[Y/n]"), "{}", run.out);
+    }
+
+    #[test]
+    fn a_major_without_a_terminal_or_yes_refuses_with_the_hint() {
+        let run = run_gate(
+            major(),
+            Channel::Brew,
+            CELLAR_EXE,
+            (false, false),
+            b"y\n",
+            Ok(()),
+            Some("2.0.0"),
+        );
+        assert_eq!(run.gate, Gate::Refuse);
+        assert_eq!(
+            run.out,
+            format!(
+                "{MAJOR_LINE}\n  Update with: brew upgrade VirtusLab/visdom/visdom\n{NOT_STARTED}\n"
+            )
+        );
+        assert!(run.updates.is_empty());
+    }
+
+    #[test]
+    fn a_minor_update_that_fails_still_launches() {
+        let run = run_gate(
+            behind(),
+            Channel::Cargo,
+            EXE,
+            (true, false),
+            b"y\n",
+            Err("exit status 1".to_string()),
+            Some(RUNNING),
+        );
+        assert_eq!(run.gate, Gate::Launch);
+        assert!(
+            run.out
+                .contains("visdom: the update failed: exit status 1\n"),
+            "{}",
+            run.out
+        );
+        assert!(!run.out.contains("did not change"), "{}", run.out);
+        assert!(!run.out.contains(NOT_STARTED), "{}", run.out);
+    }
+
+    #[test]
+    fn a_major_update_that_changes_nothing_refuses() {
+        let run = run_gate(
+            major(),
+            Channel::Cargo,
+            EXE,
+            (true, false),
+            b"y\n",
+            Ok(()),
+            Some(RUNNING),
+        );
+        assert_eq!(run.gate, Gate::Refuse);
+        assert!(
+            run.out
+                .contains("visdom: the update did not change the installed version (1.4.0)\n"),
+            "{}",
+            run.out
+        );
+        assert!(
+            run.out.ends_with(&format!("{NOT_STARTED}\n")),
+            "{}",
+            run.out
+        );
+    }
+
+    #[test]
+    fn a_successful_update_relaunches_from_the_brew_prefix() {
+        let run = run_gate(
+            major(),
+            Channel::Brew,
+            CELLAR_EXE,
+            (true, false),
+            b"y\n",
+            Ok(()),
+            Some("2.0.0"),
+        );
+        assert_eq!(
+            run.gate,
+            Gate::Relaunch(PathBuf::from("/opt/homebrew/bin/visdom"))
+        );
+        assert_eq!(run.updates, [Channel::Brew]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_version_reads_the_version_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let good = script("good", "[ \"$1\" = --version ] && echo 'visdom 2.1.0'");
+        let failing = script("failing", "echo 'visdom 2.1.0'; exit 1");
+        let other = script("other", "echo 'nonsense'");
+        assert_eq!(installed_version(&good), Version::parse("2.1.0"));
+        assert_eq!(installed_version(&failing), None);
+        assert_eq!(installed_version(&other), None);
+        assert_eq!(installed_version(&dir.path().join("missing")), None);
     }
 }

@@ -28,12 +28,17 @@ use visdom_cli::mode::{
 use visdom_cli::subscription;
 use visdom_cli::suite::PolicyState;
 use visdom_cli::surface::{self, Platform, Surface};
+use visdom_cli::update::{self, Gate};
 use visdom_cli::{config, interactive};
 use visdom_cli::{doctor as checks, env_alias, instructions, launch};
 
 fn main() {
     // Before the runtime starts its threads: this changes the environment.
     env_alias::apply();
+    // Set only on the process started after an update: checked once, and
+    // not passed on to the agent.
+    let just_updated = std::env::var_os(update::JUST_UPDATED_ENV).is_some();
+    std::env::remove_var(update::JUST_UPDATED_ENV);
     // What this binary installs for an agent or git to run calls `visdom`.
     tracevault_cli::program::run_as_visdom();
     let matches = VisdomCli::command().get_matches();
@@ -171,7 +176,7 @@ fn main() {
             }
         }
         None => check_and_launch(
-            runtime,
+            update_gate(runtime, cli.yes, just_updated),
             Choices {
                 agent: cli.agent,
                 mode: cli.mode,
@@ -182,6 +187,79 @@ fn main() {
             !cli.no_instructions,
             &cli.agent_args,
         ),
+    }
+}
+
+/// Plain `visdom`, before anything else: a newer published version is told
+/// of or offered, and a newer major stops the launch (exit code 2). After an
+/// update the new binary takes over this process with the same arguments.
+/// Anything that fails on the way is as if no newer version were published.
+fn update_gate(
+    runtime: tokio::runtime::Runtime,
+    yes: bool,
+    just_updated: bool,
+) -> tokio::runtime::Runtime {
+    let var = |name: &str| std::env::var(name).ok();
+    if just_updated || update::check_disabled(var) {
+        return runtime;
+    }
+    let Some(running) = update::running() else {
+        return runtime;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return runtime;
+    };
+    let exe = exe.canonicalize().unwrap_or(exe);
+    // Compared with the executable's path as it is, so as resolved too.
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(std::path::PathBuf::from)
+        .map(|home| home.canonicalize().unwrap_or(home));
+    let env = Environment::current();
+    let channel = update::detect_channel(
+        &exe,
+        cargo_home.as_deref(),
+        &env.home,
+        var("VISDOM_INSTALL_CHANNEL").as_deref(),
+    );
+    let cache = update::cache_path_in(&env.config_root);
+    let published = runtime.block_on(update::published(
+        &update::http_client(),
+        channel,
+        &update::Sources::from_env(var),
+        &cache,
+        now(),
+    ));
+    let Some(published) = published else {
+        return runtime;
+    };
+    let asking = update::Asking {
+        interactive: interactive::is_interactive(),
+        yes,
+    };
+    let gate = update::gate(
+        update::standing(running, published),
+        running,
+        channel,
+        &exe,
+        asking,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr(),
+        &mut update::run_update,
+        &update::installed_version,
+    );
+    match gate {
+        Gate::Launch => runtime,
+        Gate::Refuse => exit(2),
+        Gate::Relaunch(path) => {
+            update::forget_cache(&cache);
+            drop(runtime);
+            let mut cmd = std::process::Command::new(&path);
+            cmd.args(std::env::args_os().skip(1))
+                .env(update::JUST_UPDATED_ENV, "1");
+            let error = launch::replace_process(&mut cmd);
+            eprintln!("visdom: cannot start {}: {error}", path.display());
+            exit(127)
+        }
     }
 }
 

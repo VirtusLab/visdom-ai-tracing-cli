@@ -526,15 +526,17 @@ mod signals {
     }
 }
 
+/// Replace this process with `cmd`; returns only the error that kept it
+/// from starting.
 #[cfg(unix)]
-fn replace_process(cmd: &mut Command) -> std::io::Error {
+pub fn replace_process(cmd: &mut Command) -> std::io::Error {
     use std::os::unix::process::CommandExt;
     cmd.exec()
 }
 
-/// Without `exec`: run the agent as a child and exit with its status.
+/// Without `exec`: run `cmd` as a child and exit with its status.
 #[cfg(not(unix))]
-fn replace_process(cmd: &mut Command) -> std::io::Error {
+pub fn replace_process(cmd: &mut Command) -> std::io::Error {
     match cmd.status() {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
         Err(e) => e,
