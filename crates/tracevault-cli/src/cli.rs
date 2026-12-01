@@ -979,7 +979,8 @@ pub async fn run(cmd: Command) {
             match commands::auth::token(&cwd, i64::from(min_ttl)).await {
                 Ok(out) => println!("{}", out.render(json)),
                 Err(e) => {
-                    eprintln!("{CLI} auth token: {e}");
+                    // `visdom` has this command at its top level too.
+                    eprintln!("{TOP} auth token: {e}");
                     std::process::exit(1);
                 }
             }
