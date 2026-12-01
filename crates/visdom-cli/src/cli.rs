@@ -42,7 +42,8 @@ pub struct VisdomCli {
     /// repository, then the user config (`surface`), then terminal.
     #[arg(long, value_enum)]
     pub surface: Option<Surface>,
-    /// Apply every offered fix without asking.
+    /// Apply every offered fix without asking. With no terminal to ask on, it
+    /// also runs the update when a newer major version stops the launch.
     #[arg(long)]
     pub yes: bool,
     /// Start the agent without telling it about Visdom's tools (see `visdom

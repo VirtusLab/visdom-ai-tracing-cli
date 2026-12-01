@@ -28,12 +28,17 @@ use visdom_cli::mode::{
 use visdom_cli::subscription;
 use visdom_cli::suite::PolicyState;
 use visdom_cli::surface::{self, Platform, Surface};
+use visdom_cli::update::{self, Gate};
 use visdom_cli::{config, interactive};
 use visdom_cli::{doctor as checks, env_alias, instructions, launch};
 
 fn main() {
     // Before the runtime starts its threads: this changes the environment.
     env_alias::apply();
+    // Set only on the process started after an update: checked once, and
+    // not passed on to the agent.
+    let just_updated = std::env::var_os(update::JUST_UPDATED_ENV).is_some();
+    std::env::remove_var(update::JUST_UPDATED_ENV);
     // What this binary installs for an agent or git to run calls `visdom`.
     tracevault_cli::program::run_as_visdom();
     let matches = VisdomCli::command().get_matches();
@@ -79,6 +84,7 @@ fn main() {
             // A repository, the whole machine or a folder of checkouts: said
             // with a flag, else asked. Whichever it is, the rest of the setup
             // (login, bazaar, the tracing mode, the gateway) is the same.
+            init_update_warning();
             let scope = init_scope(&args);
             let typed = init_agent_typed.then_some(args.agent).or(cli.agent);
             args.agent = init_agent(typed);
@@ -171,7 +177,7 @@ fn main() {
             }
         }
         None => check_and_launch(
-            runtime,
+            update_gate(runtime, cli.yes, just_updated),
             Choices {
                 agent: cli.agent,
                 mode: cli.mode,
@@ -182,6 +188,144 @@ fn main() {
             !cli.no_instructions,
             &cli.agent_args,
         ),
+    }
+}
+
+/// What the update check found out: the running version, the published one
+/// and the install it concerns.
+struct Fetched {
+    running: update::Version,
+    published: update::Version,
+    channel: update::Channel,
+    exe: std::path::PathBuf,
+    cache: std::path::PathBuf,
+}
+
+/// The shared first half of every update check: `None` when the check is
+/// switched off, the running version or install cannot be told, or nothing
+/// is known to be published (no network, a bad answer, ...).
+fn fetch_published() -> Option<Fetched> {
+    let var = |name: &str| std::env::var(name).ok();
+    if update::check_disabled(var) {
+        return None;
+    }
+    let running = update::running()?;
+    let exe = std::env::current_exe().ok()?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let env = Environment::current();
+    // Compared with the executable's path as it is, so as resolved too; the
+    // default `~/.cargo` included.
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| env.home.join(".cargo"));
+    let cargo_home = cargo_home.canonicalize().unwrap_or(cargo_home);
+    let channel = update::detect_channel(
+        &exe,
+        Some(&cargo_home),
+        &env.home,
+        var("VISDOM_INSTALL_CHANNEL").as_deref(),
+    );
+    let cache = update::cache_path_in(&env.config_root);
+    // A runtime of its own, left without waiting for it: a name lookup still
+    // running past the timeout must not hold up the launch when the main
+    // runtime is dropped.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let published = runtime.block_on(update::published(
+        &update::http_client(),
+        channel,
+        &update::Sources::from_env(var),
+        &cache,
+        now(),
+    ));
+    runtime.shutdown_background();
+    let published = published?;
+    Some(Fetched {
+        running,
+        published,
+        channel,
+        exe,
+        cache,
+    })
+}
+
+/// `visdom init`, before it asks or does anything: a newer published version
+/// is warned about, whatever the major, and `init` goes on. Never fails.
+fn init_update_warning() {
+    let Some(found) = fetch_published() else {
+        return;
+    };
+    if matches!(
+        update::standing(found.running, found.published),
+        update::Standing::Current
+    ) {
+        return;
+    }
+    eprintln!(
+        "visdom: warning: version {} is available (you have {}); update with: {}",
+        found.published,
+        found.running,
+        update::update_hint(found.channel)
+    );
+}
+
+/// Plain `visdom`, before anything else: a newer published version is told
+/// of or offered, and a newer major stops the launch (exit code 2). After an
+/// update the new binary takes over this process with the same arguments.
+/// Anything that fails on the way is as if no newer version were published.
+fn update_gate(
+    runtime: tokio::runtime::Runtime,
+    yes: bool,
+    just_updated: bool,
+) -> tokio::runtime::Runtime {
+    if just_updated {
+        return runtime;
+    }
+    let Some(Fetched {
+        running,
+        published,
+        channel,
+        exe,
+        cache,
+    }) = fetch_published()
+    else {
+        return runtime;
+    };
+    let asking = update::Asking {
+        interactive: interactive::is_interactive(),
+        yes,
+    };
+    let gate = update::gate(
+        update::standing(running, published),
+        running,
+        channel,
+        &exe,
+        asking,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr(),
+        &mut update::run_update,
+        &update::installed_version,
+    );
+    match gate {
+        Gate::Launch => runtime,
+        Gate::Refuse => {
+            // Asked again next time: a major withdrawn meanwhile no longer
+            // blocks.
+            update::forget_cache(&cache);
+            exit(2)
+        }
+        Gate::Relaunch(path) => {
+            update::forget_cache(&cache);
+            drop(runtime);
+            let mut cmd = std::process::Command::new(&path);
+            cmd.args(std::env::args_os().skip(1))
+                .env(update::JUST_UPDATED_ENV, "1");
+            let error = launch::replace_process(&mut cmd);
+            eprintln!("visdom: cannot start {}: {error}", path.display());
+            exit(127)
+        }
     }
 }
 

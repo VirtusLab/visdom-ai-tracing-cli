@@ -562,7 +562,7 @@ pub fn deprecation_notice(cmd: &Command) -> Option<&'static str> {
         return None;
     }
     Some(
-        "note: `tracevault` is deprecated and will be replaced by `visdom` (same commands under \
+        "warning: `tracevault` is deprecated; migrate to `visdom` (same commands under \
          `visdom trace …`; `visdom login`, `visdom init`).",
     )
 }
@@ -1091,7 +1091,8 @@ mod tests {
     fn deprecation_notice_for_interactive_commands() {
         for cmd in [Command::Stats, Command::Logout] {
             let notice = deprecation_notice(&cmd).expect("a notice");
-            assert!(notice.contains("visdom"), "{notice}");
+            assert!(notice.starts_with("warning:"), "{notice}");
+            assert!(notice.contains("migrate to `visdom`"), "{notice}");
         }
     }
 
