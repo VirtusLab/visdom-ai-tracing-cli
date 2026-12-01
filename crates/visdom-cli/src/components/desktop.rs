@@ -271,7 +271,7 @@ fn gateway_findings(
             "the key helper the Claude app is configured with"
         } else {
             "the key helper `visdom desktop config` would give the Claude app (the app has none \
-             of visdom's applied, so this is not what it runs today)"
+             of visdom's applied for this AI Gateway, so this is not what it runs today)"
         };
         findings.push(match &helper.result {
             Ok(()) => finding(
@@ -299,17 +299,28 @@ fn gateway_findings(
 
 /// Run a key helper as the app runs it, outside any repository: the one the
 /// app's applied configuration names when that is a `visdom` (its own path,
-/// its own project), else `visdom` for `plan`'s project, which is what
-/// `visdom desktop config` would configure. The key is shown to `taken`,
-/// which asks the gateway whether it takes it, and dropped; only whether one
-/// came, and was taken, is kept.
+/// its own project) and the app is on `plan`'s gateway, else `visdom` for
+/// `plan`'s project, which is what `visdom desktop config` would configure.
+/// The key is shown to `taken`, which asks `plan`'s gateway whether it takes
+/// it, and dropped; only whether one came, and was taken, is kept. The key
+/// of a helper for another gateway is not this gateway's to be shown: that
+/// helper is not run.
 pub fn run_key_helper(
     facts: &DesktopFacts,
     visdom: &Path,
     plan: &GatewayPlan,
     taken: &dyn Fn(&str) -> Result<(), String>,
 ) -> HelperCheck {
-    let applied = desktop_gateway::applied_helper(&facts.applied, &facts.platform);
+    let on_this_gateway = desktop_gateway::judge_for(
+        &facts.applied,
+        &plan.llm_url,
+        &plan.console_url,
+        &plan.project.id,
+        &facts.platform,
+    )
+    .on_this_gateway();
+    let applied = desktop_gateway::applied_helper(&facts.applied, &facts.platform)
+        .filter(|_| on_this_gateway);
     let of_the_app = applied.is_some();
     let (program, args) = applied.unwrap_or_else(|| {
         (
@@ -347,7 +358,14 @@ pub fn applied_helper_key(
 }
 
 fn run_helper(visdom: &Path, args: &[String]) -> Result<String, String> {
-    let output = std::process::Command::new(visdom)
+    // The app does not have this terminal session's variables: a helper
+    // that answers only with them would not answer the app.
+    let names: Vec<String> = std::env::vars_os()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    let mut command = std::process::Command::new(visdom);
+    crate::desktop::without_session_variables(&mut command, &names);
+    let output = command
         .args(args)
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::null())

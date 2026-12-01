@@ -41,6 +41,17 @@ fn is_session_variable(name: &str) -> bool {
     SESSION_VARIABLES.contains(&name) || name.starts_with("CLAUDE_CODE_")
 }
 
+/// Keep this session's variables from `command`: of `env_names`, the
+/// variables set now, the ones that are a session's.
+pub fn without_session_variables(command: &mut Command, env_names: &[String]) {
+    for name in SESSION_VARIABLES {
+        command.env_remove(name);
+    }
+    for name in env_names.iter().filter(|name| is_session_variable(name)) {
+        command.env_remove(name);
+    }
+}
+
 /// The command that opens the app, and how it is to be run.
 #[derive(Debug)]
 pub struct DesktopOpen {
@@ -102,12 +113,7 @@ pub fn open_command(
         }
     };
     open.command.current_dir(start_dir);
-    for name in SESSION_VARIABLES {
-        open.command.env_remove(name);
-    }
-    for name in env_names.iter().filter(|name| is_session_variable(name)) {
-        open.command.env_remove(name);
-    }
+    without_session_variables(&mut open.command, env_names);
     open
 }
 

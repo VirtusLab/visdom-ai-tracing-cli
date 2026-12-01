@@ -341,8 +341,23 @@ fn sources_of(platform: &Platform, home: &Path, env: &dyn Fn(&str) -> Option<Str
     }
 }
 
+/// Several levels of a managed configuration as the one the app sees, as
+/// JSON text: a setting has the value of the first level that names it.
+/// `None` when no level sets anything. A level that sets other things must
+/// not hide the provider another level sets.
+fn merged(levels: impl IntoIterator<Item = Map<String, Value>>) -> Option<String> {
+    let mut all = Map::new();
+    for level in levels {
+        for (name, value) in level {
+            all.entry(name).or_insert(value);
+        }
+    }
+    (!all.is_empty()).then(|| Value::Object(all).to_string())
+}
+
 /// The managed preferences of the app on macOS, converted to JSON by
-/// `plutil`: the user's, then the machine's.
+/// `plutil`: the user's, then the machine's, a setting of the user's level
+/// winning.
 fn macos_managed(user: Option<&str>) -> Result<Option<String>, String> {
     let root = Path::new("/Library/Managed Preferences");
     let file = format!("{MACOS_DOMAIN}.plist");
@@ -350,6 +365,7 @@ fn macos_managed(user: Option<&str>) -> Result<Option<String>, String> {
         .map(|user| root.join(user).join(&file))
         .into_iter()
         .chain([root.join(&file)]);
+    let mut levels = Vec::new();
     for plist in candidates {
         if !plist.is_file() {
             continue;
@@ -362,13 +378,21 @@ fn macos_managed(user: Option<&str>) -> Result<Option<String>, String> {
         if !output.status.success() {
             return Err(format!("plutil could not read {}", plist.display()));
         }
-        return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+        match serde_json::from_slice::<Value>(&output.stdout) {
+            Ok(Value::Object(level)) => levels.push(level),
+            _ => {
+                return Err(format!(
+                    "{} is not a dictionary of settings",
+                    plist.display()
+                ))
+            }
+        }
     }
-    Ok(None)
+    Ok(merged(levels))
 }
 
 /// The policy keys of the app on Windows, as a JSON object of their string
-/// values: the machine's, then the user's.
+/// values: the machine's, then the user's, a value of the machine's winning.
 fn windows_managed() -> Result<Option<String>, String> {
     let query = |key: &str| -> Result<String, String> {
         let output = std::process::Command::new("reg")
@@ -381,6 +405,7 @@ fn windows_managed() -> Result<Option<String>, String> {
             Err(format!("the registry key {key} cannot be read"))
         }
     };
+    let mut levels = Vec::new();
     for hive in ["HKLM", "HKCU"] {
         // `reg` fails the same way for a key that is not there and for one
         // that may not be read, and says which only in the system's
@@ -390,12 +415,9 @@ fn windows_managed() -> Result<Option<String>, String> {
         if !has_subkey(&query(&parent)?, "Claude") {
             continue;
         }
-        let values = registry_values(&query(&format!(r"{parent}\Claude"))?);
-        if !values.is_empty() {
-            return Ok(Some(Value::Object(values).to_string()));
-        }
+        levels.push(registry_values(&query(&format!(r"{parent}\Claude"))?));
     }
-    Ok(None)
+    Ok(merged(levels))
 }
 
 /// Whether a `reg query` listing of a key names `name` among its subkeys
@@ -654,9 +676,15 @@ pub fn judge(applied: &Applied, wanted: &Wanted, platform: &Platform) -> State {
 }
 
 /// The helper the app runs on `platform`: the Windows one there when it is
-/// set, else the general one. The other platform's field says nothing.
+/// set, else the general one. The other platform's field says nothing, and
+/// neither does a field left empty: it does not hide the general helper.
 fn effective_helper<'a>(config: &'a Value, platform: &Platform) -> Option<&'a str> {
-    let text = |key: &str| config.get(key).and_then(Value::as_str);
+    let text = |key: &str| {
+        config
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|helper| !helper.trim().is_empty())
+    };
     match platform {
         Platform::WindowsX64 => {
             text("inferenceCredentialHelperWindows").or_else(|| text("inferenceCredentialHelper"))
@@ -672,7 +700,7 @@ pub fn static_key(applied: &Applied, platform: &Platform) -> Option<String> {
     let Applied::Config { json, .. } = applied else {
         return None;
     };
-    if effective_helper(json, platform).is_some_and(|helper| !helper.trim().is_empty()) {
+    if effective_helper(json, platform).is_some() {
         return None;
     }
     json.get("inferenceGatewayApiKey")
@@ -746,7 +774,7 @@ pub fn judge_for(
             names: base_url(address),
         };
     }
-    let helper = effective_helper(config, platform).filter(|helper| !helper.trim().is_empty());
+    let helper = effective_helper(config, platform);
     let static_key = text("inferenceGatewayApiKey").is_some_and(|key| !key.trim().is_empty());
     if helper.is_none() && !static_key {
         return State::NoCredential(origin);
@@ -1387,6 +1415,48 @@ mod tests {
             judged(windows_only, Platform::WindowsX64),
             State::Matches(Origin::Managed)
         );
+    }
+
+    /// Left empty, the Windows field is not a helper: the general one is
+    /// what the app runs.
+    #[test]
+    fn an_empty_windows_helper_does_not_hide_the_general_one() {
+        let config = with(generated(), "inferenceCredentialHelperWindows", json!(" "));
+        let applied = Applied::Config {
+            origin: Origin::Local,
+            json: with(
+                config,
+                "inferenceCredentialHelper",
+                json!(r"C:\tools\visdom.exe"),
+            ),
+        };
+        assert_eq!(
+            judge(&applied, &wanted(), &Platform::WindowsX64),
+            State::Matches(Origin::Local)
+        );
+        assert_eq!(
+            applied_helper(&applied, &Platform::WindowsX64).map(|(program, _)| program),
+            Some(PathBuf::from(r"C:\tools\visdom.exe"))
+        );
+    }
+
+    /// A level that sets something else does not hide the provider the
+    /// other level sets; where both name a setting, the first level's wins.
+    #[test]
+    fn managed_levels_are_one_configuration() {
+        let level = |value: Value| value.as_object().unwrap().clone();
+        assert_eq!(merged([Map::new(), Map::new()]), None);
+        let text = merged([
+            level(json!({ "disableAutoUpdates": "1", "inferenceGatewayBaseUrl": "https://a" })),
+            level(
+                json!({ "inferenceProvider": "bedrock", "inferenceGatewayBaseUrl": "https://b" }),
+            ),
+        ])
+        .unwrap();
+        let config = as_config(&text).unwrap().expect("a provider is set");
+        assert_eq!(config["inferenceProvider"], json!("bedrock"));
+        assert_eq!(config["inferenceGatewayBaseUrl"], json!("https://a"));
+        assert_eq!(config["disableAutoUpdates"], json!("1"));
     }
 
     #[test]

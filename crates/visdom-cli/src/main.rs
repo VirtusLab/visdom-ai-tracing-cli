@@ -1642,16 +1642,16 @@ fn open_desktop_gateway(
         // model, and what mends it is outside the app: so the app is not
         // opened. This holds for any `visdom` helper on this gateway,
         // whatever its arguments say about the project.
-        let on_this_gateway = matches!(
-            state,
-            State::Matches(_) | State::OtherProject { .. } | State::OtherCredential(_)
-        );
-        let verified = on_this_gateway
-            && app_key_is_taken(session, runtime, &facts.applied, &platform, &plan.llm_url);
-        // The key the app uses is known to work: nothing more is asked of
-        // the gateway. Preparing this repository's own session here could
-        // issue another key and leave the app's helper with a stale one.
-        if verified {
+        // An app on this gateway is opened on the strength of its own
+        // credential, and nothing more is asked of the gateway. Its key was
+        // tried and works; or it comes from somebody else's helper, which
+        // is never run, so there is nothing to try. Preparing this
+        // repository's own session here could issue another key and leave
+        // the app's helper with a stale one; and the app would not use that
+        // key, so a repository that cannot get one must not keep an app
+        // that needs none of it from being opened.
+        if state.on_this_gateway() {
+            app_key_is_taken(session, runtime, &facts.applied, &platform, &plan.llm_url);
             let closing = match state {
                 State::OtherProject { project_id, .. } => {
                     eprintln!(
@@ -1787,7 +1787,16 @@ fn open_desktop_gateway(
                 enforced,
             }
         }
-        State::CannotTell(why) => GatewayClosing::CannotTell(why),
+        State::CannotTell(why) => {
+            // Whether the import is still to be done is not known: the file
+            // was written all the same, and the developer is told where.
+            eprintln!(
+                "visdom: the Claude app's configuration could not be read, so the app may not \
+                 be on the AI Gateway. If it is not, to put the whole app on it:"
+            );
+            eprintln!("{}", desktop_gateway::import_steps(&file));
+            GatewayClosing::CannotTell(why)
+        }
     };
     let choose = open.choose_folder.clone();
     if let Err(why) = desktop::spawn_detached(open.command) {

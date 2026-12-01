@@ -2960,6 +2960,110 @@ fn an_app_on_this_gateway_with_no_credential_is_not_set_up() {
     assert!(!err.contains("credential that is not visdom's"), "{err}");
 }
 
+/// An app on this gateway with somebody else's key helper (an
+/// administrator's) needs nothing of this repository's session: it is opened
+/// although no key can be issued here, and no file is written for an import
+/// nobody asked for.
+#[test]
+fn an_app_with_somebody_elses_helper_is_opened_without_a_key_of_this_repository() {
+    let settings = policy("per_agent");
+    let server = MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        SETTINGS,
+        ONE_PROJECT,
+        ("POST /api/me/keys", 403, r#"{"error":"no key for you"}"#),
+        MODELS,
+    ]);
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": "/opt/corp/get-key",
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    assert!(err.contains("credential that is not visdom's"), "{err}");
+    assert_eq!(lines(&opener_log), ["claude://code/new"]);
+    assert_eq!(count(&server, "POST /api/me/keys"), 0);
+    assert!(!generated_file(&sb).exists());
+}
+
+/// An app whose configuration cannot be read may still need the import: the
+/// file is written, and the launch says where it is and what to do with it.
+#[test]
+fn an_app_that_cannot_be_read_is_told_where_the_file_is() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, opener_log) = desktop_gateway_sandbox(&server);
+    let library = sb.home.path().join(".config/Claude-3p/configLibrary");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(library.join("_meta.json"), r#"{"somethingElse":1}"#).unwrap();
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    let file = generated_file(&sb);
+    assert!(file.exists());
+    for part in [
+        "could not be read",
+        "Import configuration…",
+        "cannot say whether the app is on the AI Gateway",
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    assert!(err.contains(&file.display().to_string()), "{err}");
+    assert_eq!(lines(&opener_log), ["claude://code/new"]);
+}
+
+/// `doctor` shows this gateway only the key of a helper that is for this
+/// gateway. An app on another one has a helper for that one: it is not run,
+/// and its key is not sent here.
+#[test]
+fn doctor_does_not_try_the_helper_of_another_gateway_here() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": "https://elsewhere.example",
+            "inferenceCredentialHelper": "/nonexistent/other/visdom",
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--console", "https://console.elsewhere.example", "--project", "p-x"],
+        }),
+    );
+    let output = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .args([
+            "doctor",
+            "--surface",
+            "desktop",
+            "--mode",
+            "gateway",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let text = stdout(&output);
+    let found: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let helper = found
+        .as_array()
+        .or_else(|| found["findings"].as_array())
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "desktop.gateway_helper")
+        .unwrap_or_else(|| panic!("no desktop.gateway_helper in {text}"))
+        .clone();
+    let message = helper["message"].as_str().unwrap();
+    assert_eq!(helper["severity"], "ok", "{helper}");
+    assert!(message.contains("not what it runs today"), "{helper}");
+    assert!(!message.contains("/nonexistent/other/visdom"), "{helper}");
+}
+
 /// A matching app is opened on the strength of its own key: this
 /// repository's session is not prepared a second time, so no other key is
 /// issued behind the app's back.
