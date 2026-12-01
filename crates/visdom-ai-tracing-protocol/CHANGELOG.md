@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.11](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/protocol-v0.29.10...protocol-v0.29.11) - 2026-12-01
+
+### Other
+
+- version kept in step with `tracevault-cli` (no change)
+
 ## [0.29.9](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/protocol-v0.29.8...protocol-v0.29.9) - 2026-11-27
 
 ### Other
