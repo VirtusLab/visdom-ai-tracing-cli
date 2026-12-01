@@ -38,13 +38,10 @@ impl std::fmt::Display for Version {
     }
 }
 
-/// The version of the running binary.
-pub fn running() -> Version {
-    Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or(Version {
-        major: 0,
-        minor: 0,
-        patch: 0,
-    })
+/// The version of the running binary, or `None` when the crate version is not
+/// a strict `x.y.z` (a pre-release build, say). Callers skip the check then.
+pub fn running() -> Option<Version> {
+    Version::parse(env!("CARGO_PKG_VERSION"))
 }
 
 /// How the running binary was installed.
@@ -200,6 +197,11 @@ mod tests {
         ] {
             assert_eq!(Version::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn running_is_the_crate_version_when_strict() {
+        assert_eq!(running(), Version::parse(env!("CARGO_PKG_VERSION")));
     }
 
     #[test]
