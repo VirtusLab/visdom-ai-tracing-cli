@@ -491,7 +491,9 @@ file, prints the steps, opens the app so you can do them, and exits with code 3.
 
 What this costs you, because it is how the app works and not something `visdom` chooses:
 
-- **The whole app is on the gateway**, in every folder and tab, not one repository.
+- **The whole app is on the gateway**, in every folder and tab, not one repository. This holds
+  for a hooks session too: an app in that mode is opened by link, without arguments, whatever
+  the tracing mode of the repository you launch from.
 - **There is no claude.ai sign-in in that mode**, so no subscription: the project pays. Cloud
   environments and Remote Control are not available either.
 - The configuration takes effect when the app starts: an import needs a relaunch.
@@ -508,7 +510,9 @@ The last line of a launch says what `visdom` read, and no more than that:
   this gateway and `visdom` as the key helper. This is what the app is *configured* for; `visdom`
   does not claim that a session went through the gateway on the strength of it.
 - `the app is NOT on the AI Gateway yet: import …` — exit 3. Where the workspace requires the
-  gateway, the line adds that sessions in the app go directly to Anthropic until the import.
+  gateway, the line adds that sessions in the app do not go through it until the import (the
+  app may be set to something else: the line before names it). The same line is given for an
+  app that names this gateway with no key and no key helper.
 - `Claude Desktop was not opened: the app CANNOT get an AI Gateway key: the key helper it is
   configured with fails (…)` — exit 1, and the app is **not** opened, also where the workspace
   requires the gateway. The app gets its key from the helper in *its* configuration (that

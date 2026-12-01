@@ -556,10 +556,15 @@ fn desktop_config(runtime: &tokio::runtime::Runtime, choices: Choices, print: bo
     println!("To load it:");
     println!("{}", desktop_gateway::import_steps(&file));
     let applied = session.desktop.as_ref().map(|facts| &facts.applied);
+    let same = applied.is_some_and(|applied| desktop_gateway::has_all_of(applied, &config));
     match applied.map(|applied| desktop_gateway::judge(applied, &wanted, &Platform::current())) {
-        Some(State::Matches(_)) => {
+        Some(State::Matches(_)) if same => {
             println!("The app already has this configuration applied: nothing to import.")
         }
+        Some(State::Matches(_)) => println!(
+            "The app is set to this project with other settings than this file's (the key \
+             helper's path or the models): import it to bring the app up to date."
+        ),
         Some(State::OtherProject { project_id, .. }) => println!(
             "The app is now set to the AI Gateway project \"{project_id}\": importing this moves \
              the whole app, in every folder, to \"{}\".",
@@ -1411,6 +1416,19 @@ fn desktop_open(
     agent_args: &[String],
 ) -> desktop::DesktopOpen {
     let platform = Platform::current();
+    // An app in third-party mode, whatever sent it there and whatever this
+    // session's mode, has no claude.ai sign-in for `claude --desktop`: it is
+    // opened by link, which carries no arguments.
+    let by_link = session.mode.mode == TracingMode::Gateway
+        || session
+            .desktop
+            .as_ref()
+            .is_some_and(|facts| desktop_gateway::third_party(&facts.applied));
+    let opened_as = if by_link {
+        TracingMode::Gateway
+    } else {
+        session.mode.mode
+    };
     let args = surface::supports(
         session.surface,
         session.ctx.agent,
@@ -1418,7 +1436,7 @@ fn desktop_open(
         launch::session_billing(session),
         &platform,
     )
-    .and_then(|()| surface::desktop_args(&platform, session.mode.mode, agent_args))
+    .and_then(|()| surface::desktop_args(&platform, opened_as, agent_args))
     .unwrap_or_else(|why| {
         eprintln!("{}", surface::refusal(&why));
         exit(1)
@@ -1449,8 +1467,7 @@ fn desktop_open(
         &session.ctx.workdir.start_dir,
         &args,
         &names,
-        // An app on a gateway has no claude.ai sign-in for `claude --desktop`.
-        session.mode.mode == TracingMode::Gateway,
+        by_link,
     );
     if open.needs_terminal && !(stdin_is_tty() && std::io::stdout().is_terminal()) {
         not_opened(&format!(
@@ -1590,9 +1607,10 @@ fn open_desktop_gateway(
 ) -> ! {
     let enforced = session.mode.reason == ModeReason::Policy(TrafficPolicy::Enforced);
     let traced = desktop::closing_for(&session.collect());
-    // An app that is on this gateway for another project, with a key helper
-    // that works, needs nothing of this repository's project: no key of it
-    // is asked for (it may not be issuable, and the app would not use it).
+    // An app that is on this gateway with a `visdom` key helper that works
+    // needs nothing of this repository's session: no key is asked for it
+    // (for another project it may not be issuable, and the app would not
+    // use it).
     if let (Some(Ok(plan)), Some(facts)) = (&session.gateway, &session.desktop) {
         let platform = Platform::current();
         let state = desktop_gateway::judge_for(
@@ -1614,11 +1632,27 @@ fn open_desktop_gateway(
         );
         let verified = on_this_gateway
             && app_key_is_taken(session, runtime, &facts.applied, &platform, &plan.llm_url);
-        if let (State::OtherProject { project_id, .. }, true) = (state, verified) {
-            eprintln!(
-                "{}",
-                desktop::other_project_warning(&project_id, &plan.project.slug)
-            );
+        // The key the app uses is known to work: nothing more is asked of
+        // the gateway. Preparing this repository's own session here could
+        // issue another key and leave the app's helper with a stale one.
+        if verified {
+            let closing = match state {
+                State::OtherProject { project_id, .. } => {
+                    eprintln!(
+                        "{}",
+                        desktop::other_project_warning(&project_id, &plan.project.slug)
+                    );
+                    GatewayClosing::Configured {
+                        project: project_id,
+                        seen: false,
+                    }
+                }
+                State::Matches(_) => GatewayClosing::Configured {
+                    project: plan.project.slug.clone(),
+                    seen: false,
+                },
+                _ => GatewayClosing::OtherCredential,
+            };
             let choose = open.choose_folder.clone();
             if let Err(why) = desktop::spawn_detached(open.command) {
                 not_opened(&why);
@@ -1628,15 +1662,11 @@ fn open_desktop_gateway(
                 &session.ctx.workdir.start_dir,
                 now(),
             );
-            let closing = GatewayClosing::Configured {
-                project: project_id,
-                seen: false,
-            };
             eprintln!(
                 "{}",
                 desktop::gateway_closing_line(&closing, &traced, choose.as_deref())
             );
-            exit(0)
+            exit(closing.exit_code())
         }
     }
     let (wanted, notes) = desktop_wanted(session, runtime).unwrap_or_else(|why| {
@@ -1697,6 +1727,23 @@ fn open_desktop_gateway(
             }
         }
         State::OtherCredential(_) => GatewayClosing::OtherCredential,
+        State::NoCredential(desktop_gateway::Origin::Managed) => {
+            eprintln!(
+                "visdom: the Claude app is set by your organisation to this AI Gateway with no \
+                 key and no key helper; only the organisation can change that"
+            );
+            GatewayClosing::NotSetUp {
+                file: None,
+                enforced,
+            }
+        }
+        State::NoCredential(_) => {
+            steps("the Claude app is configured for this AI Gateway with no key and no key helper");
+            GatewayClosing::NotSetUp {
+                file: Some(file.clone()),
+                enforced,
+            }
+        }
         State::OtherEndpoint {
             origin: desktop_gateway::Origin::Managed,
             names,

@@ -666,6 +666,23 @@ fn for_the_desktop(mut finding: Finding) -> Finding {
              app's own configuration, reported under Desktop",
         );
     }
+    // The terminal falls back to hooks when the gateway cannot be used and
+    // is not required. The app is not opened for a gateway session then.
+    if finding.id.starts_with("gateway.") {
+        for (terminal, desktop) in [
+            (
+                "the agent will be started with hooks tracing instead",
+                "the Claude app will not be opened for a gateway session (nothing falls back \
+                 to hooks there; use --mode hooks to ask for them)",
+            ),
+            (
+                "the agent will not be started",
+                "the Claude app will not be opened",
+            ),
+        ] {
+            finding.message = finding.message.replace(terminal, desktop);
+        }
+    }
     finding
 }
 
@@ -1056,5 +1073,31 @@ mod tests {
         });
         assert_eq!(result, Ok(()));
         assert!(tmp.path().join("here").exists());
+    }
+
+    #[test]
+    fn the_desktop_is_not_promised_the_terminals_fallback_to_hooks() {
+        let said = |message: &str| {
+            for_the_desktop(Finding::new(
+                "AI Gateway",
+                "gateway.project",
+                crate::finding::Severity::Error,
+                message,
+            ))
+            .message
+        };
+        let open = said("no project — the agent will be started with hooks tracing instead");
+        assert!(!open.contains("hooks tracing instead"), "{open}");
+        assert!(
+            open.contains("will not be opened for a gateway session"),
+            "{open}"
+        );
+        let required = said(
+            "no project — the workspace requires the AI Gateway, so the agent will not be started",
+        );
+        assert!(
+            required.ends_with("so the Claude app will not be opened"),
+            "{required}"
+        );
     }
 }

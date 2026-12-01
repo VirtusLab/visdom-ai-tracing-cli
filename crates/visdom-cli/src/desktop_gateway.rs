@@ -613,6 +613,9 @@ pub enum State {
     /// This gateway, with a static key or somebody else's helper: whose key
     /// and which project `visdom` cannot know.
     OtherCredential(Origin),
+    /// This gateway, with no key and no key helper at all: the app has
+    /// nothing to show the gateway.
+    NoCredential(Origin),
     /// Another provider or address: what it names.
     OtherEndpoint {
         origin: Origin,
@@ -662,6 +665,25 @@ fn effective_helper<'a>(config: &'a Value, platform: &Platform) -> Option<&'a st
     }
 }
 
+/// Whether the app is in third-party inference mode, whatever the provider:
+/// such an app has no claude.ai sign-in, which `claude --desktop` needs, so
+/// it is opened by link.
+pub fn third_party(applied: &Applied) -> bool {
+    matches!(applied, Applied::Config { .. })
+}
+
+/// Whether the applied configuration has every setting of `generated` (what
+/// `visdom desktop config` writes) with the same value: the helper's path
+/// and the models too, which [`judge`] does not look at.
+pub fn has_all_of(applied: &Applied, generated: &Value) -> bool {
+    let (Applied::Config { json, .. }, Some(generated)) = (applied, generated.as_object()) else {
+        return false;
+    };
+    generated
+        .iter()
+        .all(|(key, value)| json.get(key) == Some(value))
+}
+
 /// The gateway address an applied configuration names, whatever gateway it
 /// is: for saying that the app is on one while the mode is hooks.
 pub fn gateway_address(applied: &Applied) -> Option<String> {
@@ -707,7 +729,12 @@ pub fn judge_for(
             names: base_url(address),
         };
     }
-    let by_visdom = effective_helper(config, platform).is_some_and(is_visdom);
+    let helper = effective_helper(config, platform).filter(|helper| !helper.trim().is_empty());
+    let static_key = text("inferenceGatewayApiKey").is_some_and(|key| !key.trim().is_empty());
+    if helper.is_none() && !static_key {
+        return State::NoCredential(origin);
+    }
+    let by_visdom = helper.is_some_and(is_visdom);
     let args: Option<Vec<&str>> = config
         .get("inferenceCredentialHelperArgs")
         .and_then(Value::as_array)
@@ -1405,5 +1432,63 @@ mod tests {
         );
         let other = sources(&Platform::Other("freebsd".into()), home, &none);
         assert_eq!((other.managed, other.config_library), (Managed::None, None));
+    }
+
+    fn applied_local(json: Value) -> Applied {
+        Applied::Config {
+            origin: Origin::Local,
+            json,
+        }
+    }
+
+    #[test]
+    fn this_gateway_with_nothing_to_show_it_is_not_a_credential() {
+        let w = wanted();
+        for config in [
+            json!({"inferenceProvider": "gateway", "inferenceGatewayBaseUrl": "https://llm.example"}),
+            json!({"inferenceProvider": "gateway", "inferenceGatewayBaseUrl": "https://llm.example",
+                   "inferenceGatewayApiKey": " ", "inferenceCredentialHelper": ""}),
+        ] {
+            let state = judge(&applied_local(config), &w, &Platform::Linux);
+            assert_eq!(state, State::NoCredential(Origin::Local));
+            assert!(!state.on_this_gateway());
+        }
+        // A static key is somebody's credential.
+        let with_key = json!({"inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": "https://llm.example", "inferenceGatewayApiKey": "sk-x"});
+        assert_eq!(
+            judge(&applied_local(with_key), &w, &Platform::Linux),
+            State::OtherCredential(Origin::Local)
+        );
+    }
+
+    #[test]
+    fn only_every_generated_setting_applied_is_the_generated_configuration() {
+        let w = wanted();
+        let generated = config_json(&w, &Platform::Linux).unwrap();
+        assert!(has_all_of(&applied_local(generated.clone()), &generated));
+        // What the app adds of its own does not matter.
+        let mut more = generated.clone();
+        more["deploymentMode"] = json!("3p");
+        assert!(has_all_of(&applied_local(more), &generated));
+        // A helper at another path is judged a match, and is not the file.
+        let mut moved = generated.clone();
+        moved["inferenceCredentialHelper"] = json!("/old/place/visdom");
+        let moved = applied_local(moved);
+        assert_eq!(
+            judge(&moved, &w, &Platform::Linux),
+            State::Matches(Origin::Local)
+        );
+        assert!(!has_all_of(&moved, &generated));
+        assert!(!has_all_of(&Applied::None, &generated));
+    }
+
+    #[test]
+    fn any_applied_configuration_is_third_party_mode() {
+        assert!(third_party(&applied_local(
+            json!({"inferenceProvider": "bedrock"})
+        )));
+        assert!(!third_party(&Applied::None));
+        assert!(!third_party(&Applied::Unreadable("x".into())));
     }
 }

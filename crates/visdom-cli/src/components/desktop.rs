@@ -208,6 +208,23 @@ fn gateway_findings(
                 origin.name()
             ),
         ),
+        State::NoCredential(Origin::Managed) => finding(
+            CONFIG,
+            Severity::Error,
+            "the Claude app is set by your organisation to this AI Gateway with no key and no \
+             key helper: it has nothing to show the gateway, so sessions in the app cannot use \
+             it. Only the organisation can change that; use --surface terminal"
+                .to_string(),
+        ),
+        State::NoCredential(_) => finding(
+            CONFIG,
+            Severity::Error,
+            format!(
+                "the Claude app is configured for this AI Gateway with no key and no key helper: \
+                 it has nothing to show the gateway, so sessions in the app cannot use it. To \
+                 set it up, {SET_UP}"
+            ),
+        ),
         State::OtherEndpoint {
             origin: Origin::Managed,
             names,

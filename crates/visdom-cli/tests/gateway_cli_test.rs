@@ -2753,7 +2753,7 @@ fn where_the_workspace_requires_the_gateway_the_line_says_what_happens_until_the
     let err = stderr(&output);
     assert_eq!(output.status.code(), Some(3), "{err}");
     assert!(err.contains("The workspace requires the gateway"), "{err}");
-    assert!(err.contains("go directly to Anthropic"), "{err}");
+    assert!(err.contains("do not go through it"), "{err}");
 }
 
 /// Once the developer has imported the file, the launch says what the app is
@@ -2930,6 +2930,89 @@ fn a_key_the_gateway_does_not_take_stops_the_launch() {
         .collect();
     assert_eq!(issued.len(), 2, "{issued:?}");
     assert!(issued.iter().all(|b| b.contains("p-other")), "{issued:?}");
+}
+
+/// This gateway's address with no key and no key helper is not a credential
+/// of somebody else's: the app has nothing to show the gateway.
+#[test]
+fn an_app_on_this_gateway_with_no_credential_is_not_set_up() {
+    let server = desktop_gateway_server("enforced");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+        }),
+    );
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(3), "{err}");
+    for part in [
+        "with no key and no key helper",
+        "Import configuration",
+        "the app is NOT on the AI Gateway yet",
+        "until then sessions in the app do not go through it",
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    assert!(!err.contains("directly to Anthropic"), "{err}");
+    assert!(!err.contains("credential that is not visdom's"), "{err}");
+}
+
+/// A matching app is opened on the strength of its own key: this
+/// repository's session is not prepared a second time, so no other key is
+/// issued behind the app's back.
+#[test]
+fn a_matching_app_is_opened_without_another_key() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    desktop_gateway_launch(&sb, &path, &[]);
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(generated_file(&sb)).unwrap()).unwrap();
+    apply_in_the_app(&sb, &config);
+    let issued = |server: &MockServer| {
+        server
+            .requests()
+            .into_iter()
+            .filter(|r| r.route == "POST /api/me/keys")
+            .count()
+    };
+    let before = issued(&server);
+    let output = desktop_gateway_launch(&sb, &path, &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(issued(&server), before);
+}
+
+/// `desktop config` says "nothing to import" only when the app has the very
+/// settings of the file: a helper at another path is still to be imported.
+#[test]
+fn desktop_config_does_not_call_a_moved_helper_applied() {
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    let config = |sb: &Sandbox| {
+        let output = sb
+            .visdom(sb.repo.path())
+            .env("PATH", &path)
+            .args(["desktop", "config"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    config(&sb);
+    let mut applied: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(generated_file(&sb)).unwrap()).unwrap();
+    apply_in_the_app(&sb, &applied);
+    assert!(config(&sb).contains("nothing to import"));
+    applied["inferenceCredentialHelper"] = serde_json::json!("/old/place/visdom");
+    apply_in_the_app(&sb, &applied);
+    let out = config(&sb);
+    assert!(!out.contains("nothing to import"), "{out}");
+    assert!(
+        out.contains("import it to bring the app up to date"),
+        "{out}"
+    );
 }
 
 #[test]

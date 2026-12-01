@@ -370,8 +370,8 @@ pub fn gateway_closing_line(
                 None => "its configuration is set by your organisation".to_string(),
             },
             if *enforced {
-                " The workspace requires the gateway: until then sessions in the app go \
-                 directly to Anthropic."
+                " The workspace requires the gateway: until then sessions in the app do not \
+                 go through it."
             } else {
                 ""
             }
@@ -711,10 +711,7 @@ mod tests {
             "{not_set_up}"
         );
         assert!(not_set_up.contains("/state/visdom/claude-desktop-gateway.json"));
-        assert!(
-            not_set_up.contains("go directly to Anthropic"),
-            "{not_set_up}"
-        );
+        assert!(not_set_up.contains("do not go through it"), "{not_set_up}");
         let chosen = gateway_closing_line(
             &GatewayClosing::NotSetUp {
                 file: Some(file),
