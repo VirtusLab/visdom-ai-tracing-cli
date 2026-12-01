@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use common::http::MockServer;
-use common::{stderr, Sandbox};
+use common::{stderr, stdout, Sandbox};
 
 /// The major version of the binary under test.
 fn running_major() -> u64 {
@@ -115,7 +115,10 @@ fn yes_on_a_major_runs_the_update_and_refuses_when_nothing_changed() {
     let record = sb.home.path().join("brew.log");
     let brew = sb.fake_tool(
         "brew",
-        &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 0", record.display()),
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\necho 'brew progress'\nexit 0",
+            record.display()
+        ),
     );
     let path = format!(
         "{}:{}",
@@ -137,6 +140,13 @@ fn yes_on_a_major_runs_the_update_and_refuses_when_nothing_changed() {
         err.contains("the update did not change the installed version"),
         "{err}"
     );
+    // The update's own output stays off stdout, the agent's channel.
+    assert!(
+        !stdout(&output).contains("brew progress"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(err.contains("brew progress"), "{err}");
     assert_eq!(server.routes(), ["GET /formula"]);
     assert_eq!(agent_runs(&log), 0);
 }

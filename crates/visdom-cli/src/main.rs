@@ -210,14 +210,16 @@ fn update_gate(
         return runtime;
     };
     let exe = exe.canonicalize().unwrap_or(exe);
-    // Compared with the executable's path as it is, so as resolved too.
+    let env = Environment::current();
+    // Compared with the executable's path as it is, so as resolved too; the
+    // default `~/.cargo` included.
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(std::path::PathBuf::from)
-        .map(|home| home.canonicalize().unwrap_or(home));
-    let env = Environment::current();
+        .unwrap_or_else(|| env.home.join(".cargo"));
+    let cargo_home = cargo_home.canonicalize().unwrap_or(cargo_home);
     let channel = update::detect_channel(
         &exe,
-        cargo_home.as_deref(),
+        Some(&cargo_home),
         &env.home,
         var("VISDOM_INSTALL_CHANNEL").as_deref(),
     );

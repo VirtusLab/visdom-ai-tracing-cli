@@ -192,13 +192,15 @@ pub fn ask_update(question: &str, input: &mut dyn BufRead, out: &mut dyn Write) 
     }
 }
 
-/// Run the channel's update command with the terminal attached. `Err`: the
-/// command could not start or exited non-zero.
+/// Run the channel's update command with the terminal attached, its output
+/// on stderr: stdout is the agent's. `Err`: the command could not start or
+/// exited non-zero.
 pub fn run_update(channel: Channel) -> Result<(), String> {
     let (program, args) = update_command(channel)
         .ok_or_else(|| "no update command for this installation".to_string())?;
     let status = std::process::Command::new(program)
         .args(args)
+        .stdout(std::io::stderr())
         .status()
         .map_err(|e| format!("cannot start {program}: {e}"))?;
     if status.success() {
@@ -298,8 +300,14 @@ pub fn gate(
         }
         let path = relaunch_path(channel, exe);
         let now_installed = installed(&path);
+        // Past a major block only onto the new major: a newer minor of the
+        // old one (a stale tap, say) is still too old to be used.
+        let usable = |version: Version| {
+            version > running
+                && !(major && matches!(self::standing(version, new), Standing::MajorBehind(_)))
+        };
         match now_installed {
-            Some(version) if version > running => return Gate::Relaunch(path),
+            Some(version) if usable(version) => return Gate::Relaunch(path),
             _ if updated.is_ok() => {
                 let _ = writeln!(
                     out,
@@ -1065,6 +1073,31 @@ mod tests {
         assert!(
             run.out
                 .contains("visdom: the update did not change the installed version (1.4.0)\n"),
+            "{}",
+            run.out
+        );
+        assert!(
+            run.out.ends_with(&format!("{NOT_STARTED}\n")),
+            "{}",
+            run.out
+        );
+    }
+
+    #[test]
+    fn a_major_update_that_stays_on_the_old_major_refuses() {
+        let run = run_gate(
+            major(),
+            Channel::Brew,
+            CELLAR_EXE,
+            (true, false),
+            b"y\n",
+            Ok(()),
+            Some("1.5.0"),
+        );
+        assert_eq!(run.gate, Gate::Refuse);
+        assert!(
+            run.out
+                .contains("visdom: the update did not change the installed version (1.5.0)\n"),
             "{}",
             run.out
         );
