@@ -2993,6 +2993,53 @@ fn an_app_with_somebody_elses_helper_is_opened_without_a_key_of_this_repository(
     assert!(!generated_file(&sb).exists());
 }
 
+/// The app runs its key helper without this terminal session's variables,
+/// so the launch does too: a helper that answers only with them would not
+/// answer the app.
+#[test]
+fn the_apps_helper_is_run_without_this_sessions_variables() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = desktop_gateway_server("per_agent");
+    let (sb, path, _opener_log) = desktop_gateway_sandbox(&server);
+    let dir = sb.home.path().join("helper");
+    std::fs::create_dir_all(&dir).unwrap();
+    let helper = dir.join("visdom");
+    let log = dir.join("env.log");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\nenv > '{}'\necho sk-from-the-helper\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    apply_in_the_app(
+        &sb,
+        &serde_json::json!({
+            "inferenceProvider": "gateway",
+            "inferenceGatewayBaseUrl": server.url,
+            "inferenceCredentialHelper": helper,
+            "inferenceCredentialHelperArgs":
+                ["gateway-key", "--console", server.url, "--project", "p-1"],
+        }),
+    );
+    let output = sb
+        .visdom(sb.repo.path())
+        .env("PATH", &path)
+        .env("VISDOM_SESSION_ID", "s-1")
+        .env("CLAUDE_CODE_SOMETHING", "1")
+        .env("KEPT_FOR_THE_HELPER", "1")
+        .args(["--surface", "desktop", "--mode", "gateway"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let seen = std::fs::read_to_string(&log).unwrap();
+    assert!(seen.contains("KEPT_FOR_THE_HELPER=1"), "{seen}");
+    assert!(!seen.contains("VISDOM_SESSION_ID"), "{seen}");
+    assert!(!seen.contains("CLAUDE_CODE_SOMETHING"), "{seen}");
+}
+
 /// An app whose configuration cannot be read may still need the import: the
 /// file is written, and the launch says where it is and what to do with it.
 #[test]

@@ -411,7 +411,12 @@ fn windows_managed() -> Result<Option<String>, String> {
         // that may not be read, and says which only in the system's
         // language. So the parent is listed: a policy key that is not among
         // its subkeys is absent; anything else that fails is "cannot tell".
-        let parent = format!(r"{hive}\SOFTWARE\Policies");
+        // The same holds for the parent itself, which a hive need not have.
+        let software = format!(r"{hive}\SOFTWARE");
+        if !lists_subkey(&query(&software)?, "Policies", 2) {
+            continue;
+        }
+        let parent = format!(r"{software}\Policies");
         if !has_subkey(&query(&parent)?, "Claude") {
             continue;
         }
@@ -423,13 +428,19 @@ fn windows_managed() -> Result<Option<String>, String> {
 /// Whether a `reg query` listing of a key names `name` among its subkeys
 /// (lines that are a full key path).
 fn has_subkey(listing: &str, name: &str) -> bool {
+    lists_subkey(listing, name, 3)
+}
+
+/// [`has_subkey`] for a key `depth` levels below its hive: the listing's
+/// own first line, which names the key that was asked for, is not a subkey.
+fn lists_subkey(listing: &str, name: &str, depth: usize) -> bool {
     listing.lines().map(str::trim).any(|line| {
         line.starts_with("HKEY_")
             && line
                 .rsplit('\\')
                 .next()
                 .is_some_and(|last| last.eq_ignore_ascii_case(name))
-            && line.matches('\\').count() >= 3
+            && line.matches('\\').count() >= depth
     })
 }
 
@@ -1469,6 +1480,16 @@ mod tests {
             "Claude"
         ));
         assert!(!has_subkey("    Claude    REG_SZ    x\r\n", "Claude"));
+        // A hive without `Policies` has no policy key: that is not a hive
+        // that cannot be read.
+        let software = "\r\nHKEY_CURRENT_USER\\SOFTWARE\r\n\r\n\
+                        HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\r\n";
+        assert!(!lists_subkey(software, "Policies", 2));
+        assert!(lists_subkey(
+            "HKEY_CURRENT_USER\\SOFTWARE\\Policies\r\n",
+            "Policies",
+            2
+        ));
     }
 
     #[test]
