@@ -186,3 +186,35 @@ fn subcommands_do_not_check() {
     }
     assert!(server.requests().is_empty(), "{:?}", server.routes());
 }
+
+/// `visdom init` as an existing test runs it, with the check on.
+fn init_checking(sb: &Sandbox, server_index: &str, server: &MockServer) -> Output {
+    run(checking(sb, server)
+        .args(["init", "--agent", "codex"])
+        .env("VISDOM_UPDATE_INDEX_URL", server_index)
+        .env("VISDOM_API_KEY", "tvk_test"))
+}
+
+#[test]
+fn init_warns_about_a_newer_major_and_still_sets_up() {
+    let sb = Sandbox::new();
+    let server = major_index();
+    let output = init_checking(&sb, &format!("{}/index", server.url), &server);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    assert!(err.contains("visdom: warning: version "), "{err}");
+    assert!(err.contains("; update with: "), "{err}");
+    assert!(!err.contains("can no longer be used"), "{err}");
+    assert!(!err.contains("the agent is not started"), "{err}");
+    assert!(sb.repo.path().join(".codex/hooks.json").exists());
+}
+
+#[test]
+fn init_with_an_unreachable_index_is_silent() {
+    let sb = Sandbox::new();
+    let server = major_index();
+    let output = init_checking(&sb, "http://127.0.0.1:1/x", &server);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    assert!(!err.contains("is available"), "{err}");
+}

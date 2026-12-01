@@ -652,6 +652,15 @@ cargo install tracevault-cli visdom-cli
 `visdom-cli` provides `visdom` and is enough on its own: the hooks `visdom init` sets up call
 `visdom trace …`. Install `tracevault-cli` as well only while something still calls `tracevault`.
 
+### Updates
+
+Plain `visdom` checks whether a newer version is published (at most every six hours, with a
+two-second timeout; no network is no message) and offers to update it, with
+`brew upgrade VirtusLab/visdom/visdom` or `cargo install visdom-cli`. A newer major version
+is required: the agent is not started until you update. `visdom init` only warns about a
+newer version and carries on. An install from a release tarball is told which command to run.
+Set `VISDOM_NO_UPDATE_CHECK=1` to turn all of it off.
+
 ## Quick start
 
 There are two ways to set up capture. Start with the per-repo setup unless you know you need

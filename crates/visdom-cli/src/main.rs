@@ -84,6 +84,7 @@ fn main() {
             // A repository, the whole machine or a folder of checkouts: said
             // with a flag, else asked. Whichever it is, the rest of the setup
             // (login, bazaar, the tracing mode, the gateway) is the same.
+            init_update_warning(&runtime);
             let scope = init_scope(&args);
             let typed = init_agent_typed.then_some(args.agent).or(cli.agent);
             args.agent = init_agent(typed);
@@ -190,25 +191,26 @@ fn main() {
     }
 }
 
-/// Plain `visdom`, before anything else: a newer published version is told
-/// of or offered, and a newer major stops the launch (exit code 2). After an
-/// update the new binary takes over this process with the same arguments.
-/// Anything that fails on the way is as if no newer version were published.
-fn update_gate(
-    runtime: tokio::runtime::Runtime,
-    yes: bool,
-    just_updated: bool,
-) -> tokio::runtime::Runtime {
+/// What the update check found out: the running version, the published one
+/// and the install it concerns.
+struct Fetched {
+    running: update::Version,
+    published: update::Version,
+    channel: update::Channel,
+    exe: std::path::PathBuf,
+    cache: std::path::PathBuf,
+}
+
+/// The shared first half of every update check: `None` when the check is
+/// switched off, the running version or install cannot be told, or nothing
+/// is known to be published (no network, a bad answer, ...).
+fn fetch_published(runtime: &tokio::runtime::Runtime) -> Option<Fetched> {
     let var = |name: &str| std::env::var(name).ok();
-    if just_updated || update::check_disabled(var) {
-        return runtime;
+    if update::check_disabled(var) {
+        return None;
     }
-    let Some(running) = update::running() else {
-        return runtime;
-    };
-    let Ok(exe) = std::env::current_exe() else {
-        return runtime;
-    };
+    let running = update::running()?;
+    let exe = std::env::current_exe().ok()?;
     let exe = exe.canonicalize().unwrap_or(exe);
     let env = Environment::current();
     // Compared with the executable's path as it is, so as resolved too; the
@@ -230,8 +232,56 @@ fn update_gate(
         &update::Sources::from_env(var),
         &cache,
         now(),
-    ));
-    let Some(published) = published else {
+    ))?;
+    Some(Fetched {
+        running,
+        published,
+        channel,
+        exe,
+        cache,
+    })
+}
+
+/// `visdom init`, before it asks or does anything: a newer published version
+/// is warned about, whatever the major, and `init` goes on. Never fails.
+fn init_update_warning(runtime: &tokio::runtime::Runtime) {
+    let Some(found) = fetch_published(runtime) else {
+        return;
+    };
+    if matches!(
+        update::standing(found.running, found.published),
+        update::Standing::Current
+    ) {
+        return;
+    }
+    eprintln!(
+        "visdom: warning: version {} is available (you have {}); update with: {}",
+        found.published,
+        found.running,
+        update::update_hint(found.channel)
+    );
+}
+
+/// Plain `visdom`, before anything else: a newer published version is told
+/// of or offered, and a newer major stops the launch (exit code 2). After an
+/// update the new binary takes over this process with the same arguments.
+/// Anything that fails on the way is as if no newer version were published.
+fn update_gate(
+    runtime: tokio::runtime::Runtime,
+    yes: bool,
+    just_updated: bool,
+) -> tokio::runtime::Runtime {
+    if just_updated {
+        return runtime;
+    }
+    let Some(Fetched {
+        running,
+        published,
+        channel,
+        exe,
+        cache,
+    }) = fetch_published(&runtime)
+    else {
         return runtime;
     };
     let asking = update::Asking {
