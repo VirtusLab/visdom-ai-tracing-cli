@@ -2,7 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use tracevault_cli::agent::Agent;
-use tracevault_cli::cli::{Command, InitArgs, LoginArgs};
+use tracevault_cli::cli::{AuthCmd, Command, InitArgs, LoginArgs};
 
 use crate::billing::Billing;
 use crate::mode::TracingMode;
@@ -169,6 +169,11 @@ pub enum VisdomCommand {
     Login(LoginArgs),
     /// Log out from Visdom
     Logout,
+    /// Credentials for other programs: `auth token` prints a bearer token.
+    Auth {
+        #[command(subcommand)]
+        cmd: AuthCmd,
+    },
     /// Set up this repository for Visdom: tracing, and
     /// the bazaar MCP server for the agent.
     Init {
@@ -279,6 +284,28 @@ mod tests {
             Some(VisdomCommand::GatewayKey {
                 billing: Billing::Subscription,
                 ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_auth_token() {
+        let cli = parse(&["visdom", "auth", "token", "--json"]);
+        assert!(matches!(
+            cli.command,
+            Some(VisdomCommand::Auth {
+                cmd: AuthCmd::Token { json: true, .. }
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_trace_auth_token() {
+        let cli = parse(&["visdom", "trace", "auth", "token"]);
+        assert!(matches!(
+            cli.command,
+            Some(VisdomCommand::Trace {
+                command: Command::Auth { .. }
             })
         ));
     }

@@ -56,6 +56,7 @@ fn main() {
     };
     match cli.command {
         Some(VisdomCommand::Login(args)) => runtime.block_on(run(Command::Login(args))),
+        Some(VisdomCommand::Auth { cmd }) => runtime.block_on(run(Command::Auth { cmd })),
         Some(VisdomCommand::Logout) => {
             // First: a failed logout exits.
             forget_gateway_keys(&runtime);

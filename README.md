@@ -22,6 +22,7 @@ visdom doctor --fix         # …and offer the fixes (--yes applies all, --json 
 | `visdom [--agent <a>] [--mode <m>] [--billing <b>] [--yes] [--no-instructions] [-- <agent args>]` | Check, offer each fix, start the agent in the current directory. Findings never stop the agent from starting (one exception: a gateway the workspace requires and that cannot be used, see below). |
 | `visdom doctor [--fix] [--yes] [--json] [--agent <a>] [--mode <m>]` | The same checks without starting anything. |
 | `visdom login` / `visdom logout` | Same as `visdom login` / `logout`. |
+| `visdom auth token [--json] [--min-ttl <s>]` | Prints a bearer token for another program to authenticate with as you; see [`visdom auth token`](#visdom-auth-token--the-login-for-another-program). |
 | `visdom init [...]` | Sets up this repository, the whole machine (`--global`) or a folder of checkouts (`--workspace`) — asked when no flag says which: tracing (`visdom trace init`, same flags), then registers the bazaar MCP server for the agent, then asks how your sessions are traced when that is yours to choose — and, through the AI Gateway, leaves the gateway ready to use. |
 | `visdom instructions [--agent <a>] [--mode <m>]` | Prints what an agent started here with `visdom` is told about Visdom's tools (see below). |
 | `visdom env [--agent <a>]` | Prints shell commands that send an agent you start *without* `visdom` through the AI Gateway: `source <(visdom env)`. |
@@ -839,6 +840,41 @@ wins on a machine that also has an interactive login. A server deployed without 
 supports only this API-key path, and `visdom login` says exactly that instead of starting
 a flow that cannot complete.
 
+### `visdom auth token` — the login, for another program
+
+A program that needs to call Visdom as you asks the CLI for a token instead of logging in a
+second time:
+
+```sh
+curl -H "Authorization: Bearer $(visdom auth token)" "$SERVER/api/v1/…"
+visdom auth token --json
+# {"token":"…","expires_at":1796140000,"server_url":"https://…","kind":"session"}
+```
+
+It prints the token the CLI itself would use in the current directory — the same sources in the
+same order as every other command — and nothing else on stdout. On failure (not logged in, a
+session that ran out, a credential that is for another server than the one targeted) it prints
+the reason on stderr and exits 1 with stdout empty.
+
+| `--json` field | Meaning |
+|---|---|
+| `token` | The value for an `Authorization: Bearer` header |
+| `expires_at` | Unix seconds at which the token stops working; `null` when it does not expire |
+| `server_url` | The Visdom server the token is for. Send it nowhere else. |
+| `kind` | `session` (a short-lived access token from `visdom login`) or `api_key` (a `tvk_` key, handed out as is) |
+
+A session token lives for minutes. Do not store it: run the command again shortly before
+`expires_at`, and the CLI refreshes the login when needed. `--min-ttl <seconds>` (default 60)
+says how long the token must still be valid for; one closer to its end than that is refreshed
+first. How long a token lives is the server's decision, so a `--min-ttl` above that gets the
+longest-lived token there is, with a warning on stderr — `expires_at` always tells the truth.
+For work that runs unattended for hours, use an API key rather than a session.
+
+This command is the supported way to reuse the login. The contents and location of
+`credentials.json` are private to the CLI and may change (see [Files](#files)): a program that
+reads the file itself breaks when they do, and would hold the long-lived refresh token, which
+this command never gives out.
+
 ### Project attribution — `VISDOM_PROJECT` and `VISDOM_PROJECT_ATTRIBUTION`
 
 Two environment variables control which project captured events are attributed to, and who
@@ -1333,6 +1369,15 @@ else the most recent session with a workspace binding.
 
 ### Day to day
 
+**`visdom auth token [--json] [--min-ttl <SECONDS>]`** — print a bearer token for another
+program; see [`visdom auth token`](#visdom-auth-token--the-login-for-another-program). Also
+`visdom trace auth token`.
+
+| Flag | Meaning |
+|---|---|
+| `--json` | Print `{"token", "expires_at", "server_url", "kind"}` instead of the bare token |
+| `--min-ttl <SECONDS>` | Refresh first when the token is valid for less than this (default `60`) |
+
 **`visdom trace check`** — evaluate the server's policies for the sessions behind the commits
 being pushed; exits 1 when a blocking policy fails. The pre-push hook runs it (feeding it git's
 pre-push input) and aborts the push on failure.
@@ -1515,7 +1560,7 @@ All user-level files live in the Visdom config directory: `~/.config/visdom/` on
 
 | File | Written by | Holds |
 |---|---|---|
-| `credentials.json` | `login` (mode `0600`) | Server URL, access and refresh token |
+| `credentials.json` | `login` (mode `0600`) | Server URL, access and refresh token. Private to the CLI: other programs use `visdom auth token`. |
 | `tracing.toml` | `init --global` | User-level tracing settings (the user context layer) |
 | `config.toml` | `visdom init`, by hand | The `visdom` launcher's settings (agent, tracing mode, gateway) |
 | `context.json` | `context … --user` | The user context layer (default location) |
