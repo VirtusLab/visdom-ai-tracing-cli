@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.11](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.10...v0.29.11) - 2026-12-01
+
+### Other
+
+- ship `visdom` 1.4.0 in the release archives and the Homebrew formulae (no change to `tracevault` itself)
+
 ## [0.29.10](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.9...v0.29.10) - 2026-11-30
 
 ### Added
