@@ -29,6 +29,25 @@ enum ClientCredential {
     Keycloak(Arc<Mutex<KeycloakSession>>),
 }
 
+/// A bearer token and when it stops being valid.
+#[derive(Clone)]
+pub struct IssuedToken {
+    /// SECRET.
+    pub token: String,
+    /// Unix seconds; `None` for an API key, which does not expire.
+    pub expires_at: Option<i64>,
+}
+
+/// Hand-written so no `{:?}` can leak the token.
+impl fmt::Debug for IssuedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedToken")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// Why a request could not be given a bearer token.
 ///
 /// Separate from [`GetMeError`] because it is produced before any request
@@ -386,6 +405,19 @@ impl ApiClient {
     /// `min_valid_secs` left is refreshed first, so it does not expire between
     /// two runs. An API key is returned as is.
     pub async fn bearer_valid_for(&self, min_valid_secs: i64) -> Result<Option<String>, AuthError> {
+        Ok(self
+            .token_valid_for(min_valid_secs)
+            .await?
+            .map(|issued| issued.token))
+    }
+
+    /// [`Self::bearer_valid_for`], with when the token stops being valid
+    /// (`tracevault auth token`: the caller comes back for a new one before
+    /// then).
+    pub async fn token_valid_for(
+        &self,
+        min_valid_secs: i64,
+    ) -> Result<Option<IssuedToken>, AuthError> {
         match &self.credential {
             Some(ClientCredential::Keycloak(session)) => {
                 let mut guard = session.lock().await;
@@ -412,9 +444,15 @@ impl ApiClient {
                          after a refresh; requests made with it later may be rejected"
                     );
                 }
-                Ok(Some(guard.access_token.clone()))
+                Ok(Some(IssuedToken {
+                    token: guard.access_token.clone(),
+                    expires_at: Some(guard.access_expires_at),
+                }))
             }
-            _ => self.bearer().await,
+            _ => Ok(self.bearer().await?.map(|token| IssuedToken {
+                token,
+                expires_at: None,
+            })),
         }
     }
 
@@ -1205,6 +1243,108 @@ mod tests {
         .with_now(fixed_now);
 
         assert!(client.bearer_valid_for(240).await.is_err());
+    }
+
+    /// `auth token` tells its caller when to come back for a new token, so a
+    /// refreshed session reports the NEW expiry, not the one it replaced.
+    #[tokio::test]
+    async fn token_valid_for_reports_the_expiry_of_a_refreshed_session() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut _guard = crate::test_helpers::EnvVarGuard::new();
+        _guard.set("XDG_CONFIG_HOME", dir.path());
+
+        let (issuer, _rx) =
+            spawn_idp(r#"{"access_token":"fresh-at","refresh_token":"fresh-rt","expires_in":300}"#);
+        write_keycloak_file(dir.path(), "https://example.com", &issuer, NOW + 120);
+        let client = ApiClient::with_credential(
+            "https://example.com",
+            Some(Credential::Keycloak(session(&issuer, NOW + 120))),
+        )
+        .with_now(fixed_now);
+
+        let issued = client.token_valid_for(240).await.unwrap().unwrap();
+        assert_eq!(issued.token, "fresh-at");
+        assert_eq!(issued.expires_at, Some(NOW + 300));
+    }
+
+    /// A session valid for long enough is handed out with its own expiry and
+    /// no IdP call (the issuer is unreachable, so one would fail the test).
+    #[tokio::test]
+    async fn token_valid_for_reports_the_expiry_of_a_kept_session() {
+        let client = ApiClient::with_credential(
+            "https://example.com",
+            Some(Credential::Keycloak(session(
+                "http://127.0.0.1:9",
+                NOW + 241,
+            ))),
+        )
+        .with_now(fixed_now);
+
+        let issued = client.token_valid_for(240).await.unwrap().unwrap();
+        assert_eq!(issued.token, "old-at");
+        assert_eq!(issued.expires_at, Some(NOW + 241));
+    }
+
+    /// An IdP whose tokens live less than the asked-for minimum: the token is
+    /// still handed out, and the expiry reported is the real, shorter one —
+    /// which is how the caller learns the minimum was not met.
+    #[tokio::test]
+    async fn token_valid_for_hands_out_a_token_shorter_than_the_minimum() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut _guard = crate::test_helpers::EnvVarGuard::new();
+        _guard.set("XDG_CONFIG_HOME", dir.path());
+
+        // Two rounds are attempted, so the IdP is asked twice.
+        let (issuer, _rx) = spawn_seq_with(|base| {
+            let discovery = http_json(
+                "200 OK",
+                &format!(r#"{{"issuer":"{base}","token_endpoint":"{base}/token"}}"#),
+            );
+            let token = http_json(
+                "200 OK",
+                r#"{"access_token":"fresh-at","refresh_token":"old-rt","expires_in":30}"#,
+            );
+            vec![discovery.clone(), token.clone(), discovery, token]
+        });
+        write_keycloak_file(dir.path(), "https://example.com", &issuer, NOW + 10);
+        let client = ApiClient::with_credential(
+            "https://example.com",
+            Some(Credential::Keycloak(session(&issuer, NOW + 10))),
+        )
+        .with_now(fixed_now);
+
+        let issued = client.token_valid_for(600).await.unwrap().unwrap();
+        assert_eq!(issued.token, "fresh-at");
+        assert_eq!(issued.expires_at, Some(NOW + 30));
+    }
+
+    /// An API key does not expire, and is never sent to an IdP.
+    #[tokio::test]
+    async fn token_valid_for_returns_an_api_key_without_expiry() {
+        let client = ApiClient::new("https://example.com", Some("tvk_abc"));
+        let issued = client.token_valid_for(240).await.unwrap().unwrap();
+        assert_eq!(issued.token, "tvk_abc");
+        assert_eq!(issued.expires_at, None);
+    }
+
+    #[tokio::test]
+    async fn token_valid_for_is_none_without_a_credential() {
+        let client = ApiClient::new("https://example.com", None);
+        assert!(client.token_valid_for(240).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn issued_token_debug_redacts_the_token() {
+        let dbg = format!(
+            "{:?}",
+            IssuedToken {
+                token: "secret".into(),
+                expires_at: Some(1),
+            }
+        );
+        assert!(!dbg.contains("secret"), "token leaked: {dbg}");
     }
 
     /// Two git hooks can run at once, and `tracevault status` builds two
