@@ -26,7 +26,7 @@ use crate::suite::{self, PolicyState, SuiteMap};
 use crate::surface::{resolve_surface, Surface, SURFACE_ENV};
 
 /// The first of `candidates` that is set to something.
-fn first_set(candidates: [Option<String>; 3]) -> Option<String> {
+pub(crate) fn first_set(candidates: [Option<String>; 3]) -> Option<String> {
     candidates
         .into_iter()
         .flatten()
