@@ -93,8 +93,9 @@ pub fn find(env: &Environment, runtime: &tokio::runtime::Runtime) -> Result<Foun
         .as_deref()
         .map(|dir| tracevault_cli::paths::resolve_project_root(dir).root);
     let credential_root = primary.as_deref().unwrap_or(&env.cwd);
-    let (tracing_url, _) = tracevault_cli::credentials::resolve_credentials_quiet(credential_root)
-        .map_err(|e| e.to_string())?;
+    // Only the address: nothing here is sent with the login, so one that is
+    // for another server does not stand in the way.
+    let tracing_url = tracevault_cli::credentials::resolve_server_url(credential_root);
     let (suite, warning) = match &tracing_url {
         Some(url) => {
             let published = runtime.block_on(suite::fetch_suite_map(&http_client(), url));

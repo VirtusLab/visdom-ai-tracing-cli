@@ -555,6 +555,27 @@ pub fn resolve_credentials(
     resolve_credentials_inner(project_root, true)
 }
 
+/// The server URL in force: env > credentials file > project config.
+fn pick_server_url(
+    creds: Option<&Credentials>,
+    config_server_url: Option<String>,
+) -> Option<String> {
+    std::env::var("TRACEVAULT_SERVER_URL")
+        .ok()
+        .or_else(|| creds.map(|c| c.server_url.clone()))
+        .or(config_server_url)
+}
+
+/// The server URL [`resolve_credentials`] would target in `project_root`,
+/// without the credential: for what needs only the address. Unlike it, a
+/// saved login for another server than the one named is not an error here,
+/// since nothing is sent with it.
+pub fn resolve_server_url(project_root: &Path) -> Option<String> {
+    let config_server_url =
+        crate::config::TracevaultConfig::load(project_root).and_then(|c| c.server_url);
+    pick_server_url(Credentials::load().as_ref(), config_server_url)
+}
+
 /// [`resolve_credentials`] without the config-conflict warning.
 ///
 /// For the two callers where that warning is wrong or unbearable:
@@ -622,10 +643,7 @@ fn resolve_credentials_inner(
     }
 
     // Resolve server URL: env > creds > config
-    let server_url = std::env::var("TRACEVAULT_SERVER_URL")
-        .ok()
-        .or_else(|| creds.as_ref().map(|c| c.server_url.clone()))
-        .or(config_server_url);
+    let server_url = pick_server_url(creds.as_ref(), config_server_url);
 
     // Resolve the credential: env api key > credentials file > config api key
     let credential = match env_key {

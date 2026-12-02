@@ -157,3 +157,65 @@ fn endpoints_without_a_login_fails_with_an_empty_stdout() {
         assert!(said.contains("`visdom login`"), "{said}");
     }
 }
+
+/// The addresses are not secrets: they are found without anything to
+/// authenticate with.
+#[test]
+fn a_server_named_without_a_login_is_still_asked() {
+    let server = whole_suite();
+    let sb = Sandbox::new();
+    let output = sb
+        .visdom(sb.repo.path())
+        .arg("endpoints")
+        .env("VISDOM_SERVER_URL", &server.url)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).starts_with(&format!("tracing        {}\n", server.url)),
+        "{}",
+        stdout(&output)
+    );
+    assert!(stdout(&output).contains("control-plane  https://cp.example.com\n"));
+}
+
+/// The tracing server of a saved login, with nothing in the environment.
+#[test]
+fn the_saved_login_names_the_tracing_server() {
+    let server = whole_suite();
+    let sb = Sandbox::new();
+    sb.log_in(&server.url, "access");
+    let output = sb.visdom(sb.repo.path()).arg("endpoints").output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).starts_with(&format!("tracing        {}\n", server.url)),
+        "{}",
+        stdout(&output)
+    );
+    // The login is not sent: nothing asked needs it.
+    assert!(server.requests().iter().all(|r| r.authorization.is_none()));
+}
+
+/// A login for another server than the one named is no use as a credential,
+/// but the named server's addresses are still the answer — and the login is
+/// not sent to it.
+#[test]
+fn a_login_for_another_server_does_not_hide_the_one_named() {
+    let server = whole_suite();
+    let sb = Sandbox::new();
+    sb.log_in("https://elsewhere.example.com", "access");
+    let output = sb
+        .visdom(sb.repo.path())
+        .arg("endpoints")
+        .env("VISDOM_SERVER_URL", &server.url)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).starts_with(&format!("tracing        {}\n", server.url)),
+        "{}",
+        stdout(&output)
+    );
+    assert!(stdout(&output).contains("ai-gateway     https://gw.example.com\n"));
+    assert!(server.requests().iter().all(|r| r.authorization.is_none()));
+}
