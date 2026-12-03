@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.14](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.13...v0.29.14) - 2026-12-03
+
+### Fixed
+
+- *(visdom)* `visdom endpoints` finds the named server without a usable login
+
 ## [0.29.13](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.12...v0.29.13) - 2026-12-01
 
 ### Added
