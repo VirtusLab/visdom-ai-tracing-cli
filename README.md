@@ -23,6 +23,7 @@ visdom doctor --fix         # …and offer the fixes (--yes applies all, --json 
 | `visdom doctor [--fix] [--yes] [--json] [--agent <a>] [--mode <m>]` | The same checks without starting anything. |
 | `visdom login` / `visdom logout` | Same as `visdom login` / `logout`. |
 | `visdom auth token [--json] [--min-ttl <s>]` | Prints a bearer token for another program to authenticate with as you; see [`visdom auth token`](#visdom-auth-token--the-login-for-another-program). |
+| `visdom endpoints [--json]` | Prints the addresses of the suite known here — the tracing server, Control Plane, the AI Gateway console, the bazaar MCP endpoint; see [`visdom endpoints`](#visdom-endpoints--where-the-suite-is-for-another-program). |
 | `visdom init [...]` | Sets up this repository, the whole machine (`--global`) or a folder of checkouts (`--workspace`) — asked when no flag says which: tracing (`visdom trace init`, same flags), then registers the bazaar MCP server for the agent, then asks how your sessions are traced when that is yours to choose — and, through the AI Gateway, leaves the gateway ready to use. |
 | `visdom instructions [--agent <a>] [--mode <m>]` | Prints what an agent started here with `visdom` is told about Visdom's tools (see below). |
 | `visdom env [--agent <a>]` | Prints shell commands that send an agent you start *without* `visdom` through the AI Gateway: `source <(visdom env)`. |
@@ -874,6 +875,31 @@ This command is the supported way to reuse the login. The contents and location 
 `credentials.json` are private to the CLI and may change (see [Files](#files)): a program that
 reads the file itself breaks when they do, and would hold the long-lived refresh token, which
 this command never gives out.
+
+### `visdom endpoints` — where the suite is, for another program
+
+The program that got its token from `visdom auth token` asks the same CLI where to send it:
+
+```sh
+visdom endpoints
+# tracing        https://tracing.example.com
+# control-plane  https://cp.example.com
+# ai-gateway     https://gateway.example.com
+# bazaar-mcp     https://bazaar.example.com/mcp
+visdom endpoints --json
+# {"tracing_url":"https://…","control_plane_url":"https://…","ai_gateway_url":"https://…","bazaar_mcp_url":"https://…"}
+```
+
+These are the addresses every other command uses, found the same way: the tracing server is the
+one you logged in to (or `VISDOM_SERVER_URL`); the others come from the environment
+(`VISDOM_CONTROL_PLANE_URL`, `VISDOM_GATEWAY_URL`, `VISDOM_BAZAAR_URL`), then the user config
+(`control_plane_url`, `url` under `[gateway]`, `bazaar_url`), then what the tracing server
+publishes. `ai-gateway` is the gateway's console; the address LLM calls go to is the console's to
+give, per project (see `visdom env`).
+
+An endpoint nobody knows is left out of the text and `null` in the object. When the tracing
+server cannot be asked, the others are what it said last time, with the reason on stderr. When
+no endpoint is known at all (not logged in, nothing set) it exits 1 with stdout empty.
 
 ### Project attribution — `VISDOM_PROJECT` and `VISDOM_PROJECT_ATTRIBUTION`
 

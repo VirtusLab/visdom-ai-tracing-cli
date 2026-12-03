@@ -154,6 +154,16 @@ pub enum VisdomCommand {
         #[arg(long, value_enum)]
         agent: Option<Agent>,
     },
+    /// Print the addresses of the Visdom suite known here: the tracing
+    /// server, and Control Plane, the AI Gateway console and the bazaar MCP
+    /// endpoint as set in the environment or the user config, or published
+    /// by the tracing server. One `name  address` line per known endpoint.
+    Endpoints {
+        /// Print a JSON object (tracing_url, control_plane_url,
+        /// ai_gateway_url, bazaar_mcp_url; null when not known) instead.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print what an agent started here with `visdom` is told about Visdom's
     /// tools: the tracing commands, the bazaar MCP server, the AI Gateway —
     /// each only if this session has it. Prints nothing when it has none.
@@ -296,6 +306,15 @@ mod tests {
             Some(VisdomCommand::Auth {
                 cmd: AuthCmd::Token { json: true, .. }
             })
+        ));
+    }
+
+    #[test]
+    fn parses_endpoints() {
+        let cli = parse(&["visdom", "endpoints", "--json"]);
+        assert!(matches!(
+            cli.command,
+            Some(VisdomCommand::Endpoints { json: true })
         ));
     }
 

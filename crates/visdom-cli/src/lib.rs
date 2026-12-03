@@ -11,6 +11,7 @@ pub mod config;
 pub mod desktop;
 pub mod desktop_gateway;
 pub mod doctor;
+pub mod endpoints;
 pub mod env_alias;
 pub mod finding;
 pub mod fixes;

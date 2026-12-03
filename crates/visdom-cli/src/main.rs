@@ -30,7 +30,7 @@ use visdom_cli::suite::PolicyState;
 use visdom_cli::surface::{self, Platform, Surface};
 use visdom_cli::update::{self, Gate};
 use visdom_cli::{config, interactive};
-use visdom_cli::{doctor as checks, env_alias, instructions, launch};
+use visdom_cli::{doctor as checks, endpoints, env_alias, instructions, launch};
 
 fn main() {
     // Before the runtime starts its threads: this changes the environment.
@@ -162,6 +162,7 @@ fn main() {
         Some(VisdomCommand::Env { agent }) => {
             env_script(&runtime, agent.or(cli.agent), cli.billing)
         }
+        Some(VisdomCommand::Endpoints { json }) => print_endpoints(&runtime, json),
         Some(VisdomCommand::Instructions { agent, mode }) => {
             let session = gather(
                 &Environment::current(),
@@ -1378,6 +1379,33 @@ fn init_billing(session: &Session, flag: Option<Billing>, asking: bool) -> bool 
             exit(1);
         }
     }
+}
+
+/// `visdom endpoints`: the addresses on stdout, and nothing else there.
+fn print_endpoints(runtime: &tokio::runtime::Runtime, json: bool) -> ! {
+    let found = match endpoints::find(&Environment::current(), runtime) {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("visdom endpoints: {e}");
+            exit(1);
+        }
+    };
+    if let Some(warning) = &found.warning {
+        eprintln!("visdom endpoints: {warning}");
+    }
+    if found.endpoints.is_empty() {
+        eprintln!(
+            "visdom endpoints: no endpoint is known: log in with `visdom login`, or set \
+             VISDOM_SERVER_URL"
+        );
+        exit(1);
+    }
+    if json {
+        print!("{}", found.endpoints.render_json());
+    } else {
+        print!("{}", found.endpoints.render_text());
+    }
+    exit(0);
 }
 
 /// `visdom env`: the shell commands for an agent started without `visdom`.
