@@ -72,7 +72,13 @@ fn gateway(policy: &str, settings: &str, issue: (&str, u16, &str)) -> MockServer
 fn sandbox(server: &MockServer) -> (Sandbox, PathBuf) {
     let sb = Sandbox::new();
     sb.log_in(&server.url, PERSON_TOKEN);
-    let (agent, log) = sb.recording_agent(&["VISDOM_TRACING_MODE", "ANTHROPIC_MODEL"]);
+    let (agent, log) = sb.recording_agent(&[
+        "VISDOM_TRACING_MODE",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    ]);
     sb.write_user_config(&format!(
         "tracing_mode = \"gateway\"\n\n[gateway]\nbilling = \"subscription\"\n\n[agents]\nclaude_code = \"{}\"\n",
         agent.display()
@@ -704,25 +710,45 @@ fn a_token_in_the_callers_settings_is_a_login() {
     );
 }
 
-/// Claude Code's `sonnet` stands for what ANTHROPIC_DEFAULT_SONNET_MODEL
-/// names; unset, for its own model, which no alias is. `--fallback-model`
-/// is checked too.
+/// Under the subscription, `--model sonnet` with nothing set stands for
+/// visdom's alias of the sonnet tier, which takes subscription calls, so the
+/// check passes; and every tier variable the agent gets is an alias that
+/// does: the opus and haiku tiers have none of their own here (`claude-haiku`
+/// is allowed but does not take subscription calls), so they get the main
+/// model.
 #[test]
-fn selectors_and_the_fallback_model_are_checked_as_claude_code_uses_them() {
+fn a_selector_with_nothing_set_stands_for_visdoms_eligible_alias_of_its_tier() {
     let server = gateway("per_agent", ALLOWED, SUB_ISSUE);
     let (sb, log) = sandbox(&server);
     let output = sb
         .visdom(sb.repo.path())
         .args(["--", "--model", "sonnet"])
-        .env("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(
-        lines(&log).contains(&"VISDOM_TRACING_MODE=gateway".to_string()),
-        "{}",
-        stderr(&output)
-    );
+    let recorded = lines(&log);
+    for expected in [
+        "VISDOM_TRACING_MODE=gateway",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL=claude-sonnet",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-sonnet",
+    ] {
+        assert!(
+            recorded.contains(&expected.to_string()),
+            "{expected} not in {recorded:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// A developer's own value for a tier variable is kept and checked: under
+/// the subscription `sonnet` then stands for an alias that does not take
+/// subscription calls, and the session does not go through the gateway. The same run without the
+/// variable passes (previous test), so the refusal comes from the variable.
+#[test]
+fn a_tier_variable_of_my_own_naming_a_non_eligible_alias_is_refused() {
+    let server = gateway("per_agent", ALLOWED, SUB_ISSUE);
+    let (sb, log) = sandbox(&server);
     let output = sb
         .visdom(sb.repo.path())
         .args(["--", "--model", "sonnet"])
@@ -730,8 +756,21 @@ fn selectors_and_the_fallback_model_are_checked_as_claude_code_uses_them() {
         .output()
         .unwrap();
     let said = stderr(&output);
+    assert!(said.contains("`gpt-general`"), "{said}");
     assert!(said.contains("ANTHROPIC_DEFAULT_SONNET_MODEL"), "{said}");
     assert!(said.contains("hooks tracing instead"), "{said}");
+    // The agent starts, but not through the gateway.
+    assert!(
+        !lines(&log).contains(&"VISDOM_TRACING_MODE=gateway".to_string()),
+        "{said}"
+    );
+}
+
+/// `--fallback-model` is checked as Claude Code uses it.
+#[test]
+fn the_fallback_model_is_checked_as_claude_code_uses_it() {
+    let server = gateway("per_agent", ALLOWED, SUB_ISSUE);
+    let (sb, _log) = sandbox(&server);
     let output = sb
         .visdom(sb.repo.path())
         .args(["--", "-p", "hi", "--fallback-model", "gpt-general"])
