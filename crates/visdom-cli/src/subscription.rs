@@ -951,6 +951,7 @@ mod tests {
                     .map(|(alias, subscription)| ProjectModel {
                         alias: alias.to_string(),
                         subscription: *subscription,
+                        tier: None,
                     })
                     .collect()
             }),

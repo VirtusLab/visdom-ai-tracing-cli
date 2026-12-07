@@ -56,6 +56,18 @@ pub struct ProjectModel {
     /// alias (HTTP 403, code `subscription_model`).
     #[serde(default)]
     pub subscription: bool,
+    /// The Claude Code tier the gateway declares for the alias. A missing,
+    /// unknown or non-string value is `None`: not declared.
+    #[serde(default, deserialize_with = "declared_tier")]
+    pub tier: Option<crate::tiers::Tier>,
+}
+
+fn declared_tier<'de, D>(deserializer: D) -> Result<Option<crate::tiers::Tier>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().and_then(crate::tiers::Tier::parse))
 }
 
 impl OpenProject {
@@ -897,6 +909,20 @@ mod tests {
         assert!(SubscriptionTraffic::Allowed.supported());
         assert!(!SubscriptionTraffic::Denied.supported());
         assert!(!SubscriptionTraffic::Unpublished.supported());
+    }
+
+    #[test]
+    fn a_model_may_declare_its_tier_and_an_unknown_one_is_none() {
+        let models: Vec<ProjectModel> = serde_json::from_str(
+            r#"[{"alias":"a","subscription":true,"tier":"opus"},{"alias":"b","tier":"fable"},
+                {"alias":"c","tier":null},{"alias":"d"},{"alias":"e","tier":7}]"#,
+        )
+        .unwrap();
+        let tiers: Vec<_> = models.iter().map(|m| m.tier).collect();
+        assert_eq!(
+            tiers,
+            [Some(crate::tiers::Tier::Opus), None, None, None, None]
+        );
     }
 
     #[tokio::test]
