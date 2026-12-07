@@ -197,6 +197,68 @@ mod tests {
         }
     }
 
+    fn project(models: Option<Vec<(&str, Option<Tier>)>>) -> OpenProject {
+        use crate::gateway::ProjectModel;
+        OpenProject {
+            id: "p-1".to_string(),
+            slug: "alpha".to_string(),
+            name: "Alpha".to_string(),
+            models: models.map(|list| {
+                list.into_iter()
+                    .map(|(alias, tier)| ProjectModel {
+                        alias: alias.to_string(),
+                        subscription: true,
+                        tier,
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    #[test]
+    fn candidates_carry_the_tier_the_gateway_declares_in_the_order_asked() {
+        let aliases: Vec<String> = ["fast", "claude-opus", "unlisted", "big"]
+            .map(String::from)
+            .to_vec();
+        let declared = project(Some(vec![
+            ("big", Some(Tier::Opus)),
+            ("claude-opus", None),
+            ("fast", Some(Tier::Haiku)),
+        ]));
+        assert_eq!(
+            candidates(&declared, &aliases),
+            vec![
+                c("fast", Some(Tier::Haiku)),
+                c("claude-opus", None),
+                c("unlisted", None),
+                c("big", Some(Tier::Opus)),
+            ]
+        );
+        // A gateway that sends no list declares nothing.
+        assert!(candidates(&project(None), &aliases)
+            .iter()
+            .all(|candidate| candidate.declared.is_none()));
+    }
+
+    #[test]
+    fn the_main_model_takes_its_tier_by_name_or_by_declaration() {
+        // Not among the candidates: its name says its tier.
+        let t = tier_models("claude-opus", &[c("fast", Some(Tier::Haiku))]);
+        assert_eq!(
+            (t.get(Tier::Opus), t.origin(Tier::Opus)),
+            ("claude-opus", Origin::Main)
+        );
+        assert_eq!(t.get(Tier::Haiku), "fast");
+        // A declared tier wins over the name: `claude-opus` declared sonnet
+        // is the sonnet, and the opus tier has no alias.
+        let t = tier_models("claude-opus", &[c("claude-opus", Some(Tier::Sonnet))]);
+        assert_eq!(
+            (t.get(Tier::Sonnet), t.origin(Tier::Sonnet)),
+            ("claude-opus", Origin::Main)
+        );
+        assert_eq!(t.origin(Tier::Opus), Origin::NoAlias);
+    }
+
     #[test]
     fn a_tier_is_named_in_the_prefix_only() {
         for (alias, tier) in [
