@@ -79,8 +79,9 @@ could have settled:
   several, the one you pick — so that a project opened to you later does not unsettle it;
 - it issues your personal key and tries it on the LLM gateway;
 - it writes down the model alias the agent will ask for (`[gateway] claude_code_model` /
-  `codex_model`): the one picked for the agent, or, when none of the aliases is named for it, the
-  one you pick (paid by a subscription, only aliases that take a subscription call);
+  `codex_model`): for Claude Code the first sonnet-tier alias, else the first opus-tier one, else one named
+  for it; for Codex the one named for it; when none of these exists, the one you pick (paid by a
+  subscription, only aliases that take a subscription call are picked from);
 - paid by a subscription, it checks that the setup is consistent and that the deployment
   supports it (see [Checks of a subscription setup](#checks-of-a-subscription-setup)), and fails
   when it is not;
@@ -210,12 +211,13 @@ For Claude Code `visdom` also maps the tiers, so that `/model sonnet`, `/model o
 allows. The tier of an alias is the one the gateway declares for it (`tier` in the project's
 `models` in `GET /api/me/keys`: `sonnet`, `opus` or `haiku`), else the one its name says: in lower
 case, after an optional `claude-`, it starts with the family name, and the next character, if
-any, is not a letter. `sonnet-eu`, `claude-sonnet` and `claude-opus-5` are of a tier; `my-sonnet`
+any, is not an ASCII letter. `sonnet-eu`, `claude-sonnet` and `claude-opus-5` are of a tier; `my-sonnet`
 and `sonnets` are not. Each tier variable gets the main model when that is of the tier, else the
 first alias the gateway declares for the tier, else the first undeclared one named for it, among
 those the session may ask for (with `billing = subscription`, only those that take a subscription
 call). A tier with none gets the main model. A non-blank value
-of your own for any of these variables stays. `CLAUDE_CODE_SUBAGENT_MODEL` is left alone, so a
+of your own for any of these variables stays when `visdom` starts the agent (not in `visdom env`,
+below). `CLAUDE_CODE_SUBAGENT_MODEL` is left alone, so a
 subagent's `model:` is read as the tier it names.
 
 Your own agent configuration cannot take a gateway session elsewhere:
@@ -308,7 +310,7 @@ request. `visdom doctor` and a plain `visdom` run the same checks. Each is a fin
 | --- | --- | --- |
 | `gateway.subscription` | The gateway takes subscription traffic: `subscriptionTraffic` in the console's `GET /api/settings` is `allowed`. `denied`, or no such field (a gateway from before the setting), counts as not supported. | See below. |
 | `gateway.claude_login` | Claude Code is signed in with a claude.ai subscription: `claude auth status` (run as the session would be: with the `--settings` you give Claude Code, without `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`, provider switches off, and a key helper of yours set aside; your settings go in a file only you can read, not on its command line) says `authMethod: claude.ai`, or `oauth_token` (a `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`), or that a claude.ai login is stored. | Not signed in, signed in with an Anthropic Console key, or a claude.ai account whose plan is `free`: start `claude` and run `/login` with your claude.ai account. A Claude Code that cannot answer (not installed, too old for `auth status`) fails too: nothing shows a subscription. |
-| `gateway.subscription_model` | Every model alias Claude Code will ask for is one the gateway takes a subscription call on (`subscription: true` in the project's `models` in `GET /api/me/keys`; only aliases served by Anthropic directly): `visdom`'s alias, and also `ANTHROPIC_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` as the session sees them (the `env` of managed settings, of a `--settings` given to Claude Code, of the project's and your own Claude settings, else the environment) and a `--model` or `--fallback-model` given to Claude Code, which all win over `visdom`'s alias; Claude Code's selectors `sonnet`, `opus`, `haiku` (also with `[1m]`) and `opusplan` count as the model their `ANTHROPIC_DEFAULT_*_MODEL` names (unset, `visdom`'s alias of that tier, which is always one that takes a subscription call); a blank value in a Claude settings file leaves Claude Code its own default and fails, a blank one in the environment is replaced by `visdom`'s alias; likewise `ANTHROPIC_SMALL_FAST_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL` when they name a model. | Names the aliases that do, and the setting to change (`claude_code_model` under `[gateway]` or `VISDOM_GATEWAY_MODEL`, or the variable or option that set it). A gateway that does not publish the list fails too: nothing keeps the call on Anthropic. |
+| `gateway.subscription_model` | Every model alias Claude Code will ask for is one the gateway takes a subscription call on (`subscription: true` in the project's `models` in `GET /api/me/keys`; only aliases served by Anthropic directly): `visdom`'s alias, and also `ANTHROPIC_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` as the session sees them (the `env` of managed settings, of a `--settings` given to Claude Code, of the project's and your own Claude settings, else the environment) and a `--model` or `--fallback-model` given to Claude Code, which all win over `visdom`'s alias; Claude Code's selectors `sonnet`, `opus`, `haiku` (also with `[1m]`) and `opusplan` count as the model their `ANTHROPIC_DEFAULT_*_MODEL` names (unset, `visdom`'s alias of that tier: one of those that take a subscription call, or your main model); a blank value in a Claude settings file leaves Claude Code its own default and fails, a blank one in the environment is replaced by `visdom`'s alias; likewise `ANTHROPIC_SMALL_FAST_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL` when they name a model. | Names the aliases that do, and the setting to change (`claude_code_model` under `[gateway]` or `VISDOM_GATEWAY_MODEL`, or the variable or option that set it). A gateway that does not publish the list fails too: nothing keeps the call on Anthropic. |
 | `gateway.subscription_key` | A subscription key is issued (or the kept one reused) and the gateway accepts it (`GET /v1/models`); with its expiry date. `visdom doctor` issues none: it tries the kept key (any that has not expired, also one the next launch would replace), and without one says that `visdom` gets one when it starts. | The console's or the gateway's reason; its `subscription_traffic_denied` code is the message below. |
 | `gateway.claude_settings` | Nothing in Claude Code's settings takes the session over from the claude.ai login. | Settings your organisation manages (`/etc/claude-code/managed-settings.json`, on macOS `/Library/Application Support/ClaudeCode/managed-settings.json`) that set `apiKeyHelper`, `forceLoginMethod` other than `claudeai`, or `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` in `env`, or `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS` in `env` (even empty), or a switch to another provider (`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, …) turned on, are an error: they come after `visdom`'s. An `apiKeyHelper` in your own settings (`~/.claude/settings.json`, the project's `.claude/settings*.json` — of the checkout, or outside one of the directory you start in, which is also where model settings are read) is a warning: `visdom` sets it aside, but a Claude Code started without it (`source <(visdom env)`) would use it. |
 
@@ -346,11 +348,15 @@ source <(visdom env)                 # Claude Code; `--agent codex` for Codex
 claude                               # now goes through the gateway
 ```
 
+- The script `export`s `ANTHROPIC_MODEL` and the three tier variables outright: sourcing it
+  replaces a value of your own, unlike `visdom` starting the agent, which keeps a non-blank one.
 - The key is **not** in the output: the script only names the command that gets it
   (`visdom gateway-key …`), so it can be kept in a shell profile or an `.envrc` and shown around.
   The key is read when the script is sourced and lasts 24 hours at most: source it again then.
 - For Claude Code it sets `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, the attribution headers
-  and the model alias, and unsets `ANTHROPIC_API_KEY` and the provider switches. With
+  the model alias, one for each tier (`ANTHROPIC_DEFAULT_SONNET_MODEL`,
+  `ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL`, as above), and unsets
+  `ANTHROPIC_API_KEY` and the provider switches. With
   `billing = subscription` there is no `ANTHROPIC_AUTH_TOKEN` (it would replace your claude.ai
   login; it is unset too): the subscription key goes into the exported `ANTHROPIC_CUSTOM_HEADERS`
   as `x-litellm-api-key`, still through `$(visdom gateway-key … --billing subscription)`, and lasts
@@ -403,7 +409,9 @@ Settings:
 - The gateway project: `VISDOM_GATEWAY_PROJECT`, then `[gateway] project` in the repository's
   config, then in the user config, then the only project open to you.
 - The model alias: `VISDOM_GATEWAY_MODEL`, then `[gateway] claude_code_model` / `codex_model` in
-  the user config, then the first alias the key may call that is named for the agent.
+  the user config, then, for Claude Code, the first sonnet-tier alias the key may call, else the
+  first opus-tier one, else one named for the agent; for Codex, the first one named for it. With
+  `billing = subscription` only aliases that take a subscription call are picked from.
 - The bazaar URL: `VISDOM_BAZAAR_URL`, then `bazaar_url` above, then the tracing server's
   `public-config` (`bazaar_mcp_url`, when it publishes one).
 - Control Plane and the gateway console: `VISDOM_CONTROL_PLANE_URL` / `VISDOM_GATEWAY_URL`, then
