@@ -20,6 +20,7 @@ use serde::Deserialize;
 
 use crate::finding::{Finding, Severity};
 use crate::gateway::{OpenProject, SubscriptionTraffic};
+use crate::tiers::{Tier, TierModels};
 
 const COMPONENT: &str = "gateway";
 
@@ -374,8 +375,14 @@ impl ClaudeEnv {
 /// settings layer, else the environment, which the launch keeps — else
 /// `configured`) and the small one (`ANTHROPIC_DEFAULT_HAIKU_MODEL`, else
 /// `configured`). `env` gives a variable's value and where it is set.
+///
+/// With `tiers`, the launch sets each tier's `ANTHROPIC_DEFAULT_*_MODEL` to
+/// visdom's alias for it: the small model is the haiku one, a selector whose
+/// setting nothing names stands for the tier's alias, and every tier's alias
+/// is a use unless a setting names another.
 pub fn models_in_use(
     configured: Option<&str>,
+    tiers: Option<&TierModels>,
     agent_args: &[String],
     env: &dyn Fn(&str) -> Option<(String, String)>,
 ) -> Vec<ModelUse> {
@@ -427,7 +434,13 @@ pub fn models_in_use(
         },
         None => named("ANTHROPIC_MODEL").unwrap_or_else(ours),
     };
-    let small = named("ANTHROPIC_DEFAULT_HAIKU_MODEL").unwrap_or_else(ours);
+    let small = named(Tier::Haiku.setting()).unwrap_or_else(|| match tiers {
+        Some(tiers) => ModelUse {
+            model: Some(tiers.get(Tier::Haiku).to_string()),
+            source: None,
+        },
+        None => ours(),
+    });
     // Used when the main model is overloaded; passed on as given.
     let fallback = option("--fallback-model").map(|model| ModelUse {
         model: Some(model),
@@ -437,11 +450,21 @@ pub fn models_in_use(
     // Background calls, the model aliases and subagents may each name
     // another model; the launch keeps whatever names one.
     let others = OTHER_MODEL_SETTINGS.iter().filter_map(|name| named(name));
+    let unnamed = tiers.into_iter().flat_map(|tiers| {
+        Tier::ALL
+            .into_iter()
+            .filter(|tier| named(tier.setting()).is_none())
+            .map(|tier| ModelUse {
+                model: Some(tiers.get(tier).to_string()),
+                source: None,
+            })
+    });
     let all = [main, small]
         .into_iter()
         .chain(fallback)
         .chain(others)
-        .flat_map(|used| resolve_selector(used, &named));
+        .flat_map(|used| resolve_selector(used, tiers, &named))
+        .chain(unnamed);
     for used in all {
         if !uses.contains(&used) {
             uses.push(used);
@@ -456,9 +479,13 @@ const IN_ENVIRONMENT: &str = "the environment";
 /// A Claude Code model selector (`sonnet`, `opus`, `haiku`, with or without
 /// `[1m]`, and `opusplan`, which uses Opus and Sonnet) stands for the model
 /// its `ANTHROPIC_DEFAULT_*_MODEL` setting names; unset, for Claude Code's
-/// own model of that family, which no gateway alias is. Anything else is
-/// the model itself.
-fn resolve_selector(used: ModelUse, named: &dyn Fn(&str) -> Option<ModelUse>) -> Vec<ModelUse> {
+/// own model of that family, which no gateway alias is, or, with `tiers`,
+/// visdom's alias for the tier. Anything else is the model itself.
+fn resolve_selector(
+    used: ModelUse,
+    tiers: Option<&TierModels>,
+    named: &dyn Fn(&str) -> Option<ModelUse>,
+) -> Vec<ModelUse> {
     let Some(model) = used.model.as_deref() else {
         return vec![used];
     };
@@ -467,11 +494,11 @@ fn resolve_selector(used: ModelUse, named: &dyn Fn(&str) -> Option<ModelUse>) ->
         .trim_end_matches("[1m]")
         .trim_end_matches("[1M]")
         .to_ascii_lowercase();
-    let families: &[&str] = match bare.as_str() {
-        "sonnet" => &["SONNET"],
-        "opus" => &["OPUS"],
-        "haiku" => &["HAIKU"],
-        "opusplan" => &["OPUS", "SONNET"],
+    let families: &[Tier] = match bare.as_str() {
+        "sonnet" => &[Tier::Sonnet],
+        "opus" => &[Tier::Opus],
+        "haiku" => &[Tier::Haiku],
+        "opusplan" => &[Tier::Opus, Tier::Sonnet],
         _ => return vec![used],
     };
     let given = used
@@ -480,8 +507,8 @@ fn resolve_selector(used: ModelUse, named: &dyn Fn(&str) -> Option<ModelUse>) ->
         .unwrap_or_else(|| "visdom's model setting".to_string());
     families
         .iter()
-        .map(|family| {
-            let setting = format!("ANTHROPIC_DEFAULT_{family}_MODEL");
+        .map(|&tier| {
+            let setting = tier.setting().to_string();
             match named(&setting) {
                 Some(target) => ModelUse {
                     source: Some(format!(
@@ -489,6 +516,11 @@ fn resolve_selector(used: ModelUse, named: &dyn Fn(&str) -> Option<ModelUse>) ->
                         target.source.unwrap_or_else(|| setting.clone())
                     )),
                     model: target.model,
+                },
+                // The launch sets the tier's setting to visdom's alias.
+                None if tiers.is_some() => ModelUse {
+                    model: tiers.map(|t| t.get(tier).to_string()),
+                    source: None,
                 },
                 // Claude Code's own model: no alias of the gateway.
                 None => ModelUse {
@@ -958,6 +990,71 @@ mod tests {
         }
     }
 
+    fn tiers_of(main: &str, aliases: &[&str]) -> crate::tiers::TierModels {
+        let list: Vec<_> = aliases
+            .iter()
+            .map(|a| crate::tiers::Candidate {
+                alias: a.to_string(),
+                declared: None,
+            })
+            .collect();
+        crate::tiers::tier_models(main, &list)
+    }
+
+    #[test]
+    fn a_selector_stands_for_visdoms_tier_alias_when_nothing_else_names_it() {
+        let none = |_: &str| None;
+        let tiers = tiers_of("claude-sonnet", &["claude-sonnet", "claude-opus"]);
+        let args = vec!["--model".to_string(), "opus".to_string()];
+        let uses = models_in_use(Some("claude-sonnet"), Some(&tiers), &args, &none);
+        let models: Vec<_> = uses.iter().filter_map(|u| u.model.as_deref()).collect();
+        // The opus tier, then haiku and sonnet: the main model, deduplicated.
+        assert_eq!(models, ["claude-opus", "claude-sonnet"]);
+    }
+
+    #[test]
+    fn every_tier_alias_is_in_use_and_the_developers_own_is_kept() {
+        let tiers = tiers_of(
+            "claude-sonnet",
+            &["claude-sonnet", "claude-opus", "claude-haiku"],
+        );
+        let env = |name: &str| {
+            (name == "ANTHROPIC_DEFAULT_OPUS_MODEL")
+                .then(|| ("gpt-general".to_string(), "the environment".to_string()))
+        };
+        let uses = models_in_use(Some("claude-sonnet"), Some(&tiers), &[], &env);
+        let models: Vec<_> = uses.iter().filter_map(|u| u.model.as_deref()).collect();
+        assert!(
+            models.contains(&"claude-haiku") && models.contains(&"gpt-general"),
+            "{models:?}"
+        );
+        assert!(
+            !models.contains(&"claude-opus"),
+            "the developer's own stands for opus: {models:?}"
+        );
+    }
+
+    #[test]
+    fn on_a_subscription_a_tier_never_gets_an_alias_that_does_not_take_it() {
+        let none = |_: &str| None;
+        // claude-opus is allowed but not eligible: candidates are the eligible ones only.
+        let project = project(Some(&[("claude-sonnet", true), ("claude-opus", false)]));
+        let eligible = eligible_of(
+            &project,
+            &["claude-sonnet".to_string(), "claude-opus".to_string()],
+        );
+        let tiers = crate::tiers::tier_models(
+            "claude-sonnet",
+            &crate::tiers::candidates(&project, &eligible),
+        );
+        assert_eq!(tiers.get(crate::tiers::Tier::Opus), "claude-sonnet");
+        let uses = models_in_use(Some("claude-sonnet"), Some(&tiers), &[], &none);
+        assert_eq!(
+            model_finding(&uses, None, &project, "claude_code_model").severity,
+            Severity::Ok
+        );
+    }
+
     #[test]
     fn the_alias_must_take_subscription_calls_and_the_ones_that_do_are_named() {
         let alpha = project(Some(&[
@@ -1020,7 +1117,7 @@ mod tests {
             (name == "ANTHROPIC_DEFAULT_HAIKU_MODEL")
                 .then(|| ("gpt-general".to_string(), "the environment".to_string()))
         };
-        let uses = models_in_use(Some("claude-sonnet"), &[], &env);
+        let uses = models_in_use(Some("claude-sonnet"), None, &[], &env);
         assert_eq!(uses.len(), 2, "{uses:?}");
         let small = model_finding(&uses, None, &alpha, "claude_code_model");
         assert_eq!(small.severity, Severity::Error);
@@ -1036,7 +1133,7 @@ mod tests {
     fn the_models_in_use_are_the_agents_options_then_the_environment_then_visdoms() {
         let none = |_: &str| None;
         assert_eq!(
-            models_in_use(Some("claude-sonnet"), &[], &none),
+            models_in_use(Some("claude-sonnet"), None, &[], &none),
             [ModelUse {
                 model: Some("claude-sonnet".to_string()),
                 source: None
@@ -1046,11 +1143,11 @@ mod tests {
             (name == "ANTHROPIC_MODEL")
                 .then(|| ("claude-opus".to_string(), "the environment".to_string()))
         };
-        let uses = models_in_use(Some("claude-sonnet"), &[], &env);
+        let uses = models_in_use(Some("claude-sonnet"), None, &[], &env);
         assert_eq!(uses[0].model.as_deref(), Some("claude-opus"));
         assert_eq!(uses[1].model.as_deref(), Some("claude-sonnet"));
         let args = ["--model=gpt-general".to_string(), "-p".to_string()];
-        let uses = models_in_use(Some("claude-sonnet"), &args, &env);
+        let uses = models_in_use(Some("claude-sonnet"), None, &args, &env);
         assert_eq!(uses[0].model.as_deref(), Some("gpt-general"));
         assert_eq!(
             uses[0].source.as_deref(),
@@ -1058,7 +1155,7 @@ mod tests {
         );
         let prompt = ["--".to_string(), "--model".to_string(), "x".to_string()];
         assert_eq!(
-            models_in_use(Some("claude-sonnet"), &prompt, &none)[0]
+            models_in_use(Some("claude-sonnet"), None, &prompt, &none)[0]
                 .model
                 .as_deref(),
             Some("claude-sonnet"),
@@ -1076,7 +1173,7 @@ mod tests {
                 .find(|(n, ..)| *n == name)
                 .map(|(_, v, at)| (v.to_string(), at.to_string()))
         };
-        models_in_use(Some("claude-sonnet"), &args, &env)
+        models_in_use(Some("claude-sonnet"), None, &args, &env)
     }
 
     #[test]
@@ -1261,7 +1358,7 @@ mod tests {
             (name == "CLAUDE_CODE_SUBAGENT_MODEL")
                 .then(|| ("gpt-general".to_string(), "the environment".to_string()))
         };
-        let uses = models_in_use(Some("claude-sonnet"), &[], &named);
+        let uses = models_in_use(Some("claude-sonnet"), None, &[], &named);
         assert_eq!(uses.len(), 2, "{uses:?}");
         assert_eq!(uses[1].model.as_deref(), Some("gpt-general"));
         std::fs::write(&managed, r#"{"env":{"ANTHROPIC_MODEL":"managed"}}"#).unwrap();

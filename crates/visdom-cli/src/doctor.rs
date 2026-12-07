@@ -24,6 +24,7 @@ use crate::mode::{configured_mode, effective_mode, ResolvedMode, TracingMode, MO
 use crate::subscription::{self, KeyState};
 use crate::suite::{self, PolicyState, SuiteMap};
 use crate::surface::{resolve_surface, Surface, SURFACE_ENV};
+use crate::tiers;
 
 /// The first of `candidates` that is set to something.
 pub(crate) fn first_set(candidates: [Option<String>; 3]) -> Option<String> {
@@ -413,7 +414,11 @@ impl Session {
             Some(Ok(plan)) => plan.project.subscription_aliases().unwrap_or_default(),
             _ => Vec::new(),
         };
-        gateway::pick_model(self.ctx.agent, self.gateway_model.as_deref(), &eligible)
+        let candidates = match &self.gateway {
+            Some(Ok(plan)) => tiers::candidates(&plan.project, &eligible),
+            _ => Vec::new(),
+        };
+        tiers::pick_main(self.ctx.agent, self.gateway_model.as_deref(), &candidates)
     }
 
     /// Check that a subscription session can work here (see
@@ -460,7 +465,22 @@ impl Session {
                 Some(&project_dir),
                 agent_args,
             );
-            let uses = subscription::models_in_use(model, agent_args, &|name| {
+            // The launch sets a model per Claude Code tier. The key's own
+            // list is not known here: take the project's.
+            let tiers = model
+                .filter(|_| self.ctx.agent == Agent::ClaudeCode)
+                .map(|model| {
+                    let all: Vec<String> = plan
+                        .project
+                        .models
+                        .iter()
+                        .flatten()
+                        .map(|m| m.alias.clone())
+                        .collect();
+                    let eligible = subscription::eligible_of(&plan.project, &all);
+                    tiers::tier_models(model, &tiers::candidates(&plan.project, &eligible))
+                });
+            let uses = subscription::models_in_use(model, tiers.as_ref(), agent_args, &|name| {
                 claude_env.get(name, &|name| std::env::var(name).ok())
             });
             self.subscription.push(subscription::model_finding(

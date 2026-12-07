@@ -726,6 +726,7 @@ fn selectors_and_the_fallback_model_are_checked_as_claude_code_uses_them() {
     let output = sb
         .visdom(sb.repo.path())
         .args(["--", "--model", "sonnet"])
+        .env("ANTHROPIC_DEFAULT_SONNET_MODEL", "gpt-general")
         .output()
         .unwrap();
     let said = stderr(&output);
