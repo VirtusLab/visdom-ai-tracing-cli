@@ -212,8 +212,9 @@ allows. The tier of an alias is the one the gateway declares for it (`tier` in t
 case, after an optional `claude-`, it starts with the family name, and the next character, if
 any, is not a letter. `sonnet-eu`, `claude-sonnet` and `claude-opus-5` are of a tier; `my-sonnet`
 and `sonnets` are not. Each tier variable gets the main model when that is of the tier, else the
-first alias of the tier among those the session may ask for (with `billing = subscription`, only
-those that take a subscription call). A tier with no alias gets the main model. A non-blank value
+first alias the gateway declares for the tier, else the first undeclared one named for it, among
+those the session may ask for (with `billing = subscription`, only those that take a subscription
+call). A tier with none gets the main model. A non-blank value
 of your own for any of these variables stays. `CLAUDE_CODE_SUBAGENT_MODEL` is left alone, so a
 subagent's `model:` is read as the tier it names.
 
