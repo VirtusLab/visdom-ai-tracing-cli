@@ -25,4 +25,5 @@ pub mod suite;
 pub mod surface;
 #[cfg(test)]
 mod test_http;
+pub mod tiers;
 pub mod update;

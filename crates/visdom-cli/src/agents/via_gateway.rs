@@ -11,6 +11,7 @@ use tracevault_cli::agent::Agent;
 
 use crate::billing::Billing;
 use crate::mode::{TracingMode, GATEWAY_SESSION_ENV, MODE_ENV};
+use crate::tiers::{self, Candidate, Tier, TierModels};
 
 /// The header the gateway takes its key from when Claude Code's own
 /// `Authorization` carries the developer's subscription token.
@@ -48,6 +49,17 @@ pub struct GatewayLaunch {
     /// Where a launch writes what must not be on its command line (the
     /// user's own state directory).
     pub private_dir: PathBuf,
+    /// The aliases a Claude Code tier may be pointed at, with their declared tiers.
+    pub candidates: Vec<Candidate>,
+}
+
+impl GatewayLaunch {
+    /// One alias per Claude Code tier; `None` without a main model.
+    pub fn tier_models(&self) -> Option<TierModels> {
+        self.model
+            .as_deref()
+            .map(|m| tiers::tier_models(m, &self.candidates))
+    }
 }
 
 /// An agent's command, and the private file it was given, which is removed
@@ -372,12 +384,18 @@ pub fn claude_command(
     }
     if let Some(model) = &gateway.model {
         // The project's allow-list has aliases, not Claude Code's defaults:
-        // both the main and the small model must name one. A model the
+        // the main model and each tier's must name one. A model the
         // developer already chose stays; a blank one is no choice (Claude
         // Code would fall back to its own default) and gets the alias.
-        for name in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"] {
-            if env(name).is_none_or(|v| v.trim().is_empty()) {
-                cmd.env(name, model);
+        let unset = |name: &str| env(name).is_none_or(|v| v.trim().is_empty());
+        if unset("ANTHROPIC_MODEL") {
+            cmd.env("ANTHROPIC_MODEL", model);
+        }
+        if let Some(tiers) = gateway.tier_models() {
+            for tier in Tier::ALL {
+                if unset(tier.setting()) {
+                    cmd.env(tier.setting(), tiers.get(tier));
+                }
             }
         }
     }
@@ -589,9 +607,14 @@ pub fn claude_env_script(gateway: &GatewayLaunch, project: &str) -> String {
             ));
         }
     }
-    if let Some(model) = &gateway.model {
-        for name in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"] {
-            lines.push(format!("export {name}={}", shell_quote(model)));
+    if let (Some(model), Some(tiers)) = (&gateway.model, gateway.tier_models()) {
+        lines.push(format!("export ANTHROPIC_MODEL={}", shell_quote(model)));
+        for tier in Tier::ALL {
+            lines.push(format!(
+                "export {}={}",
+                tier.setting(),
+                shell_quote(tiers.get(tier))
+            ));
         }
     }
     let keys = match gateway.billing {
@@ -642,6 +665,13 @@ mod tests {
             session_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string(),
             billing: Billing::Project,
             private_dir: PathBuf::from("/nonexistent/visdom-private"),
+            candidates: ["claude-sonnet", "claude-opus", "claude-haiku"]
+                .into_iter()
+                .map(|alias| Candidate {
+                    alias: alias.to_string(),
+                    declared: None,
+                })
+                .collect(),
         }
     }
 
@@ -717,7 +747,7 @@ mod tests {
         assert_eq!(env["ANTHROPIC_MODEL"].as_deref(), Some("claude-sonnet"));
         assert_eq!(
             env["ANTHROPIC_DEFAULT_HAIKU_MODEL"].as_deref(),
-            Some("claude-sonnet")
+            Some("claude-haiku")
         );
         assert_eq!(
             env["ANTHROPIC_CUSTOM_HEADERS"].as_deref(),
@@ -906,7 +936,7 @@ mod tests {
         assert!(!set.contains_key("ANTHROPIC_MODEL"), "left as it is");
         assert_eq!(
             set["ANTHROPIC_DEFAULT_HAIKU_MODEL"].as_deref(),
-            Some("claude-sonnet")
+            Some("claude-haiku")
         );
         let headers = set["ANTHROPIC_CUSTOM_HEADERS"].clone().unwrap();
         assert!(
@@ -929,7 +959,73 @@ mod tests {
         launch.model = None;
         let set = envs_of(&claude(&[], &launch, &no_env));
         assert!(!set.contains_key("ANTHROPIC_MODEL"));
-        assert!(!set.contains_key("ANTHROPIC_DEFAULT_HAIKU_MODEL"));
+        for tier in Tier::ALL {
+            assert!(!set.contains_key(tier.setting()), "{}", tier.setting());
+        }
+    }
+
+    #[test]
+    fn claude_gets_an_alias_for_every_tier() {
+        let set = envs_of(&claude(&[], &gateway(), &no_env));
+        assert_eq!(set["ANTHROPIC_MODEL"].as_deref(), Some("claude-sonnet"));
+        assert_eq!(
+            set["ANTHROPIC_DEFAULT_SONNET_MODEL"].as_deref(),
+            Some("claude-sonnet")
+        );
+        assert_eq!(
+            set["ANTHROPIC_DEFAULT_OPUS_MODEL"].as_deref(),
+            Some("claude-opus")
+        );
+        assert_eq!(
+            set["ANTHROPIC_DEFAULT_HAIKU_MODEL"].as_deref(),
+            Some("claude-haiku")
+        );
+        assert!(!set.contains_key("CLAUDE_CODE_SUBAGENT_MODEL"));
+    }
+
+    #[test]
+    fn a_tier_with_no_alias_gets_the_main_model() {
+        let mut launch = gateway();
+        launch.candidates.truncate(1);
+        let set = envs_of(&claude(&[], &launch, &no_env));
+        for name in [
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        ] {
+            assert_eq!(set[name].as_deref(), Some("claude-sonnet"), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tier_the_developer_set_stays_and_a_blank_one_gets_the_alias() {
+        let env = |name: &str| match name {
+            "ANTHROPIC_DEFAULT_OPUS_MODEL" => Some(" ".to_string()),
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL" => Some("my-small".to_string()),
+            _ => None,
+        };
+        let set = envs_of(&claude(&[], &gateway(), &env));
+        assert_eq!(
+            set["ANTHROPIC_DEFAULT_OPUS_MODEL"].as_deref(),
+            Some("claude-opus")
+        );
+        assert!(
+            !set.contains_key("ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+            "left as it is"
+        );
+    }
+
+    #[test]
+    fn the_env_script_names_every_tier() {
+        let script = claude_env_script(&gateway(), "alpha");
+        for line in [
+            "export ANTHROPIC_MODEL='claude-sonnet'",
+            "export ANTHROPIC_DEFAULT_SONNET_MODEL='claude-sonnet'",
+            "export ANTHROPIC_DEFAULT_OPUS_MODEL='claude-opus'",
+            "export ANTHROPIC_DEFAULT_HAIKU_MODEL='claude-haiku'",
+        ] {
+            assert!(script.contains(line), "{line}\n{script}");
+        }
+        assert!(!script.contains("CLAUDE_CODE_SUBAGENT_MODEL"));
     }
 
     #[test]
