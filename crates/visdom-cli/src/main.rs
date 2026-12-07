@@ -1318,6 +1318,10 @@ fn init_gateway(
             plan,
             &sources,
             prepared.launch.model.as_deref(),
+            (agent == Agent::ClaudeCode)
+                .then(|| prepared.launch.tier_models())
+                .flatten()
+                .as_ref(),
             &session.billing,
             &session.user_config_path,
         )

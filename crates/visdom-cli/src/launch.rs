@@ -11,6 +11,7 @@ use crate::billing::{Billing, BillingUse};
 use crate::config::agent_config_key;
 use crate::doctor::Session;
 use crate::gateway::{self, KeyStore};
+use crate::tiers::{self, Origin, Tier, TierModels};
 
 pub use crate::agents::via_gateway::shell_quote;
 
@@ -133,10 +134,11 @@ pub fn prepare_gateway(
         Billing::Subscription => crate::subscription::eligible_of(&plan.project, &available),
         Billing::Project => available.clone(),
     };
-    let model = gateway::pick_model(
+    let candidates = tiers::candidates(&plan.project, &pickable);
+    let model = tiers::pick_main(
         session.ctx.agent,
         session.gateway_model.as_deref(),
-        &pickable,
+        &candidates,
     );
     if let Some(configured) = model
         .as_deref()
@@ -185,6 +187,7 @@ pub fn prepare_gateway(
             session_id: uuid::Uuid::new_v4().to_string(),
             billing,
             private_dir: private_dir(&session.config_root),
+            candidates,
         },
         notes,
         available,
@@ -265,12 +268,14 @@ pub fn gateway_settings_hint(user_config: &Path) -> String {
 
 /// What `visdom init` set up for the gateway, and where each setting comes
 /// from.
+#[allow(clippy::too_many_arguments)]
 pub fn gateway_summary(
     agent: Agent,
     mode: &crate::mode::ResolvedMode,
     plan: &crate::components::gateway::GatewayPlan,
     sources: &crate::doctor::GatewaySources,
     model: Option<&str>,
+    tiers: Option<&TierModels>,
     billing: &crate::billing::ResolvedBilling,
     user_config: &Path,
 ) -> String {
@@ -285,7 +290,7 @@ pub fn gateway_summary(
     let or = |source: &Option<String>, otherwise: &str| {
         source.clone().unwrap_or_else(|| otherwise.to_string())
     };
-    let rows = [
+    let mut rows = vec![
         ("mode", "gateway".to_string(), mode_source),
         (
             "console",
@@ -313,6 +318,25 @@ pub fn gateway_summary(
                 None => "no alias is set, and the project may refuse the default".to_string(),
             },
         ),
+    ];
+    if let Some(tiers) = tiers {
+        let value: Vec<String> = Tier::ALL
+            .into_iter()
+            .map(|tier| {
+                let note = match tiers.origin(tier) {
+                    Origin::NoAlias => format!(" (no {} alias)", tier.name()),
+                    _ => String::new(),
+                };
+                format!("{} → {}{note}", tier.name(), tiers.get(tier))
+            })
+            .collect();
+        rows.push((
+            "model tiers",
+            value.join(", "),
+            "by the gateway's tiers, else the alias's name".to_string(),
+        ));
+    }
+    rows.extend([
         (
             "billing",
             match billing.billing {
@@ -334,7 +358,7 @@ pub fn gateway_summary(
                 "kept for you only, renewed by `visdom` a week before it expires".to_string(),
             ),
         },
-    ];
+    ]);
     let width = rows
         .iter()
         .map(|(_, value, _)| value.len())
@@ -567,6 +591,57 @@ mod tests {
         );
         let message = launch_error_message("codex", &error, Agent::Codex, Path::new("/c"));
         assert!(message.contains("agents.codex"), "{message}");
+    }
+
+    #[test]
+    fn the_summary_shows_which_alias_each_tier_asks_for() {
+        use crate::tiers::{tier_models, Candidate};
+        let c = |alias: &str| Candidate {
+            alias: alias.to_string(),
+            declared: None,
+        };
+        let tiers = tier_models("claude-sonnet", &[c("claude-sonnet"), c("claude-opus")]);
+        let plan = crate::components::gateway::GatewayPlan {
+            console_url: "https://gw".to_string(),
+            llm_url: "https://llm".to_string(),
+            project: crate::gateway::OpenProject {
+                id: "p-1".to_string(),
+                slug: "alpha".to_string(),
+                name: "Alpha".to_string(),
+                models: None,
+            },
+            subscription_traffic: crate::gateway::SubscriptionTraffic::Allowed,
+        };
+        let mode = crate::mode::ResolvedMode {
+            mode: crate::mode::TracingMode::Gateway,
+            reason: crate::mode::ModeReason::Chosen,
+            overruled: None,
+        };
+        let billing = crate::billing::ResolvedBilling {
+            billing: Billing::Project,
+            source: crate::billing::BillingSource::Env,
+        };
+        let sources = crate::doctor::GatewaySources {
+            console_url: None,
+            project: None,
+            model: None,
+        };
+        let text = gateway_summary(
+            Agent::ClaudeCode,
+            &mode,
+            &plan,
+            &sources,
+            Some("claude-sonnet"),
+            Some(&tiers),
+            &billing,
+            Path::new("/c"),
+        );
+        assert!(
+            text.contains(
+                "sonnet → claude-sonnet, opus → claude-opus, haiku → claude-sonnet (no haiku alias)"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
