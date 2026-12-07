@@ -407,7 +407,8 @@ impl Session {
     }
 
     /// The model alias a subscription session would ask for: the configured
-    /// one, else the first one named for the agent among those the gateway
+    /// one, else (Claude Code) the first sonnet-tier alias, else the first
+    /// opus-tier one, else one named for the agent, among those the gateway
     /// takes a subscription call on.
     pub fn subscription_model(&self) -> Option<String> {
         let eligible = match &self.gateway {

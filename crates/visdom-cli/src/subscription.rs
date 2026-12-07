@@ -509,8 +509,8 @@ fn resolve_selector(
         .iter()
         .map(|&tier| {
             let setting = tier.setting().to_string();
-            match named(&setting) {
-                Some(target) => ModelUse {
+            match (named(&setting), tiers) {
+                (Some(target), _) => ModelUse {
                     source: Some(format!(
                         "{}, which `{model}` ({given}) stands for",
                         target.source.unwrap_or_else(|| setting.clone())
@@ -518,12 +518,12 @@ fn resolve_selector(
                     model: target.model,
                 },
                 // The launch sets the tier's setting to visdom's alias.
-                None if tiers.is_some() => ModelUse {
-                    model: tiers.map(|t| t.get(tier).to_string()),
+                (None, Some(tiers)) => ModelUse {
+                    model: Some(tiers.get(tier).to_string()),
                     source: None,
                 },
                 // Claude Code's own model: no alias of the gateway.
-                None => ModelUse {
+                (None, None) => ModelUse {
                     model: Some(model.to_string()),
                     source: Some(format!(
                         "{given}; `{model}` is Claude Code's own model unless {setting} names \
