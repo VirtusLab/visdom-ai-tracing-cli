@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/visdom-v1.6.0...visdom-v1.7.0) - 2026-12-07
+
+### Added
+
+- *(visdom)* the subscription check follows the tier aliases
+- *(visdom)* point every Claude Code tier at a gateway alias
+- *(visdom)* resolve Claude Code model tiers to gateway aliases
+- *(visdom)* add `visdom endpoints` to print the suite's addresses
+
+### Fixed
+
+- *(visdom)* `visdom endpoints` finds the named server without a usable login
+
+### Other
+
+- match on (named, tiers) and refresh the subscription_model comment
+- cover the declared tier join in tiers::candidates
+- scrub the tier variables and test the tier wiring end to end
+
 ## [1.6.0](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/visdom-v1.5.0...visdom-v1.6.0) - 2026-12-01
 
 ### Added
