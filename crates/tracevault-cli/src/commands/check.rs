@@ -1,4 +1,4 @@
-use crate::api_client::{ApiClient, CheckPoliciesRequest, SessionCheckData};
+use crate::api_client::{ApiClient, CheckPoliciesRequest, PushedRef, SessionCheckData};
 use crate::credentials::resolve_credentials;
 use crate::program::CLI;
 use crate::resolution::{resolve_repo_by_name, ResolveRepoByNameError};
@@ -28,6 +28,7 @@ fn git_head_sha(project_root: &Path) -> Option<String> {
 #[derive(Debug, PartialEq)]
 pub(crate) struct PushRef {
     pub local_sha: String,
+    pub remote_ref: String,
     pub remote_sha: String,
 }
 
@@ -46,25 +47,43 @@ pub(crate) fn parse_push_refs(stdin: &str) -> Vec<PushRef> {
             let mut parts = line.split_whitespace();
             let _local_ref = parts.next()?;
             let local_sha = parts.next()?;
-            let _remote_ref = parts.next()?;
+            let remote_ref = parts.next()?;
             let remote_sha = parts.next()?;
             if is_zero_sha(local_sha) {
                 return None;
             }
             Some(PushRef {
                 local_sha: local_sha.to_string(),
+                remote_ref: remote_ref.to_string(),
                 remote_sha: remote_sha.to_string(),
             })
         })
         .collect()
 }
 
+/// The diff of the refs being pushed.
+#[derive(Debug, PartialEq)]
+pub(crate) struct PushDiff {
+    /// Files changed by the refs, repo-relative as git emits them.
+    pub files: Vec<String>,
+    /// Every ref was diffed. False when git could not diff one of them (a
+    /// remote sha this clone does not have, for example), so `files` is not
+    /// the whole diff of the push.
+    pub complete: bool,
+}
+
 /// Files changed by the refs being pushed, repo-relative as git emits them.
 /// Over-inclusion is the safe direction: a larger set only means less pruning
 /// of AI-touched paths, never a missed violation.
-fn changed_files_for_refs(project_root: &Path, refs: &[PushRef]) -> Vec<String> {
+///
+/// The server recomputes this diff from the same ranges and compares the two
+/// lists exactly (VIS-1500), so the flags below are part of a contract: a tree
+/// to tree diff, one line per changed path, no rename detection, nothing
+/// hidden by local configuration.
+fn changed_files_for_refs(project_root: &Path, refs: &[PushRef]) -> PushDiff {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut complete = true;
     for r in refs {
         // A new branch has no remote sha to diff from. `git diff --name-only
         // <sha>` (one argument) diffs the working tree against that commit,
@@ -72,7 +91,10 @@ fn changed_files_for_refs(project_root: &Path, refs: &[PushRef]) -> Vec<String> 
         let base = if is_zero_sha(&r.remote_sha) {
             match git_empty_tree_sha(project_root) {
                 Some(t) => t,
-                None => continue,
+                None => {
+                    complete = false;
+                    continue;
+                }
             }
         } else {
             r.remote_sha.clone()
@@ -92,12 +114,19 @@ fn changed_files_for_refs(project_root: &Path, refs: &[PushRef]) -> Vec<String> 
                 // `changed_paths` only ever means less pruning, never a
                 // missed violation, so always disable it here.
                 "--no-renames",
+                // `diff.ignoreSubmodules` can hide a changed submodule
+                // pointer. The server's diff shows it, so ours has to.
+                "--ignore-submodules=none",
                 &format!("{base}..{}", r.local_sha),
             ])
             .current_dir(project_root)
             .output();
-        let Ok(o) = out_bytes else { continue };
+        let Ok(o) = out_bytes else {
+            complete = false;
+            continue;
+        };
         if !o.status.success() {
+            complete = false;
             continue;
         }
         for p in split_nul_delimited_paths(&o.stdout) {
@@ -106,7 +135,10 @@ fn changed_files_for_refs(project_root: &Path, refs: &[PushRef]) -> Vec<String> 
             }
         }
     }
-    out
+    PushDiff {
+        files: out,
+        complete,
+    }
 }
 
 /// Split `git diff -z` output into paths.
@@ -149,7 +181,7 @@ fn git_empty_tree_sha(project_root: &Path) -> Option<String> {
 /// `@{upstream}..HEAD`. A pre-push hook writes its ref lines and closes the
 /// pipe immediately, so this bound is never hit in normal operation — it
 /// exists only to protect against a stalled non-TTY pipe (see
-/// `resolve_changed_paths` and `read_stdin_with_timeout`).
+/// `resolve_push_claim` and `read_stdin_with_timeout`).
 const STDIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Run `f` on a detached background thread and wait up to `timeout` for it
@@ -192,17 +224,59 @@ fn read_stdin_with_timeout(timeout: std::time::Duration) -> Option<String> {
     )
 }
 
-/// Files in the push being attempted, or `None` if it cannot be determined.
+/// What the check tells the server about the push being attempted.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct PushClaim {
+    /// Files in the push, or `None` if that cannot be determined.
+    pub changed_paths: Option<Vec<String>>,
+    /// The pushed ranges `changed_paths` is the diff of. `None` unless git's
+    /// pre-push stdin supplied them and every one was diffed: the server
+    /// compares the two exactly, so ranges are sent only with the complete
+    /// diff of those very ranges.
+    pub pushed_refs: Option<Vec<PushedRef>>,
+}
+
+/// The claim for refs read from git's pre-push stdin.
+///
+/// Authoritative: whatever `changed_files_for_refs` returns for them,
+/// including nothing, IS the answer for this push, and an empty diff is sent
+/// as no `changed_paths` at all. The ranges go with it either way, so the
+/// server can see the push changed nothing.
+fn claim_for_refs(project_root: &Path, refs: &[PushRef]) -> PushClaim {
+    let diff = changed_files_for_refs(project_root, refs);
+    let pushed_refs = diff.complete.then(|| {
+        refs.iter()
+            .map(|r| PushedRef {
+                remote_ref: r.remote_ref.clone(),
+                remote_sha: r.remote_sha.clone(),
+                local_sha: r.local_sha.clone(),
+            })
+            .collect()
+    });
+    PushClaim {
+        changed_paths: if diff.files.is_empty() {
+            None
+        } else {
+            Some(diff.files)
+        },
+        pushed_refs,
+    }
+}
+
+/// Files in the push being attempted, with the ranges they are the diff of.
 ///
 /// Order: git's pre-push stdin (authoritative — correct for new branches,
 /// force pushes, and multi-ref pushes), then `@{upstream}..HEAD`, then give
-/// up. `None` is safe: the server falls back to evaluating the raw AI-touched
-/// set, which over-blocks rather than under-blocks. Once stdin has yielded
-/// usable refs, its diff is final — even if empty — and the function returns
-/// without trying `@{upstream}..HEAD`; that fallback is only for when stdin
-/// gave no usable refs at all, never a second opinion on an authoritative
-/// empty diff (see the comment inline below).
-fn resolve_changed_paths(project_root: &Path) -> Option<Vec<String>> {
+/// up. No `changed_paths` is safe: the server falls back to evaluating the raw
+/// AI-touched set, which over-blocks rather than under-blocks. Once stdin has
+/// yielded usable refs, its diff is final — even if empty — and the function
+/// returns without trying `@{upstream}..HEAD`; that fallback is only for when
+/// stdin gave no usable refs at all, never a second opinion on an
+/// authoritative empty diff (see `claim_for_refs`).
+///
+/// The fallback sends no ranges: nothing is being pushed when the check is run
+/// by hand, so there is no range to report.
+fn resolve_push_claim(project_root: &Path) -> PushClaim {
     use std::io::IsTerminal;
 
     // `tracevault check` is also run by hand. Reading stdin unconditionally
@@ -214,17 +288,11 @@ fn resolve_changed_paths(project_root: &Path) -> Option<Vec<String>> {
         if let Some(buf) = read_stdin_with_timeout(STDIN_READ_TIMEOUT) {
             let refs = parse_push_refs(&buf);
             if !refs.is_empty() {
-                // Authoritative: stdin gave us real push refs, so whatever
-                // `changed_files_for_refs` returns for them — including
-                // nothing — IS the answer for this push. Do not fall through
-                // to the `@{upstream}..HEAD` fallback below: that is a
-                // DIFFERENT range that can contain files not in this push at
-                // all, and sending paths from the wrong range corrupts the
-                // server's intersection against AI-touched paths. An
-                // authoritative empty diff must resolve to `None`, not to
-                // whatever the fallback range happens to contain.
-                let files = changed_files_for_refs(project_root, &refs);
-                return if files.is_empty() { None } else { Some(files) };
+                // Do not fall through to the `@{upstream}..HEAD` fallback
+                // below: that is a DIFFERENT range that can contain files not
+                // in this push at all, and sending paths from the wrong range
+                // corrupts the server's intersection against AI-touched paths.
+                return claim_for_refs(project_root, &refs);
             }
         }
     }
@@ -241,16 +309,14 @@ fn resolve_changed_paths(project_root: &Path) -> Option<Vec<String>> {
             "@{upstream}..HEAD",
         ])
         .current_dir(project_root)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let files = split_nul_delimited_paths(&out.stdout);
-    if files.is_empty() {
-        None
-    } else {
-        Some(files)
+        .output();
+    let files = match out {
+        Ok(o) if o.status.success() => split_nul_delimited_paths(&o.stdout),
+        _ => Vec::new(),
+    };
+    PushClaim {
+        changed_paths: if files.is_empty() { None } else { Some(files) },
+        pushed_refs: None,
     }
 }
 
@@ -614,14 +680,15 @@ pub async fn check_policies(
     // HEAD comes from the invoking worktree (`cwd`), not the primary root —
     // the commit being pushed lives on the current worktree's branch.
     let commit_sha = git_head_sha(cwd);
-    let changed_paths = resolve_changed_paths(cwd);
+    let claim = resolve_push_claim(cwd);
     let result = client
         .check_policies(
             &repo.id,
             CheckPoliciesRequest {
                 sessions,
                 commit_sha,
-                changed_paths,
+                changed_paths: claim.changed_paths,
+                pushed_refs: claim.pushed_refs,
             },
         )
         .await
@@ -1112,6 +1179,14 @@ mod push_ref_tests {
         assert_eq!(refs[0].remote_sha, "def456");
     }
 
+    // The remote ref is the third field, not the first: a push of a local
+    // branch to a differently named remote one must report the remote name.
+    #[test]
+    fn keeps_the_remote_ref_not_the_local_one() {
+        let refs = parse_push_refs("refs/heads/local abc123 refs/heads/remote def456\n");
+        assert_eq!(refs[0].remote_ref, "refs/heads/remote");
+    }
+
     #[test]
     fn parses_multiple_refs() {
         let refs = parse_push_refs(
@@ -1176,11 +1251,11 @@ mod push_ref_tests {
     }
 }
 
-/// Real-git coverage for the functions `resolve_changed_paths` composes:
+/// Real-git coverage for the functions `resolve_push_claim` composes:
 /// `changed_files_for_refs` (the two-dot range and the empty-tree base for
 /// new branches) and `git_empty_tree_sha`.
 ///
-/// `resolve_changed_paths` itself is deliberately NOT driven directly here.
+/// `resolve_push_claim` itself is deliberately NOT driven directly here.
 /// It reads `std::io::stdin()` when stdin is not a terminal, and `cargo
 /// test` runs every test in one process sharing that real, global stdin —
 /// there is no per-test way to inject or close it without invasive,
@@ -1190,14 +1265,15 @@ mod push_ref_tests {
 /// itself is already covered without touching stdin by `push_ref_tests`
 /// (`parse_push_refs`) plus `two_dot_range_returns_only_the_newer_commits_files`
 /// and `new_branch_zero_remote_sha_resolves_via_empty_tree` below, which
-/// together exercise every step `resolve_changed_paths` performs once it has
+/// together exercise every step `resolve_push_claim` performs once it has
 /// a parsed `Vec<PushRef>` in hand. The timeout mechanism that bounds the
 /// stdin read (`read_with_timeout`) is factored generically over the reading
 /// closure precisely so it can be tested without touching stdin at all —
 /// see `read_with_timeout_tests` below.
 #[cfg(test)]
 mod git_diff_tests {
-    use super::{changed_files_for_refs, git_empty_tree_sha, PushRef};
+    use super::{changed_files_for_refs, claim_for_refs, git_empty_tree_sha, PushRef};
+    use crate::api_client::{CheckPoliciesRequest, PushedRef};
     use crate::test_helpers::init_git_repo;
     use std::path::Path;
     use std::process::Command;
@@ -1246,10 +1322,11 @@ mod git_diff_tests {
         let sha2 = commit_file(tmp.path(), "b.txt", "b");
 
         let refs = vec![PushRef {
+            remote_ref: "refs/heads/main".to_string(),
             local_sha: sha2,
             remote_sha: sha1,
         }];
-        let files = changed_files_for_refs(tmp.path(), &refs);
+        let files = changed_files_for_refs(tmp.path(), &refs).files;
 
         // Must be exactly the file the newer commit touched. A single-arg
         // `git diff --name-only <sha>` would instead diff against the
@@ -1267,10 +1344,11 @@ mod git_diff_tests {
         let sha2 = commit_file(tmp.path(), "b.txt", "b");
 
         let refs = vec![PushRef {
+            remote_ref: "refs/heads/main".to_string(),
             local_sha: sha2,
             remote_sha: "0".repeat(40),
         }];
-        let mut files = changed_files_for_refs(tmp.path(), &refs);
+        let mut files = changed_files_for_refs(tmp.path(), &refs).files;
         files.sort();
 
         // A brand-new branch has no remote sha to diff from; the base must
@@ -1285,10 +1363,11 @@ mod git_diff_tests {
         let sha = commit_file(tmp.path(), "a.txt", "a");
 
         let refs = vec![PushRef {
+            remote_ref: "refs/heads/main".to_string(),
             local_sha: sha.clone(),
             remote_sha: sha,
         }];
-        let files = changed_files_for_refs(tmp.path(), &refs);
+        let files = changed_files_for_refs(tmp.path(), &refs).files;
 
         assert!(
             files.is_empty(),
@@ -1306,10 +1385,11 @@ mod git_diff_tests {
         let sha2 = commit_file(tmp.path(), "src/café.rs", "two");
 
         let refs = vec![PushRef {
+            remote_ref: "refs/heads/main".to_string(),
             local_sha: sha2,
             remote_sha: sha1,
         }];
-        let files = changed_files_for_refs(tmp.path(), &refs);
+        let files = changed_files_for_refs(tmp.path(), &refs).files;
 
         // Without `-z`, git's default `core.quotePath` behaviour renders this
         // as the 20-character literal string `"src/caf\303\251.rs"`
@@ -1333,10 +1413,11 @@ mod git_diff_tests {
         let sha2 = commit_file(tmp.path(), "src/has space.rs", "two");
 
         let refs = vec![PushRef {
+            remote_ref: "refs/heads/main".to_string(),
             local_sha: sha2,
             remote_sha: sha1,
         }];
-        let files = changed_files_for_refs(tmp.path(), &refs);
+        let files = changed_files_for_refs(tmp.path(), &refs).files;
 
         assert_eq!(files, vec!["src/has space.rs".to_string()]);
     }
@@ -1375,10 +1456,11 @@ mod git_diff_tests {
         let sha2 = head_sha(tmp.path());
 
         let refs = vec![PushRef {
+            remote_ref: "refs/heads/main".to_string(),
             local_sha: sha2,
             remote_sha: sha1,
         }];
-        let mut files = changed_files_for_refs(tmp.path(), &refs);
+        let mut files = changed_files_for_refs(tmp.path(), &refs).files;
         files.sort();
 
         // Git's rename detection is on by default, so a plain `git diff
@@ -1406,11 +1488,11 @@ mod git_diff_tests {
         assert_eq!(empty_tree, "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
     }
 
-    /// Not a call into `resolve_changed_paths` (see the module doc comment
+    /// Not a call into `resolve_push_claim` (see the module doc comment
     /// above for why) — this drives the exact git invocation its
     /// `@{{upstream}}` fallback branch makes, in a repo with no upstream
     /// configured, confirming that branch fails cleanly (non-zero exit) and
-    /// so `resolve_changed_paths` would correctly return `None` rather than
+    /// so `resolve_push_claim` would correctly return `None` rather than
     /// erroring or panicking.
     #[test]
     fn upstream_fallback_diff_fails_cleanly_with_no_upstream_configured() {
@@ -1439,7 +1521,7 @@ mod git_diff_tests {
 
     /// Companion to the test above: with an upstream configured but no diff
     /// between it and `HEAD`, the same invocation must succeed with empty
-    /// output — the shape `resolve_changed_paths` treats as `None`.
+    /// output — the shape `resolve_push_claim` treats as `None`.
     #[test]
     fn upstream_fallback_diff_is_empty_when_upstream_matches_head() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1488,6 +1570,145 @@ mod git_diff_tests {
         assert!(
             out.stdout.is_empty(),
             "identical upstream/HEAD must diff to no files"
+        );
+    }
+
+    // --- the claim sent to the server (VIS-1500) ---------------------------
+
+    fn push_ref(remote_sha: &str, local_sha: &str) -> PushRef {
+        PushRef {
+            remote_ref: "refs/heads/feature".to_string(),
+            local_sha: local_sha.to_string(),
+            remote_sha: remote_sha.to_string(),
+        }
+    }
+
+    // The ranges go out next to the diff computed from them, field for field
+    // as git's pre-push stdin gave them.
+    #[test]
+    fn the_claim_carries_the_ranges_it_is_the_diff_of() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let sha1 = commit_file(tmp.path(), "a.txt", "a");
+        let sha2 = commit_file(tmp.path(), "b.txt", "b");
+
+        let claim = claim_for_refs(tmp.path(), &[push_ref(&sha1, &sha2)]);
+
+        assert_eq!(claim.changed_paths, Some(vec!["b.txt".to_string()]));
+        assert_eq!(
+            claim.pushed_refs,
+            Some(vec![PushedRef {
+                remote_ref: "refs/heads/feature".to_string(),
+                remote_sha: sha1,
+                local_sha: sha2,
+            }])
+        );
+    }
+
+    // A push that changes nothing overall sends no `changed_paths`, and still
+    // says which range that was.
+    #[test]
+    fn an_empty_diff_still_reports_its_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let sha = commit_file(tmp.path(), "a.txt", "a");
+
+        let claim = claim_for_refs(tmp.path(), &[push_ref(&sha, &sha)]);
+
+        assert_eq!(claim.changed_paths, None);
+        assert_eq!(claim.pushed_refs.map(|r| r.len()), Some(1));
+    }
+
+    // The server compares the claim with the diff of the ranges exactly. When
+    // git cannot diff one of them here (the remote tip was never fetched), the
+    // list is not that diff, so the ranges are not sent with it.
+    #[test]
+    fn a_range_git_cannot_diff_sends_no_ranges() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let sha1 = commit_file(tmp.path(), "a.txt", "a");
+        let sha2 = commit_file(tmp.path(), "b.txt", "b");
+        let unknown = "1".repeat(40);
+
+        let claim = claim_for_refs(
+            tmp.path(),
+            &[push_ref(&sha1, &sha2), push_ref(&unknown, &sha2)],
+        );
+
+        assert_eq!(
+            claim.changed_paths,
+            Some(vec!["b.txt".to_string()]),
+            "the refs that could be diffed still prune as before"
+        );
+        assert_eq!(claim.pushed_refs, None);
+    }
+
+    // A local `diff.ignoreSubmodules` must not hide a path the server's own
+    // diff of the same range shows.
+    #[test]
+    fn a_submodule_pointer_change_is_listed_whatever_the_local_config_says() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let sha1 = commit_file(tmp.path(), "a.txt", "a");
+        let dir = tmp.path().to_string_lossy().to_string();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-C", &dir])
+                .args(args)
+                .status()
+                .expect("git failed to start")
+                .success();
+            assert!(ok, "git {args:?} must succeed");
+        };
+        // A gitlink entry is what a submodule pointer is in a tree. Staging
+        // one directly avoids cloning a second repository.
+        git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sha1},vendored"),
+        ]);
+        git(&["commit", "-m", "add submodule pointer"]);
+        let sha2 = head_sha(tmp.path());
+        git(&["config", "diff.ignoreSubmodules", "all"]);
+
+        let diff = changed_files_for_refs(tmp.path(), &[push_ref(&sha1, &sha2)]);
+
+        assert!(diff.complete);
+        assert_eq!(diff.files, vec!["vendored".to_string()]);
+    }
+
+    // On the wire: `pushed_refs` is absent, not null, when there are none, so
+    // the request an older server sees is unchanged.
+    #[test]
+    fn the_request_leaves_pushed_refs_out_when_there_are_none() {
+        let without = serde_json::to_value(CheckPoliciesRequest {
+            sessions: Vec::new(),
+            commit_sha: None,
+            changed_paths: None,
+            pushed_refs: None,
+        })
+        .unwrap();
+        assert!(without.get("pushed_refs").is_none(), "{without}");
+
+        let with = serde_json::to_value(CheckPoliciesRequest {
+            sessions: Vec::new(),
+            commit_sha: None,
+            changed_paths: None,
+            pushed_refs: Some(vec![PushedRef {
+                remote_ref: "refs/heads/feature".to_string(),
+                remote_sha: "aaa".to_string(),
+                local_sha: "bbb".to_string(),
+            }]),
+        })
+        .unwrap();
+        assert_eq!(
+            with["pushed_refs"],
+            serde_json::json!([{
+                "remote_ref": "refs/heads/feature",
+                "remote_sha": "aaa",
+                "local_sha": "bbb"
+            }])
         );
     }
 }
