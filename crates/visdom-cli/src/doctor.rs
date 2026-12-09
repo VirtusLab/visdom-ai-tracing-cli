@@ -250,23 +250,30 @@ impl Session {
             .as_deref()
             .map(|dir| tracevault_cli::paths::resolve_project_root(dir).root);
         let credential_root = tracing_root.as_deref().unwrap_or(&env.cwd);
+        let mut login_control_plane = None;
         let (server_url, credential, session) =
-            match tracevault_cli::credentials::resolve_credentials_quiet(credential_root) {
-                Ok((url, Some(credential))) => {
-                    let session = match credential {
-                        Credential::Keycloak(_) => Some(credential),
-                        Credential::ApiKey(_) => None,
-                    };
-                    (url, CredentialState::Present, session)
+            match tracevault_cli::credentials::resolve_login_quiet(credential_root) {
+                Ok(login) => {
+                    // The credential and the Control Plane it is for, from one
+                    // reading of the file: the token goes to that suite only.
+                    login_control_plane = login.control_plane_url;
+                    match login.credential {
+                        Some(credential) => {
+                            let session = match credential {
+                                Credential::Keycloak(_) => Some(credential),
+                                Credential::ApiKey(_) => None,
+                            };
+                            (login.server_url, CredentialState::Present, session)
+                        }
+                        None => (login.server_url, missing_or_unreadable(), None),
+                    }
                 }
-                Ok((url, None)) => (url, missing_or_unreadable(), None),
                 Err(e) => (None, CredentialState::Unusable(e.to_string()), None),
             };
 
         let http = http_client();
         // One question tells where everything else is: to the Control Plane
         // the login was given, or to the tracing server when it was given that.
-        let login_control_plane = tracevault_cli::credentials::login_control_plane();
         let suite_url = login_control_plane.clone().or_else(|| server_url.clone());
         let published = match &suite_url {
             Some(url) => runtime.block_on(suite::fetch_suite_map(&http, url)),
@@ -377,8 +384,9 @@ impl Session {
                 home: env.home.clone(),
                 codex_home: env.codex_home.clone(),
                 agent,
-                without_tracing: tracevault_cli::credentials::login_without_tracing()
-                    .filter(|_| server_url.is_none()),
+                without_tracing: login_control_plane
+                    .clone()
+                    .filter(|_| server_url.is_none() && credential == CredentialState::Present),
                 server_url,
                 credential,
             },
@@ -656,10 +664,11 @@ pub fn hook_instructions(env: &Environment) -> Option<String> {
         .as_deref()
         .map(|dir| tracevault_cli::paths::resolve_project_root(dir).root);
     let credential_root = primary.as_deref().unwrap_or(&env.cwd);
-    let (server_url, credential) =
-        tracevault_cli::credentials::resolve_credentials_quiet(credential_root).ok()?;
+    let login = tracevault_cli::credentials::resolve_login_quiet(credential_root).ok()?;
+    let (server_url, credential) = (login.server_url, login.credential);
     // Where the suite last said its parts are.
-    let remembered = tracevault_cli::credentials::login_control_plane()
+    let remembered = login
+        .control_plane_url
         .or_else(|| server_url.clone())
         .as_deref()
         .and_then(|url| {

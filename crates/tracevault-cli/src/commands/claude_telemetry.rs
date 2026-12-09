@@ -596,8 +596,13 @@ pub fn collector_instructions(server_url: &str, reasons: &[String]) -> String {
 /// belongs to. `flag` (`init --server-url`) must agree with it, since
 /// `otel-headers` will only ever hand out that credential.
 pub fn telemetry_server_url(project_root: &Path, flag: Option<&str>) -> Result<String, String> {
-    let (resolved, credential) =
-        crate::credentials::resolve_credentials_quiet(project_root).map_err(|e| e.to_string())?;
+    let login = crate::credentials::resolve_login_quiet(project_root).map_err(|e| e.to_string())?;
+    // A login to an installation without AI Tracing has no server to send
+    // telemetry to, and is not the credential of one named here.
+    if let Some(control_plane) = login.without_tracing() {
+        return Err(crate::credentials::no_tracing_message(control_plane));
+    }
+    let (resolved, credential) = (login.server_url, login.credential);
     if credential.is_none() {
         return Err(not_logged_in(flag.or(resolved.as_deref())));
     }
@@ -695,6 +700,30 @@ pub async fn otel_headers(cwd: &Path, server_url: Option<&str>) -> Result<String
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Telemetry goes to a tracing server with the login's credential: a
+    /// login without one is not sent to whatever `--server-url` names.
+    #[test]
+    fn a_login_without_tracing_has_no_telemetry_server_even_when_one_is_named() {
+        let _env_lock = crate::test_helpers::lock_env_mutation_sync();
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = crate::test_helpers::EnvVarGuard::new();
+        guard.set("XDG_CONFIG_HOME", dir.path());
+        guard.remove("TRACEVAULT_API_KEY");
+        guard.remove("TRACEVAULT_SERVER_URL");
+        let creds_dir = dir.path().join("visdom");
+        std::fs::create_dir_all(&creds_dir).unwrap();
+        std::fs::write(
+            creds_dir.join("credentials.json"),
+            r#"{"control_plane_url":"https://cp.example.com","email":"","auth":{"issuer":"i","client_id":"c","refresh_token":"rt","access_token":"at","access_expires_at":9999999999}}"#,
+        )
+        .unwrap();
+        let project = tempfile::tempdir().unwrap();
+        for flag in [Some("https://other.example.com"), None] {
+            let err = telemetry_server_url(project.path(), flag).unwrap_err();
+            assert!(err.contains("no AI Tracing"), "{flag:?}: {err}");
+        }
+    }
 
     const SERVER: &str = "https://tv.example.com";
 

@@ -626,7 +626,15 @@ fn pick_server_url(
 pub fn resolve_server_url(project_root: &Path) -> Option<String> {
     let config_server_url =
         crate::config::TracevaultConfig::load(project_root).and_then(|c| c.server_url);
-    pick_server_url(Credentials::load().as_ref(), config_server_url)
+    let creds = Credentials::load();
+    // A login without a tracing server says the installation has none: a
+    // repo's pin is some other installation's, as in `resolve_credentials`.
+    let without_tracing = std::env::var("TRACEVAULT_API_KEY").is_err()
+        && creds
+            .as_ref()
+            .is_some_and(|c| c.server_url.is_none() && c.credential().is_some());
+    let config_server_url = config_server_url.filter(|_| !without_tracing);
+    pick_server_url(creds.as_ref(), config_server_url)
 }
 
 /// [`resolve_credentials`] without the config-conflict warning.
@@ -1982,6 +1990,27 @@ mod tests {
         let resolved = resolve_login_quiet(project.path()).unwrap();
         assert_eq!(resolved.control_plane_url, None);
         assert_eq!(resolved.without_tracing(), None);
+    }
+
+    /// Where tracing is, for a login without tracing, is nowhere: a repo's pin
+    /// is not offered as this installation's tracing server.
+    #[test]
+    fn a_repo_pin_is_not_the_tracing_server_of_a_login_without_tracing() {
+        let (_dir, _lock, mut guard) = with_credentials_file(CP_ONLY_FILE);
+        guard.remove("TRACEVAULT_SERVER_URL");
+        guard.remove("TRACEVAULT_API_KEY");
+        let project = tempfile::tempdir().unwrap();
+        write_project_config(
+            project.path(),
+            "server_url = \"https://pinned.example.com\"\n",
+        );
+        assert_eq!(resolve_server_url(project.path()), None);
+        // Not logged in at all, the pin is what there is.
+        fs::remove_file(Credentials::path().unwrap()).unwrap();
+        assert_eq!(
+            resolve_server_url(project.path()).as_deref(),
+            Some("https://pinned.example.com")
+        );
     }
 
     /// The login's Control Plane is the suite's entry point only while the

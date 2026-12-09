@@ -178,6 +178,14 @@ pub async fn init_in_directory(
         crate::credentials::resolve_credentials_quiet(project_root)
             .map_err(|e| io::Error::other(e.to_string()))?;
     let effective_url = server_url.map(String::from).or(resolved_url.clone());
+    // A login that names no tracing server (an installation without AI
+    // Tracing) is not the credential of whatever `--server-url` names: the
+    // repository would be registered there with it.
+    if resolved_url.is_none() && resolved_credential.is_some() {
+        if let Some(msg) = credential_url_mismatch(None, server_url) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
+        }
+    }
     if resolved_credential.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -3785,6 +3793,43 @@ mod tests {
             .expect("the login's token must not go to another server");
         assert!(msg.contains("https://cp.example.com"), "{msg}");
         assert!(credential_url_mismatch(None, None).is_none());
+    }
+
+    /// The ordinary `init` registers the repository at `--server-url`: a
+    /// login without a tracing server is refused before anything is asked of
+    /// that server or written here.
+    #[tokio::test]
+    async fn init_does_not_take_a_login_without_tracing_to_an_explicit_server() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let tmp = tempfile::tempdir().unwrap();
+        crate::test_helpers::init_git_repo(tmp.path());
+        let (base, rx) = crate::test_helpers::spawn_seq(vec![http_response("200 OK", "[]")]);
+        let mut guard = crate::test_helpers::EnvVarGuard::new();
+        guard.set("XDG_CONFIG_HOME", tmp.path());
+        guard.remove("TRACEVAULT_API_KEY");
+        guard.remove("TRACEVAULT_SERVER_URL");
+        let creds_dir = tmp.path().join("visdom");
+        fs::create_dir_all(&creds_dir).unwrap();
+        fs::write(
+            creds_dir.join("credentials.json"),
+            r#"{"control_plane_url":"https://cp.example.com","email":"","auth":{"issuer":"i","client_id":"c","refresh_token":"rt","access_token":"at","access_expires_at":9999999999}}"#,
+        )
+        .unwrap();
+
+        let err = init_in_directory(
+            tmp.path(),
+            Some(&base),
+            None,
+            true,
+            None,
+            crate::agent::Agent::Codex,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.to_string().contains("no AI Tracing"), "{err}");
+        assert!(rx.try_recv().is_err(), "the server was asked something");
+        assert!(!tmp.path().join(".codex/hooks.json").exists());
     }
 
     /// `init --global` migrates the current directory's legacy
