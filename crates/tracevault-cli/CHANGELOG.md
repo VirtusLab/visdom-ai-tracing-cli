@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.15](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.14...v0.29.15) - 2026-12-09
+
+### Added
+
+- *(login)* log in to the suite's Control Plane (VIS-1499)
+
+### Fixed
+
+- *(login)* no tracing token or setup without a tracing server
+- *(login)* close the remaining paths for a login without tracing
+- *(login)* keep a login without tracing away from other servers
+
 ## [0.29.14](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.13...v0.29.14) - 2026-12-07
 
 ### Fixed
