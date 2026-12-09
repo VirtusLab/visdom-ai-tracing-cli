@@ -1652,6 +1652,46 @@ mod git_diff_tests {
         assert_eq!(claim.pushed_refs.map(|r| r.len()), Some(2));
     }
 
+    // Two refs in one push: the list is the union of both diffs, each path
+    // once, and both ranges are reported.
+    #[test]
+    fn a_multi_ref_push_claims_the_deduplicated_union() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let base = commit_file(tmp.path(), "a.txt", "a");
+        let shared = commit_file(tmp.path(), "shared.txt", "s");
+        let first = commit_file(tmp.path(), "one.txt", "1");
+        let ok = Command::new("git")
+            .args(["-C", &tmp.path().to_string_lossy()])
+            .args(["checkout", "-q", "-b", "second", &shared])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let second = commit_file(tmp.path(), "two.txt", "2");
+
+        let refs = [
+            push_ref(&base, &first),
+            PushRef {
+                remote_ref: "refs/heads/second".to_string(),
+                local_sha: second,
+                remote_sha: base,
+            },
+        ];
+        let claim = claim_for_refs(tmp.path(), &refs);
+
+        let mut paths = claim.changed_paths.expect("both ranges diff");
+        paths.sort();
+        assert_eq!(paths, vec!["one.txt", "shared.txt", "two.txt"]);
+        let remote_refs: Vec<String> = claim
+            .pushed_refs
+            .unwrap()
+            .into_iter()
+            .map(|r| r.remote_ref)
+            .collect();
+        assert_eq!(remote_refs, vec!["refs/heads/feature", "refs/heads/second"]);
+    }
+
     // A local `diff.relative` must not turn the list into paths relative to
     // the directory the hook happened to run in.
     #[test]
