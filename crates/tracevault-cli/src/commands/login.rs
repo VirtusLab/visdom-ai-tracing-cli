@@ -144,6 +144,15 @@ where
         Err(e) => return Err(e.into()),
     };
 
+    // The address may be the suite's Control Plane instead of a tracing
+    // server. It then says where the tracing server is, if the suite has one.
+    let control_plane_url = config.control_plane.then_some(server_url);
+    let tracing_url: Option<String> = if config.control_plane {
+        config.tracing_url.clone()
+    } else {
+        Some(server_url.to_string())
+    };
+
     // 2. Where are the realm's endpoints?
     let discovery = oidc::discover(&http, &config.issuer).await?;
 
@@ -214,12 +223,45 @@ where
     // so the login is real: a failure (or a 403) while asking the server who
     // we are must not throw the credential away. `email` is filled in below
     // once the server tells us.
-    let mut creds = Credentials::keycloak(server_url, String::new(), session.clone());
+    let mut creds = Credentials::keycloak(
+        tracing_url.as_deref(),
+        control_plane_url,
+        String::new(),
+        session.clone(),
+    );
     creds.save()?;
+
+    // A suite without AI Tracing: Control Plane is who there is to ask.
+    let Some(tracing_url) = tracing_url else {
+        match control_plane_email(&http, server_url, &access_token).await {
+            Ok(email) => {
+                creds.email = email.clone();
+                creds.save()?;
+                println!();
+                println!("Logged in as {email}");
+            }
+            Err(e) => {
+                println!();
+                eprintln!("Warning: could not confirm your identity with Control Plane: {e}");
+            }
+        }
+        println!("Credentials saved to {}", Credentials::path_for_display());
+        println!(
+            "This Visdom installation has no AI Tracing: tracing commands are not \
+             available with this login."
+        );
+        return Ok(());
+    };
+    // What a Control Plane says it expects is not what the tracing server does.
+    let expected_audience = if config.control_plane {
+        None
+    } else {
+        config.audience.clone()
+    };
 
     // 6. Confirm with Visdom who this token resolves to. This is also
     // where a missing `tracevault` grant surfaces.
-    let client = ApiClient::with_credential(server_url, Some(Credential::Keycloak(session)));
+    let client = ApiClient::with_credential(&tracing_url, Some(Credential::Keycloak(session)));
     match client.get_me().await {
         Ok(me) => {
             creds.email = me.email.clone();
@@ -255,7 +297,7 @@ where
             // all. Only mentioned when the token provably lacks the audience
             // the server advertises — a wrong guess here would send an admin
             // looking at the wrong setting, so "cannot tell" stays silent.
-            if let Some(expected) = &config.audience {
+            if let Some(expected) = &expected_audience {
                 if let Some(found) = oidc::unverified_audiences(&access_token) {
                     if !found.iter().any(|a| a == expected) {
                         eprintln!();
@@ -289,6 +331,34 @@ where
             Ok(())
         }
     }
+}
+
+/// Who Control Plane says the token is: the `email` of its `/api/v1/me`.
+/// Asked directly, not through [`ApiClient`], which speaks to a tracing server.
+async fn control_plane_email(
+    http: &reqwest::Client,
+    control_plane_url: &str,
+    access_token: &str,
+) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Me {
+        email: String,
+    }
+    let url = format!("{}/api/v1/me", control_plane_url.trim_end_matches('/'));
+    let response = http
+        .get(&url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    let me: Me = response
+        .json()
+        .await
+        .map_err(|e| format!("unreadable answer ({e})"))?;
+    Ok(me.email)
 }
 
 #[cfg(test)]
@@ -365,6 +435,119 @@ mod tests {
         assert_eq!(auth.refresh_token, "the-rt");
         assert_eq!(auth.access_token, "the-at");
         assert_eq!(auth.client_id, "tracing-cli");
+    }
+
+    /// What a Control Plane answers `public-config` with; `tracing` is the
+    /// `"tracing_url":"…",` member, or empty for a suite without AI Tracing.
+    fn control_plane_config(base: &str, tracing: &str) -> String {
+        http_json(
+            "200 OK",
+            &format!(
+                r#"{{"service":"control-plane","oidc_enabled":true,"issuer":"{base}","audience":"control-plane",{tracing}"visdom_cli_client_id":"visdom-cli","control_plane_url":"{base}"}}"#
+            ),
+        )
+    }
+
+    /// A login given a Control Plane: `first` replaces the tracing server's
+    /// public-config, and `last` answers the identity question. Returns the
+    /// result, the saved login, the fake server's address and what it was asked.
+    async fn run_control_plane_login(
+        tracing: fn(&str) -> String,
+        last: String,
+    ) -> (Result<(), String>, Option<Credentials>, String, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut _guard = crate::test_helpers::EnvVarGuard::new();
+        _guard.set("XDG_CONFIG_HOME", dir.path());
+        let (base, rx) = spawn_seq_with(|base| {
+            let mut responses = login_responses(base, last);
+            responses[0] = control_plane_config(base, &tracing(base));
+            responses
+        });
+        let result = super::login_with(&base, true, |_| std::future::ready(()))
+            .await
+            .map_err(|e| e.to_string());
+        let requests = rx.try_iter().collect();
+        (result, Credentials::load(), base, requests)
+    }
+
+    /// Given a Control Plane, the login keeps both addresses: the Control
+    /// Plane it was given and the tracing server that one named, which is
+    /// where the identity is asked.
+    #[tokio::test]
+    async fn a_login_given_a_control_plane_keeps_it_and_the_tracing_server_it_names() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        // The same fake server under another name, so the two addresses differ.
+        let tracing = |base: &str| {
+            format!(
+                r#""tracing_url":"{}/","#,
+                base.replace("127.0.0.1", "localhost")
+            )
+        };
+        let (result, saved, base, requests) = run_control_plane_login(
+            tracing,
+            http_json(
+                "200 OK",
+                r#"{"user_id":"11111111-1111-4111-8111-111111111111","email":"alice@example.com","name":"Alice"}"#,
+            ),
+        )
+        .await;
+
+        result.expect("a complete flow must succeed");
+        let saved = saved.expect("credentials must be on disk");
+        assert_eq!(saved.control_plane_url.as_deref(), Some(base.as_str()));
+        assert_eq!(
+            saved.server_url,
+            Some(base.replace("127.0.0.1", "localhost"))
+        );
+        assert_eq!(saved.email, "alice@example.com");
+        assert_eq!(saved.auth.unwrap().client_id, "visdom-cli");
+        let me = requests.last().expect("the identity was asked");
+        assert!(me.contains("GET /api/v1/auth/me"), "{me}");
+    }
+
+    /// A suite without AI Tracing: the login works, names no tracing server,
+    /// and asks Control Plane who this is.
+    #[tokio::test]
+    async fn a_login_to_a_suite_without_tracing_works_and_names_no_tracing_server() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let (result, saved, base, requests) = run_control_plane_login(
+            |_| String::new(),
+            http_json(
+                "200 OK",
+                r#"{"subject":"s","email":"alice@example.com","displayName":"Alice","roles":[]}"#,
+            ),
+        )
+        .await;
+
+        result.expect("a suite without AI Tracing is logged in to all the same");
+        let saved = saved.expect("credentials must be on disk");
+        assert_eq!(saved.server_url, None);
+        assert_eq!(saved.control_plane_url.as_deref(), Some(base.as_str()));
+        assert_eq!(saved.email, "alice@example.com");
+        let auth = saved.auth.expect("the session must be saved");
+        assert_eq!(auth.refresh_token, "the-rt");
+        let me = requests.last().expect("the identity was asked");
+        assert!(me.contains("GET /api/v1/me"), "{me}");
+        assert!(
+            me.contains("Bearer the-at") || me.contains("bearer the-at"),
+            "{me}"
+        );
+    }
+
+    /// Control Plane not saying who this is does not undo the login.
+    #[tokio::test]
+    async fn a_login_without_tracing_survives_control_plane_not_identifying_it() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let (result, saved, _base, _requests) = run_control_plane_login(
+            |_| String::new(),
+            http_json("500 Internal Server Error", r#"{"error":"down"}"#),
+        )
+        .await;
+
+        result.expect("the credential is good; not knowing the email is a warning");
+        let saved = saved.expect("credentials must be on disk");
+        assert!(saved.auth.is_some());
+        assert_eq!(saved.email, "");
     }
 
     /// The central invariant, and the state every new Keycloak account starts

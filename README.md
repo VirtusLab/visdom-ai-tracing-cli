@@ -823,8 +823,19 @@ a smart TV. The CLI asks the server which realm it trusts
 touches Visdom.
 
 ```sh
-visdom login --server-url https://your-tracevault-server.example.com
+visdom login --server-url https://your-control-plane.example.com
 ```
+
+`<URL>` is your installation's **Control Plane**. It tells the CLI where the rest of the suite
+is — AI Tracing included — so one address is all you need to know. The address of the tracing
+server itself still works, as it always did, and a login made that way keeps working without
+being repeated. (A Control Plane too old to answer the question says so; give the tracing
+server's address then.)
+
+An installation need not have AI Tracing. Logging in to its Control Plane still works, and so
+does everything that only needs the login (`visdom auth token`, `visdom endpoints`, the
+gateway); the tracing commands say that there is no AI Tracing instead of asking you to log in
+again, and the agent hooks stay silent. If AI Tracing is added later, log in again.
 
 It prints a verification URL and a one-time code, tries to open your browser, and waits while
 you approve. It skips the browser with `--no-browser`, or when `VISDOM_NO_BROWSER` or `CI`
@@ -871,7 +882,7 @@ second time:
 ```sh
 curl -H "Authorization: Bearer $(visdom auth token)" "$SERVER/api/v1/…"
 visdom auth token --json
-# {"token":"…","expires_at":1796140000,"server_url":"https://…","kind":"session"}
+# {"token":"…","expires_at":1796140000,"server_url":"https://…","tracing_url":"https://…","kind":"session"}
 ```
 
 It prints the token the CLI itself would use in the current directory — the same sources in the
@@ -883,7 +894,10 @@ the reason on stderr and exits 1 with stdout empty.
 |---|---|
 | `token` | The value for an `Authorization: Bearer` header |
 | `expires_at` | Unix seconds at which the token stops working; `null` when it does not expire |
-| `server_url` | The Visdom server the token is for. Send it nowhere else. |
+| `server_url` | The address the login was given: the Control Plane, or the tracing server for a login made with its address (and for an API key). `GET <server_url>/api/v1/auth/public-config` answers without a token, from either, with where the suite is. |
+| `tracing_url` | The AI Tracing server; `null` when the installation has none. Equal to `server_url` for a login made with the tracing server's address. |
+
+Send the token to this installation's services and nowhere else.
 | `kind` | `session` (a short-lived access token from `visdom login`) or `api_key` (a `tvk_` key, handed out as is) |
 
 A session token lives for minutes. Do not store it: run the command again shortly before
@@ -915,12 +929,12 @@ visdom endpoints --json
 These are the addresses every other command uses, found the same way: the tracing server is the
 one you logged in to (or `VISDOM_SERVER_URL`); the others come from the environment
 (`VISDOM_CONTROL_PLANE_URL`, `VISDOM_GATEWAY_URL`, `VISDOM_BAZAAR_URL`), then the user config
-(`control_plane_url`, `url` under `[gateway]`, `bazaar_url`), then what the tracing server
-publishes. `ai-gateway` is the gateway's console; the address LLM calls go to is the console's to
+(`control_plane_url`, `url` under `[gateway]`, `bazaar_url`), then what the suite
+publishes (the Control Plane you logged in to, or the tracing server for a login made with its address). `ai-gateway` is the gateway's console; the address LLM calls go to is the console's to
 give, per project (see `visdom env`).
 
-An endpoint nobody knows is left out of the text and `null` in the object. When the tracing
-server cannot be asked, the others are what it said last time, with the reason on stderr. When
+An endpoint nobody knows is left out of the text and `null` in the object. When the suite
+cannot be asked, the others are what it said last time, with the reason on stderr. When
 no endpoint is known at all (not logged in, nothing set) it exits 1 with stdout empty.
 
 ### Project attribution — `VISDOM_PROJECT` and `VISDOM_PROJECT_ATTRIBUTION`
@@ -1367,7 +1381,8 @@ the binary you have installed.
 ### Setup
 
 **`visdom login --server-url <URL> [--no-browser]`** — sign in through Keycloak; see
-[`visdom login`](#visdom-login--sign-in-humans). `--server-url` is required.
+[`visdom login`](#visdom-login--sign-in-humans). `--server-url` is required: the Control
+Plane's address, or the tracing server's.
 
 | Flag | Meaning |
 |---|---|
@@ -1423,7 +1438,7 @@ program; see [`visdom auth token`](#visdom-auth-token--the-login-for-another-pro
 
 | Flag | Meaning |
 |---|---|
-| `--json` | Print `{"token", "expires_at", "server_url", "kind"}` instead of the bare token |
+| `--json` | Print `{"token", "expires_at", "server_url", "tracing_url", "kind"}` instead of the bare token |
 | `--min-ttl <SECONDS>` | Refresh first when the token is valid for less than this (default `60`) |
 
 **`visdom trace check`** — evaluate the server's policies for the sessions behind the commits
@@ -1608,7 +1623,7 @@ All user-level files live in the Visdom config directory: `~/.config/visdom/` on
 
 | File | Written by | Holds |
 |---|---|---|
-| `credentials.json` | `login` (mode `0600`) | Server URL, access and refresh token. Private to the CLI: other programs use `visdom auth token`. |
+| `credentials.json` | `login` (mode `0600`) | Server URLs, access and refresh token. Private to the CLI: other programs use `visdom auth token`. |
 | `tracing.toml` | `init --global` | User-level tracing settings (the user context layer) |
 | `config.toml` | `visdom init`, by hand | The `visdom` launcher's settings (agent, tracing mode, gateway) |
 | `context.json` | `context … --user` | The user context layer (default location) |

@@ -61,7 +61,17 @@ pub struct PublicConfig {
     /// The bazaar (context) MCP endpoint of this installation, when the server
     /// publishes it. `visdom` uses it to check an agent's MCP registration.
     pub bazaar_mcp_url: Option<String>,
+    /// Whether the answer is a Control Plane's (`"service": "control-plane"`),
+    /// not a tracing server's: the login was given the suite's entry point.
+    pub control_plane: bool,
+    /// Where the suite's AI Tracing is, as a Control Plane tells it; `None`
+    /// from a tracing server (it is the address asked) and for a suite that
+    /// has no AI Tracing. Only ever an http(s) URL, without a trailing `/`.
+    pub tracing_url: Option<String>,
 }
+
+/// `service` in a Control Plane's public config.
+const CONTROL_PLANE_SERVICE: &str = "control-plane";
 
 /// Wire shape of `GET /api/v1/auth/public-config`.
 ///
@@ -80,6 +90,27 @@ struct PublicConfigWire {
     audience: Option<String>,
     #[serde(default)]
     bazaar_mcp_url: Option<String>,
+    /// Who answered: `"control-plane"` from a Control Plane, absent from a
+    /// tracing server.
+    #[serde(default)]
+    service: Option<String>,
+    /// A Control Plane's name for the CLI's Keycloak client. It does not use
+    /// `cli_client_id`, so that a CLI that cannot tell the two servers apart
+    /// stops instead of treating a Control Plane as a tracing server.
+    #[serde(default)]
+    visdom_cli_client_id: Option<String>,
+    #[serde(default)]
+    tracing_url: Option<String>,
+}
+
+/// `url` when it is a plain http(s) URL, without surrounding blanks or a
+/// trailing `/`: what a server says is not trusted to be an address.
+fn published_http_url(url: Option<String>) -> Option<String> {
+    let url = url?;
+    let trimmed = url.trim().trim_end_matches('/');
+    let parsed = url::Url::parse(trimmed).ok()?;
+    (matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some())
+        .then(|| trimmed.to_string())
 }
 
 /// The subset of the realm's OpenID discovery document the CLI uses.
@@ -357,7 +388,16 @@ pub async fn fetch_public_config(
         });
     }
     if !status.is_success() {
-        return Err(OidcError::Transport(format!("GET {url} returned {status}")));
+        // A Control Plane that predates this endpoint answers 401 or 404.
+        let hint = if matches!(status.as_u16(), 401 | 404) {
+            " — if this is a Control Plane, it is too old to be logged in to directly: give \
+             the tracing server's address instead"
+        } else {
+            ""
+        };
+        return Err(OidcError::Transport(format!(
+            "GET {url} returned {status}{hint}"
+        )));
     }
 
     let wire: PublicConfigWire = resp
@@ -374,17 +414,28 @@ pub async fn fetch_public_config(
          server is misconfigured; report this to whoever operates it"
         ))
     };
+    let control_plane = wire.service.as_deref() == Some(CONTROL_PLANE_SERVICE);
+    let (client_id, client_id_field) = if control_plane {
+        (wire.visdom_cli_client_id, "visdom_cli_client_id")
+    } else {
+        (wire.cli_client_id, "cli_client_id")
+    };
     Ok(PublicConfig {
         issuer: wire
             .issuer
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| missing("issuer"))?,
-        cli_client_id: wire
-            .cli_client_id
+        cli_client_id: client_id
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| missing("cli_client_id"))?,
+            .ok_or_else(|| missing(client_id_field))?,
         audience: wire.audience.filter(|s| !s.trim().is_empty()),
         bazaar_mcp_url: wire.bazaar_mcp_url.filter(|s| !s.trim().is_empty()),
+        control_plane,
+        tracing_url: if control_plane {
+            published_http_url(wire.tracing_url)
+        } else {
+            None
+        },
     })
 }
 
@@ -1279,6 +1330,99 @@ mod tests {
         let cfg = fetch_public_config(&client, &base).await.unwrap();
         assert_eq!(cfg.audience, None);
         assert_eq!(cfg.bazaar_mcp_url, None);
+    }
+
+    /// Control Plane answers the same path: it says so with `service`, names
+    /// the CLI's client as `visdom_cli_client_id`, and tells where AI Tracing is.
+    #[tokio::test]
+    async fn public_config_of_a_control_plane_names_the_client_and_tracing() {
+        let (base, _rx) = spawn_seq(vec![http_json(
+            "200 OK",
+            r#"{"service":"control-plane","oidc_enabled":true,"issuer":"https://idp.test/realms/v","audience":"control-plane","visdom_cli_client_id":"visdom-cli","control_plane_url":"https://cp.example.com","tracing_url":"https://tracing.example.com/"}"#,
+        )]);
+        let cfg = fetch_public_config(&reqwest::Client::new(), &base)
+            .await
+            .unwrap();
+        assert!(cfg.control_plane);
+        assert_eq!(cfg.cli_client_id, "visdom-cli");
+        assert_eq!(
+            cfg.tracing_url.as_deref(),
+            Some("https://tracing.example.com")
+        );
+    }
+
+    /// A Control Plane from before it answered this question refuses or does
+    /// not know the path: the way on is the tracing server's address.
+    #[tokio::test]
+    async fn public_config_refused_or_unknown_names_the_tracing_address_as_the_way_on() {
+        for status in ["401 Unauthorized", "404 Not Found"] {
+            let (base, _rx) = spawn_seq(vec![http_json(status, r#"{"error":"x"}"#)]);
+            let err = fetch_public_config(&reqwest::Client::new(), &base)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("tracing server's address"), "{status}: {err}");
+        }
+    }
+
+    /// AI Tracing is an optional part of a suite.
+    #[tokio::test]
+    async fn public_config_of_a_control_plane_without_tracing() {
+        let (base, _rx) = spawn_seq(vec![http_json(
+            "200 OK",
+            r#"{"service":"control-plane","oidc_enabled":true,"issuer":"https://idp.test/realms/v","visdom_cli_client_id":"visdom-cli"}"#,
+        )]);
+        let cfg = fetch_public_config(&reqwest::Client::new(), &base)
+            .await
+            .unwrap();
+        assert!(cfg.control_plane);
+        assert_eq!(cfg.tracing_url, None);
+    }
+
+    /// What a Control Plane says of tracing is not trusted to be an address:
+    /// the access token is sent there.
+    #[tokio::test]
+    async fn public_config_of_a_control_plane_drops_a_tracing_url_that_is_not_http() {
+        for bad in ["file:///etc/passwd", "tracing.example.com", "   "] {
+            let (base, _rx) = spawn_seq(vec![http_json(
+                "200 OK",
+                &format!(
+                    r#"{{"service":"control-plane","oidc_enabled":true,"issuer":"https://idp.test/realms/v","visdom_cli_client_id":"visdom-cli","tracing_url":"{bad}"}}"#
+                ),
+            )]);
+            let cfg = fetch_public_config(&reqwest::Client::new(), &base)
+                .await
+                .unwrap();
+            assert_eq!(cfg.tracing_url, None, "{bad}");
+        }
+    }
+
+    /// A tracing server's answer is not a Control Plane's, whatever else it
+    /// carries: its `tracing_url` (it has none) is never taken.
+    #[tokio::test]
+    async fn public_config_of_a_tracing_server_is_not_a_control_plane() {
+        let (base, _rx) = spawn_seq(vec![http_json(
+            "200 OK",
+            r#"{"oidc_enabled":true,"issuer":"https://idp.test/realms/v","cli_client_id":"tracing-cli","tracing_url":"https://elsewhere.example.com"}"#,
+        )]);
+        let cfg = fetch_public_config(&reqwest::Client::new(), &base)
+            .await
+            .unwrap();
+        assert!(!cfg.control_plane);
+        assert_eq!(cfg.tracing_url, None);
+        assert_eq!(cfg.cli_client_id, "tracing-cli");
+    }
+
+    #[tokio::test]
+    async fn public_config_of_a_control_plane_without_its_client_id_is_a_named_error() {
+        let (base, _rx) = spawn_seq(vec![http_json(
+            "200 OK",
+            r#"{"service":"control-plane","oidc_enabled":true,"issuer":"https://idp.test/realms/v","cli_client_id":"tracing-cli"}"#,
+        )]);
+        let err = fetch_public_config(&reqwest::Client::new(), &base)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("visdom_cli_client_id"), "{err}");
     }
 
     #[tokio::test]

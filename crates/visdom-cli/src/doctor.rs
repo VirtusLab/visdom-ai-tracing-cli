@@ -250,29 +250,39 @@ impl Session {
             .as_deref()
             .map(|dir| tracevault_cli::paths::resolve_project_root(dir).root);
         let credential_root = tracing_root.as_deref().unwrap_or(&env.cwd);
+        let mut login_control_plane = None;
         let (server_url, credential, session) =
-            match tracevault_cli::credentials::resolve_credentials_quiet(credential_root) {
-                Ok((url, Some(credential))) => {
-                    let session = match credential {
-                        Credential::Keycloak(_) => Some(credential),
-                        Credential::ApiKey(_) => None,
-                    };
-                    (url, CredentialState::Present, session)
+            match tracevault_cli::credentials::resolve_login_quiet(credential_root) {
+                Ok(login) => {
+                    // The credential and the Control Plane it is for, from one
+                    // reading of the file: the token goes to that suite only.
+                    login_control_plane = login.control_plane_url;
+                    match login.credential {
+                        Some(credential) => {
+                            let session = match credential {
+                                Credential::Keycloak(_) => Some(credential),
+                                Credential::ApiKey(_) => None,
+                            };
+                            (login.server_url, CredentialState::Present, session)
+                        }
+                        None => (login.server_url, missing_or_unreadable(), None),
+                    }
                 }
-                Ok((url, None)) => (url, missing_or_unreadable(), None),
                 Err(e) => (None, CredentialState::Unusable(e.to_string()), None),
             };
 
         let http = http_client();
-        // One question to the tracing server tells where everything else is.
-        let published = match &server_url {
+        // One question tells where everything else is: to the Control Plane
+        // the login was given, or to the tracing server when it was given that.
+        let suite_url = login_control_plane.clone().or_else(|| server_url.clone());
+        let published = match &suite_url {
             Some(url) => runtime.block_on(suite::fetch_suite_map(&http, url)),
             None => Ok(SuiteMap::default()),
         };
         let bazaar_url = bazaar::resolve_bazaar_url(env.bazaar_url.clone(), &user, &published);
         // While that server is away, the rest of the suite is where it last
         // said: a policy that requires the gateway must not lapse with it.
-        let suite_map = match &server_url {
+        let suite_map = match &suite_url {
             Some(url) => suite::suite_map_or_remembered(
                 &published,
                 url,
@@ -283,7 +293,7 @@ impl Session {
 
         // The developer's own token opens the suite's other products. Only a
         // Keycloak login has one; an API key is never sent anywhere else.
-        let token = match (&server_url, session) {
+        let token = match (&suite_url, session) {
             (Some(url), Some(session)) => runtime
                 .block_on(
                     tracevault_cli::api_client::ApiClient::with_credential(url, Some(session))
@@ -296,7 +306,10 @@ impl Session {
         let control_plane_url = first_set([
             env.control_plane_url.clone(),
             user.control_plane_url.clone(),
-            suite_map.control_plane_url.clone(),
+            suite_map
+                .control_plane_url
+                .clone()
+                .or(login_control_plane.clone()),
         ]);
         let policy = runtime.block_on(suite::resolve_policy(
             &http,
@@ -316,7 +329,11 @@ impl Session {
             (user.gateway.url.clone(), in_user("url under [gateway]")),
             (
                 suite_map.ai_gateway_url.clone(),
-                "published by the tracing server".to_string(),
+                if login_control_plane.is_some() {
+                    "published by Control Plane".to_string()
+                } else {
+                    "published by the tracing server".to_string()
+                },
             ),
         ]);
         let (project, project_source) = first_from([
@@ -367,6 +384,9 @@ impl Session {
                 home: env.home.clone(),
                 codex_home: env.codex_home.clone(),
                 agent,
+                without_tracing: login_control_plane
+                    .clone()
+                    .filter(|_| server_url.is_none() && credential == CredentialState::Present),
                 server_url,
                 credential,
             },
@@ -644,10 +664,12 @@ pub fn hook_instructions(env: &Environment) -> Option<String> {
         .as_deref()
         .map(|dir| tracevault_cli::paths::resolve_project_root(dir).root);
     let credential_root = primary.as_deref().unwrap_or(&env.cwd);
-    let (server_url, credential) =
-        tracevault_cli::credentials::resolve_credentials_quiet(credential_root).ok()?;
-    // Where the tracing server last said the rest of the suite is.
-    let remembered = server_url
+    let login = tracevault_cli::credentials::resolve_login_quiet(credential_root).ok()?;
+    let (server_url, credential) = (login.server_url, login.credential);
+    // Where the suite last said its parts are.
+    let remembered = login
+        .control_plane_url
+        .or_else(|| server_url.clone())
         .as_deref()
         .and_then(|url| {
             suite::load_cached_suite(&suite::suite_cache_path_in(&env.config_root), url)

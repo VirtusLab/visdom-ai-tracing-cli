@@ -529,7 +529,7 @@ impl ApiClient {
         //
         // ... and only from a file that is still this server's (see above).
         if let Some(disk) = Credentials::load()
-            .filter(|c| crate::credentials::same_server(&c.server_url, &self.base_url))
+            .filter(|c| c.is_for(&self.base_url))
             .and_then(|c| c.auth)
         {
             let disk_is_newer = disk.access_expires_at > session.access_expires_at;
@@ -1035,9 +1035,11 @@ fn version_skew_404_error(what: &str) -> Box<dyn std::error::Error> {
 /// resolve-then-construct shape has exactly one implementation.
 pub fn resolve_client(project_root: &Path) -> Result<ApiClient, Box<dyn Error>> {
     let (server_url, credential) = resolve_credentials(project_root)?;
-    let server_url = server_url.ok_or(crate::program::say(
-        "no server URL configured: set TRACEVAULT_SERVER_URL or run `tracevault login`",
-    ))?;
+    let server_url = server_url.ok_or_else(|| {
+        crate::credentials::no_server_message(
+            "no server URL configured: set TRACEVAULT_SERVER_URL or run `tracevault login`",
+        )
+    })?;
     Ok(ApiClient::with_credential(&server_url, credential))
 }
 

@@ -385,7 +385,8 @@ async fn drain_queue(
 
 pub async fn run_flush(project_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let (server_url, credential) = resolve_credentials(project_root)?;
-    let server_url = server_url.ok_or("server_url not configured")?;
+    let server_url = server_url
+        .ok_or_else(|| crate::credentials::no_server_message("server_url not configured"))?;
     let client = ApiClient::with_credential(&server_url, credential);
 
     // Lenient config load: used only to attribute the legacy `pending.jsonl`

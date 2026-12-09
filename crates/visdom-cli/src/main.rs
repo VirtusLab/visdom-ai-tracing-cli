@@ -103,10 +103,19 @@ fn main() {
                 InitScope::Machine => args.global = true,
                 InitScope::Workspace => init_workspace_args(&mut args),
             }
-            // Exits on failure.
-            runtime.block_on(run(Command::Init(args)));
-            if let Some(machine) = also_machine {
-                runtime.block_on(run(Command::Init(machine)));
+            // An installation without AI Tracing has no tracing to set up;
+            // the rest of the setup is the same.
+            if let Some(control_plane) = tracevault_cli::credentials::login_without_tracing() {
+                eprintln!(
+                    "visdom: {control_plane} has no AI Tracing: tracing is not set up; \
+                     setting up the rest."
+                );
+            } else {
+                // Exits on failure.
+                runtime.block_on(run(Command::Init(args)));
+                if let Some(machine) = also_machine {
+                    runtime.block_on(run(Command::Init(machine)));
+                }
             }
             if launched {
                 init_bazaar(&runtime, agent, cli.billing, scope.scope);
@@ -882,7 +891,7 @@ fn init_login(runtime: &tokio::runtime::Runtime, args: &InitArgs, billing: Optio
     let known = args.server_url.clone().or(session.ctx.server_url);
     let Some(server_url) = known.or_else(|| {
         eprintln!("You are not logged in to Visdom.");
-        interactive::ask_url("Tracing server URL:")
+        interactive::ask_url("Visdom URL (your Control Plane, or the tracing server):")
     }) else {
         // Nothing given: `init` says what is needed.
         return;

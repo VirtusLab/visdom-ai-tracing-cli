@@ -242,8 +242,8 @@ pub enum AuthCmd {
     /// `expires_at` instead of storing it. An API-key credential is printed
     /// as is and does not expire.
     Token {
-        /// Print a JSON object (token, expires_at, server_url, kind) instead
-        /// of the bare token.
+        /// Print a JSON object (token, expires_at, server_url, tracing_url,
+        /// kind) instead of the bare token.
         #[arg(long)]
         json: bool,
         /// Refresh the token first when it is valid for less than this many
@@ -256,7 +256,8 @@ pub enum AuthCmd {
 
 #[derive(clap::Args)]
 pub struct LoginArgs {
-    /// Visdom server URL
+    /// Your Visdom installation's Control Plane URL (the tracing server's
+    /// URL also works)
     #[arg(long)]
     pub server_url: String,
     /// Do not try to open a browser; just print the URL.

@@ -56,7 +56,7 @@ pub async fn verify(
     let server_url =
         match server_url {
             Some(url) => url,
-            None => return Err(crate::program::say(
+            None => return Err(crate::credentials::no_server_message(
                 "No server URL configured. Set TRACEVAULT_SERVER_URL or run 'tracevault login'.",
             )
             .into()),

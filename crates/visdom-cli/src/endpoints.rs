@@ -96,7 +96,11 @@ pub fn find(env: &Environment, runtime: &tokio::runtime::Runtime) -> Result<Foun
     // Only the address: nothing here is sent with the login, so one that is
     // for another server does not stand in the way.
     let tracing_url = tracevault_cli::credentials::resolve_server_url(credential_root);
-    let (suite, warning) = match &tracing_url {
+    // The Control Plane the login was given tells where the rest is; a login
+    // given a tracing server asks that.
+    let login_control_plane = tracevault_cli::credentials::login_control_plane();
+    let suite_url = login_control_plane.clone().or_else(|| tracing_url.clone());
+    let (mut suite, warning) = match &suite_url {
         Some(url) => {
             let published = runtime.block_on(suite::fetch_suite_map(&http_client(), url));
             let map = suite::suite_map_or_remembered(
@@ -111,6 +115,9 @@ pub fn find(env: &Environment, runtime: &tokio::runtime::Runtime) -> Result<Foun
         }
         None => (SuiteMap::default(), None),
     };
+    if suite.control_plane_url.is_none() {
+        suite.control_plane_url = login_control_plane;
+    }
     Ok(Found {
         endpoints: Endpoints::resolve(env, &user, tracing_url, suite),
         warning,

@@ -18,6 +18,17 @@ const COMPONENT: &str = "tracing";
 /// commits to it and check policies before a push; only their capture is
 /// switched off, for the launched agent, by `visdom` itself.
 pub fn check(ctx: &CheckContext) -> Vec<Finding> {
+    if let Some(control_plane) = &ctx.without_tracing {
+        return vec![Finding::new(
+            COMPONENT,
+            "tracing.auth",
+            Severity::Info,
+            format!(
+                "logged in to {control_plane}; this installation has no AI Tracing, so sessions \
+                 are not traced"
+            ),
+        )];
+    }
     let mut findings = vec![auth(ctx)];
     let (Some(project_dir), Some(root)) = (&ctx.workdir.checkout, &ctx.workdir.primary) else {
         findings.push(Finding::new(
@@ -315,6 +326,7 @@ mod tests {
                 mode: crate::mode::TracingMode::Hooks,
                 server_url: Some("https://tv.example.com".to_string()),
                 credential: CredentialState::Present,
+                without_tracing: None,
             }
         }
 
@@ -603,6 +615,27 @@ mod tests {
         assert_eq!(auth.severity, Severity::Error);
         assert!(auth.fix.is_none());
         assert!(auth.message.contains("visdom login --server-url <url>"));
+    }
+
+    /// An installation without AI Tracing has nothing here to set up or mend:
+    /// one line saying so, whatever the repository lacks.
+    #[test]
+    fn an_installation_without_tracing_is_said_once_and_nothing_is_offered() {
+        let fx = Fixture::new();
+        let mut ctx = fx.ctx(Agent::ClaudeCode);
+        ctx.server_url = None;
+        ctx.without_tracing = Some("https://cp.example.com".into());
+        let findings = check(&ctx);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].id, "tracing.auth");
+        assert_eq!(findings[0].severity, Severity::Info);
+        assert!(
+            findings[0].message.contains("no AI Tracing"),
+            "{findings:?}"
+        );
+        assert!(findings[0].message.contains("https://cp.example.com"));
+        assert!(findings[0].fix.is_none());
+        assert!(!working(&ctx));
     }
 
     #[test]
