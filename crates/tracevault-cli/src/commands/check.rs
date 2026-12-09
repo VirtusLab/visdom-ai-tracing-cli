@@ -117,6 +117,9 @@ fn changed_files_for_refs(project_root: &Path, refs: &[PushRef]) -> PushDiff {
                 // `diff.ignoreSubmodules` can hide a changed submodule
                 // pointer. The server's diff shows it, so ours has to.
                 "--ignore-submodules=none",
+                // `diff.relative` limits the output to the current directory
+                // and prints paths relative to it.
+                "--no-relative",
                 &format!("{base}..{}", r.local_sha),
             ])
             .current_dir(project_root)
@@ -229,10 +232,10 @@ fn read_stdin_with_timeout(timeout: std::time::Duration) -> Option<String> {
 pub(crate) struct PushClaim {
     /// Files in the push, or `None` if that cannot be determined.
     pub changed_paths: Option<Vec<String>>,
-    /// The pushed ranges `changed_paths` is the diff of. `None` unless git's
-    /// pre-push stdin supplied them and every one was diffed: the server
-    /// compares the two exactly, so ranges are sent only with the complete
-    /// diff of those very ranges.
+    /// The pushed ranges, as git's pre-push stdin gave them. `None` when the
+    /// check was not run by a pre-push hook. The server recomputes the diff of
+    /// these ranges and compares it with `changed_paths` exactly, so the two
+    /// are only ever sent together when `changed_paths` is that whole diff.
     pub pushed_refs: Option<Vec<PushedRef>>,
 }
 
@@ -242,24 +245,30 @@ pub(crate) struct PushClaim {
 /// including nothing, IS the answer for this push, and an empty diff is sent
 /// as no `changed_paths` at all. The ranges go with it either way, so the
 /// server can see the push changed nothing.
+///
+/// When git could not diff one of the ranges (the remote tip was never fetched
+/// here, say), the files found for the others are NOT sent. A partial list
+/// would prune the paths only the undiffed range changes out of the policy
+/// evaluation, which is a missed violation. With no list the server evaluates
+/// every AI-touched path: it over-blocks an edit reverted before the push, and
+/// never under-blocks.
 fn claim_for_refs(project_root: &Path, refs: &[PushRef]) -> PushClaim {
     let diff = changed_files_for_refs(project_root, refs);
-    let pushed_refs = diff.complete.then(|| {
-        refs.iter()
-            .map(|r| PushedRef {
-                remote_ref: r.remote_ref.clone(),
-                remote_sha: r.remote_sha.clone(),
-                local_sha: r.local_sha.clone(),
-            })
-            .collect()
-    });
     PushClaim {
-        changed_paths: if diff.files.is_empty() {
-            None
-        } else {
+        changed_paths: if diff.complete && !diff.files.is_empty() {
             Some(diff.files)
+        } else {
+            None
         },
-        pushed_refs,
+        pushed_refs: Some(
+            refs.iter()
+                .map(|r| PushedRef {
+                    remote_ref: r.remote_ref.clone(),
+                    remote_sha: r.remote_sha.clone(),
+                    local_sha: r.local_sha.clone(),
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -306,6 +315,8 @@ fn resolve_push_claim(project_root: &Path) -> PushClaim {
             "--name-only",
             "-z",
             "--no-renames",
+            "--ignore-submodules=none",
+            "--no-relative",
             "@{upstream}..HEAD",
         ])
         .current_dir(project_root)
@@ -1619,11 +1630,13 @@ mod git_diff_tests {
         assert_eq!(claim.pushed_refs.map(|r| r.len()), Some(1));
     }
 
-    // The server compares the claim with the diff of the ranges exactly. When
-    // git cannot diff one of them here (the remote tip was never fetched), the
-    // list is not that diff, so the ranges are not sent with it.
+    // When git cannot diff one of the ranges here (the remote tip was never
+    // fetched), the files of the other ranges are not the diff of the push.
+    // Sending them would prune whatever only the undiffed range changes out
+    // of the policy evaluation, so no list is sent and the server evaluates
+    // every AI-touched path. The ranges still go.
     #[test]
-    fn a_range_git_cannot_diff_sends_no_ranges() {
+    fn a_range_git_cannot_diff_sends_the_ranges_and_no_partial_list() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
         let sha1 = commit_file(tmp.path(), "a.txt", "a");
@@ -1635,12 +1648,37 @@ mod git_diff_tests {
             &[push_ref(&sha1, &sha2), push_ref(&unknown, &sha2)],
         );
 
+        assert_eq!(claim.changed_paths, None);
+        assert_eq!(claim.pushed_refs.map(|r| r.len()), Some(2));
+    }
+
+    // A local `diff.relative` must not turn the list into paths relative to
+    // the directory the hook happened to run in.
+    #[test]
+    fn paths_are_repo_relative_whatever_diff_relative_says() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let sha1 = commit_file(tmp.path(), "a.txt", "a");
+        std::fs::create_dir_all(tmp.path().join("sub")).unwrap();
+        let sha2 = commit_file(tmp.path(), "sub/b.txt", "b");
+        commit_file(tmp.path(), "c.txt", "c");
+        let sha3 = head_sha(tmp.path());
+        let ok = Command::new("git")
+            .args(["-C", &tmp.path().to_string_lossy()])
+            .args(["config", "diff.relative", "true"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let _ = sha2;
+
+        let mut diff = changed_files_for_refs(&tmp.path().join("sub"), &[push_ref(&sha1, &sha3)]);
+        diff.files.sort();
+
         assert_eq!(
-            claim.changed_paths,
-            Some(vec!["b.txt".to_string()]),
-            "the refs that could be diffed still prune as before"
+            diff.files,
+            vec!["c.txt".to_string(), "sub/b.txt".to_string()]
         );
-        assert_eq!(claim.pushed_refs, None);
     }
 
     // A local `diff.ignoreSubmodules` must not hide a path the server's own
