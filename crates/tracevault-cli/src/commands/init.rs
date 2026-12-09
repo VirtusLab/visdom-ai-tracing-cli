@@ -174,17 +174,24 @@ pub async fn init_in_directory(
     // otherwise register the repo against whichever instance the env var
     // names while holding another instance's session.
     // `io::Error::other` because this function's error type is `io::Error`.
-    let (resolved_url, resolved_credential) =
-        crate::credentials::resolve_credentials_quiet(project_root)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+    let login = crate::credentials::resolve_login_quiet(project_root)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let without_tracing = login.without_tracing().map(str::to_string);
+    let (resolved_url, resolved_credential) = (login.server_url, login.credential);
     let effective_url = server_url.map(String::from).or(resolved_url.clone());
     // A login that names no tracing server (an installation without AI
     // Tracing) is not the credential of whatever `--server-url` names: the
     // repository would be registered there with it.
-    if resolved_url.is_none() && resolved_credential.is_some() {
+    // With no server named there is no tracing to set up at all: hooks
+    // installed here would look installed and record nothing.
+    if let Some(login) = without_tracing {
         if let Some(msg) = credential_url_mismatch(None, server_url) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
         }
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            crate::credentials::no_tracing_message(&login),
+        ));
     }
     if resolved_credential.is_none() {
         return Err(io::Error::new(
@@ -3193,6 +3200,13 @@ mod tests {
 
     #[tokio::test]
     async fn init_in_directory_codex_installs_codex_hooks_and_gitignores() {
+        // No login of the machine's, or of a test running beside this one.
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let config_home = tempfile::tempdir().unwrap();
+        let mut _guard = crate::test_helpers::EnvVarGuard::new();
+        _guard.set("XDG_CONFIG_HOME", config_home.path());
+        _guard.remove("TRACEVAULT_API_KEY");
+        _guard.remove("TRACEVAULT_SERVER_URL");
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         crate::test_helpers::init_git_repo(root);
@@ -3830,6 +3844,22 @@ mod tests {
         assert!(err.to_string().contains("no AI Tracing"), "{err}");
         assert!(rx.try_recv().is_err(), "the server was asked something");
         assert!(!tmp.path().join(".codex/hooks.json").exists());
+
+        // With no server named there is still no tracing to set up: nothing
+        // is written that would look installed and record nothing.
+        let err = init_in_directory(
+            tmp.path(),
+            None,
+            None,
+            true,
+            None,
+            crate::agent::Agent::Codex,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no AI Tracing"), "{err}");
+        assert!(!tmp.path().join(".codex/hooks.json").exists());
+        assert!(!tmp.path().join(".visdom").exists());
     }
 
     /// `init --global` migrates the current directory's legacy

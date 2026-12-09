@@ -669,8 +669,14 @@ pub fn is_off(claude_dir: &Path) -> bool {
 /// server, so a later login elsewhere never sends its token to this endpoint.
 pub async fn otel_headers(cwd: &Path, server_url: Option<&str>) -> Result<String, String> {
     let project_root = crate::paths::resolve_project_root(cwd).root;
-    let (resolved, credential) =
-        crate::credentials::resolve_credentials_quiet(&project_root).map_err(|e| e.to_string())?;
+    let login =
+        crate::credentials::resolve_login_quiet(&project_root).map_err(|e| e.to_string())?;
+    // A login to an installation without AI Tracing is for no tracing server:
+    // not for the one an earlier setup wrote into the helper command either.
+    if let Some(control_plane) = login.without_tracing() {
+        return Err(crate::credentials::no_tracing_message(control_plane));
+    }
+    let (resolved, credential) = (login.server_url, login.credential);
     let Some(credential) = credential else {
         return Err(not_logged_in(server_url.or(resolved.as_deref())));
     };
@@ -722,6 +728,16 @@ pub(crate) mod tests {
         for flag in [Some("https://other.example.com"), None] {
             let err = telemetry_server_url(project.path(), flag).unwrap_err();
             assert!(err.contains("no AI Tracing"), "{flag:?}: {err}");
+        }
+        // The helper command an earlier setup left behind names a server:
+        // this login's token is not issued for it.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for server in [Some("https://old.example.com"), None] {
+            let err = runtime
+                .block_on(otel_headers(project.path(), server))
+                .unwrap_err();
+            assert!(err.contains("no AI Tracing"), "{server:?}: {err}");
+            assert!(!err.contains("Bearer"), "{err}");
         }
     }
 

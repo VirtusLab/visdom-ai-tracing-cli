@@ -159,6 +159,12 @@ async fn run_catch_up(cwd: &Path, session_id: &str, started: std::time::Instant)
 fn run_upgrade_step(cwd: &Path) -> Option<String> {
     use crate::commands::{claude_telemetry, upgrade};
     std::panic::catch_unwind(|| {
+        // An installation without AI Tracing has nothing of tracing's to
+        // upgrade, and a hook does not say so at every session start. It is
+        // left for the session after a login that has a tracing server.
+        if crate::credentials::login_without_tracing().is_some() {
+            return None;
+        }
         let paths = upgrade::Paths::current(cwd)?;
         let env = claude_telemetry::Environment::current(&paths.claude_dir);
         let credentials_root = paths
