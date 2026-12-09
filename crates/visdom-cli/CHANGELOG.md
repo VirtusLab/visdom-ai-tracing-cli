@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.1](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/visdom-v1.8.0...visdom-v1.8.1) - 2026-12-09
+
+### Other
+
+- updated the following local packages: tracevault-cli
+
 ## [1.8.0](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/visdom-v1.7.0...visdom-v1.8.0) - 2026-12-09
 
 ### Added
