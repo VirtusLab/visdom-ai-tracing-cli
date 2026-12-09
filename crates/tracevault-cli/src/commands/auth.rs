@@ -19,8 +19,14 @@ pub struct TokenOutput {
     /// Unix seconds; `None` (JSON `null`) for an API key, which does not
     /// expire.
     pub expires_at: Option<i64>,
-    /// The Visdom server the credential belongs to.
+    /// The Visdom server the credential belongs to: the address the login
+    /// was given. A Control Plane for a login given one, else the tracing
+    /// server. `GET <server_url>/api/v1/auth/public-config` tells where the
+    /// rest of the suite is, whichever of the two it is.
     pub server_url: String,
+    /// The AI Tracing server; `None` (JSON `null`) when the installation has
+    /// none. The same as `server_url` for a login given a tracing server.
+    pub tracing_url: Option<String>,
     /// `"session"` (a Keycloak access token) or `"api_key"`.
     pub kind: &'static str,
 }
@@ -43,6 +49,7 @@ impl fmt::Debug for TokenOutput {
             .field("token", &"<redacted>")
             .field("expires_at", &self.expires_at)
             .field("server_url", &self.server_url)
+            .field("tracing_url", &self.tracing_url)
             .field("kind", &self.kind)
             .finish()
     }
@@ -56,7 +63,7 @@ impl fmt::Debug for TokenOutput {
 /// called it, and a conflict warning there is not theirs to act on.
 pub async fn token(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, String> {
     let project_root = crate::paths::resolve_project_root(cwd).root;
-    let (server_url, credential) =
+    let (tracing_url, credential) =
         resolve_credentials_quiet(&project_root).map_err(|e| e.to_string())?;
     let Some(credential) = credential else {
         return Err(format!(
@@ -65,7 +72,12 @@ pub async fn token(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, String>
     };
     // A token is only useful together with the server it is for, and a
     // caller left to guess could send it somewhere else.
-    let Some(server_url) = server_url else {
+    //
+    // The login's Control Plane counts only when the credential is the login's
+    // own: a key named in the environment is a tracing server's, whatever the
+    // file says.
+    let control_plane_url = crate::credentials::login_control_plane();
+    let Some(server_url) = control_plane_url.or_else(|| tracing_url.clone()) else {
         return Err(format!(
             "No Visdom server URL is configured for this credential: set {ENV}_SERVER_URL or \
              run `{TOP} login`."
@@ -75,7 +87,11 @@ pub async fn token(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, String>
         Credential::ApiKey(_) => "api_key",
         Credential::Keycloak(_) => "session",
     };
-    let issued = ApiClient::with_credential(&server_url, Some(credential))
+    // Refreshing is between this CLI and the identity provider; the address
+    // only says whose login the credentials file must be for the result to be
+    // saved there. Without a tracing server that is the Control Plane.
+    let login_of = tracing_url.as_deref().unwrap_or(&server_url);
+    let issued = ApiClient::with_credential(login_of, Some(credential))
         .token_valid_for(min_ttl_secs)
         .await
         .map_err(|e| e.to_string())?
@@ -84,6 +100,7 @@ pub async fn token(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, String>
         token: issued.token,
         expires_at: issued.expires_at,
         server_url,
+        tracing_url,
         kind,
     })
 }
@@ -160,8 +177,106 @@ mod tests {
             token: token.into(),
             expires_at,
             server_url: "https://example.com".into(),
+            tracing_url: Some("https://example.com".into()),
             kind,
         }
+    }
+
+    fn session_file(addresses: &str, issuer: &str, expires_at: i64) -> String {
+        format!(
+            r#"{{{addresses}"email":"a@b.com","auth":{{"issuer":"{issuer}","client_id":"visdom-cli","refresh_token":"secret-rt","access_token":"secret-at","access_expires_at":{expires_at}}}}}"#
+        )
+    }
+
+    /// A login to a tracing server: it is both the login's server and the
+    /// tracing server, as before there was anything else to log in to.
+    #[tokio::test]
+    async fn a_login_to_a_tracing_server_reports_it_as_both() {
+        let m = machine().await;
+        m.write_session("http://127.0.0.1:9", NEVER);
+
+        let out = token(m.cwd.path(), 60).await.unwrap();
+        assert_eq!(out.server_url, "https://example.com");
+        assert_eq!(out.tracing_url.as_deref(), Some("https://example.com"));
+    }
+
+    /// A login given a Control Plane: that is the login's server, and the
+    /// tracing server is told beside it.
+    #[tokio::test]
+    async fn a_login_given_a_control_plane_reports_it_as_the_server() {
+        let m = machine().await;
+        m.write_credentials(&session_file(
+            r#""server_url":"https://tv.example.com","control_plane_url":"https://cp.example.com","#,
+            "http://127.0.0.1:9",
+            NEVER,
+        ));
+
+        let out = token(m.cwd.path(), 60).await.unwrap();
+        assert_eq!(out.token, "secret-at");
+        assert_eq!(out.server_url, "https://cp.example.com");
+        assert_eq!(out.tracing_url.as_deref(), Some("https://tv.example.com"));
+    }
+
+    /// A suite without AI Tracing still has a login to hand out.
+    #[tokio::test]
+    async fn a_login_without_tracing_is_handed_out_with_a_null_tracing_url() {
+        let m = machine().await;
+        m.write_credentials(&session_file(
+            r#""control_plane_url":"https://cp.example.com","#,
+            "http://127.0.0.1:9",
+            NEVER,
+        ));
+
+        let out = token(m.cwd.path(), 60).await.unwrap();
+        assert_eq!(out.token, "secret-at");
+        assert_eq!(out.kind, "session");
+        assert_eq!(out.server_url, "https://cp.example.com");
+        assert_eq!(out.tracing_url, None);
+        let value: serde_json::Value = serde_json::from_str(&out.render(true)).unwrap();
+        assert!(value["tracing_url"].is_null(), "present and null: {value}");
+    }
+
+    /// ... and its refresh is saved back, though no tracing server names the file.
+    #[tokio::test]
+    async fn an_expired_login_without_tracing_is_refreshed_and_saved() {
+        let m = machine().await;
+        let (issuer, _rx) = idp(
+            "200 OK",
+            r#"{"access_token":"fresh-at","refresh_token":"fresh-rt","expires_in":300}"#,
+        );
+        m.write_credentials(&session_file(
+            r#""control_plane_url":"https://cp.example.com","#,
+            &issuer,
+            1,
+        ));
+
+        let out = token(m.cwd.path(), 60).await.unwrap();
+        assert_eq!(out.token, "fresh-at");
+        let saved = fs::read_to_string(m.credentials_path()).unwrap();
+        assert!(saved.contains("fresh-at"), "refresh was not saved: {saved}");
+        assert!(
+            !saved.contains("server_url"),
+            "no tracing server was invented: {saved}"
+        );
+    }
+
+    /// An API key named in the environment is a tracing server's: the login
+    /// file's Control Plane has nothing to do with it.
+    #[tokio::test]
+    async fn an_env_api_key_ignores_the_saved_logins_control_plane() {
+        let mut m = machine().await;
+        m.write_credentials(&session_file(
+            r#""control_plane_url":"https://cp.example.com","#,
+            "http://127.0.0.1:9",
+            NEVER,
+        ));
+        m.env.set("TRACEVAULT_API_KEY", "tvk_env");
+        m.env.set("TRACEVAULT_SERVER_URL", "https://ci.example.com");
+
+        let out = token(m.cwd.path(), 60).await.unwrap();
+        assert_eq!(out.kind, "api_key");
+        assert_eq!(out.server_url, "https://ci.example.com");
+        assert_eq!(out.tracing_url.as_deref(), Some("https://ci.example.com"));
     }
 
     /// No IdP call: the issuer is unreachable, so one would fail the test.
@@ -291,6 +406,7 @@ mod tests {
                 "token": "at",
                 "expires_at": 42,
                 "server_url": "https://example.com",
+                "tracing_url": "https://example.com",
                 "kind": "session",
             })
         );
@@ -309,6 +425,7 @@ mod tests {
                 "token": "tvk_abc",
                 "expires_at": null,
                 "server_url": "https://example.com",
+                "tracing_url": "https://example.com",
                 "kind": "api_key",
             })
         );

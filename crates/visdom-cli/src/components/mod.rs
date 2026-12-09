@@ -38,4 +38,7 @@ pub struct CheckContext {
     /// The tracing server this project (or the login) points at.
     pub server_url: Option<String>,
     pub credential: CredentialState,
+    /// The Control Plane of a login to an installation that has no AI
+    /// Tracing: there is then no tracing to set up or to mend.
+    pub without_tracing: Option<String>,
 }

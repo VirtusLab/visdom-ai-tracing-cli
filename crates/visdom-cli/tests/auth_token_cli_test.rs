@@ -57,7 +57,7 @@ fn auth_token_json_prints_only_the_object() {
     assert_eq!(
         stdout(&output),
         "{\"token\":\"tvk_ci\",\"expires_at\":null,\"server_url\":\"https://ci.example.com\",\
-         \"kind\":\"api_key\"}\n"
+         \"tracing_url\":\"https://ci.example.com\",\"kind\":\"api_key\"}\n"
     );
 }
 

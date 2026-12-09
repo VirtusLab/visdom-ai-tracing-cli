@@ -128,7 +128,18 @@ impl fmt::Debug for Credential {
 /// in shape to what earlier CLI versions wrote.
 #[derive(Serialize, Deserialize)]
 pub struct Credentials {
-    pub server_url: String,
+    /// The AI Tracing server this login is for: the base of every tracing
+    /// request. `None` (and left out of the file) when the login was given a
+    /// Control Plane whose suite has no AI Tracing; then `control_plane_url`
+    /// is set. Earlier CLIs wrote it always, and read a file without it as
+    /// "not logged in".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    /// The Control Plane the login was given, when it was given one rather
+    /// than a tracing server. Left out of the file otherwise, so a login to
+    /// a tracing server stays in the shape earlier CLIs wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_plane_url: Option<String>,
     /// SECRET. A `tvk_` API key, when this file holds one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
@@ -147,6 +158,7 @@ impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Credentials")
             .field("server_url", &self.server_url)
+            .field("control_plane_url", &self.control_plane_url)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("email", &self.email)
             .field("auth", &self.auth)
@@ -177,16 +189,56 @@ impl Credentials {
     /// the CLI creates an API-key credentials file (a key comes from
     /// `TRACEVAULT_API_KEY` or `config.toml`); such a file is only ever READ,
     /// from one a user or an older CLI version wrote.
-    pub fn keycloak(server_url: &str, email: String, session: KeycloakSession) -> Self {
+    ///
+    /// `server_url` is the tracing server and `control_plane_url` the Control
+    /// Plane the login was given, if it was given one; a login has at least
+    /// one of them.
+    pub fn keycloak(
+        server_url: Option<&str>,
+        control_plane_url: Option<&str>,
+        email: String,
+        session: KeycloakSession,
+    ) -> Self {
+        // An API key is a tracing server's: with no tracing server on either
+        // side there is nothing it could be carried over for.
         let preserved_token = Self::load()
-            .filter(|existing| same_server(&existing.server_url, server_url))
+            .filter(|existing| {
+                matches!(
+                    (existing.server_url.as_deref(), server_url),
+                    (Some(old), Some(new)) if same_server(old, new)
+                )
+            })
             .and_then(|existing| existing.token);
         Self {
-            server_url: server_url.to_string(),
+            server_url: server_url.map(str::to_string),
+            control_plane_url: control_plane_url.map(str::to_string),
             token: preserved_token,
             email,
             auth: Some(session),
         }
+    }
+
+    /// The address the login was given: the Control Plane when it was given
+    /// one, the tracing server otherwise. What `auth token` reports as the
+    /// login's server, and what a new login to the same place is given.
+    pub fn login_url(&self) -> Option<&str> {
+        self.control_plane_url
+            .as_deref()
+            .or(self.server_url.as_deref())
+    }
+
+    /// Whether `url` is one of this login's own addresses (see
+    /// [`same_server`]): its tracing server or its Control Plane. The scope
+    /// of the one credentials file, for a process deciding whether the
+    /// session in it is the one it holds.
+    pub fn is_for(&self, url: &str) -> bool {
+        [
+            self.server_url.as_deref(),
+            self.control_plane_url.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|own| same_server(own, url))
     }
 
     /// Which credential this file carries. A Keycloak session wins over a
@@ -471,12 +523,13 @@ impl Credentials {
         let Some(mut creds) = Self::load() else {
             return Ok(());
         };
-        if !same_server(&creds.server_url, server_url) {
+        if !creds.is_for(server_url) {
             eprintln!(
                 "Warning: not saving the refreshed token — the credentials file is for \
                  '{}', but this session is for '{}'. The refreshed token applies to this \
                  process only; every later command will refresh again.",
-                creds.server_url, server_url
+                creds.login_url().unwrap_or("<no server>"),
+                server_url
             );
             return Ok(());
         }
@@ -562,7 +615,7 @@ fn pick_server_url(
 ) -> Option<String> {
     std::env::var("TRACEVAULT_SERVER_URL")
         .ok()
-        .or_else(|| creds.map(|c| c.server_url.clone()))
+        .or_else(|| creds.and_then(|c| c.server_url.clone()))
         .or(config_server_url)
 }
 
@@ -629,7 +682,7 @@ fn resolve_credentials_inner(
     if warn_on_conflict {
         if let Some((file_url, config_url)) = config_url_conflict(
             config_server_url.as_deref(),
-            creds.as_ref().map(|c| c.server_url.as_str()),
+            creds.as_ref().and_then(|c| c.server_url.as_deref()),
             std::env::var("TRACEVAULT_SERVER_URL").is_ok(),
         ) {
             // Once per process: `repo status` resolves twice in one command
@@ -666,10 +719,22 @@ fn resolve_credentials_inner(
                 // Only reachable when TRACEVAULT_SERVER_URL is set: with it
                 // unset the URL comes from this same file, so the two match by
                 // construction.
-                let file_url = creds.as_ref().map_or("", |c| c.server_url.as_str());
+                //
+                // A login without a tracing server (a suite that has no AI
+                // Tracing) is for no tracing server at all: one named by the
+                // environment or a repo's config does not get its token.
+                let file_url = creds.as_ref().and_then(|c| c.server_url.as_deref());
                 if let Some(target) = server_url.as_deref() {
-                    if !same_server(file_url, target) {
-                        return Err(server_mismatch_error(file_url, target));
+                    match file_url {
+                        Some(file_url) if same_server(file_url, target) => {}
+                        Some(file_url) => return Err(server_mismatch_error(file_url, target)),
+                        None => {
+                            let login = creds.as_ref().and_then(Credentials::login_url);
+                            return Err(no_tracing_mismatch_error(
+                                login.unwrap_or("<no server>"),
+                                target,
+                            ));
+                        }
                     }
                 }
             }
@@ -757,6 +822,66 @@ fn server_mismatch_error(file_url: &str, target: &str) -> Box<dyn std::error::Er
          address (e.g. a port-forward), set {ENV}_API_KEY to a `tvk_` key for it instead."
     )
     .into()
+}
+
+/// [`server_mismatch_error`] for a login that names no tracing server.
+fn no_tracing_mismatch_error(login_url: &str, target: &str) -> Box<dyn std::error::Error> {
+    format!(
+        "refusing to use the saved credentials: the login is to '{login_url}', whose \
+         installation had no AI Tracing when you logged in, but this command is targeting the \
+         tracing server '{target}'. A credential is not sent to a server its login did not name.\n\
+         If the installation has AI Tracing now, run `{TOP} login --server-url {login_url}` \
+         again. Otherwise unset {ENV}_SERVER_URL (or remove `server_url` from the repo's \
+         tracing config), or set {ENV}_API_KEY to a `tvk_` key for '{target}'."
+    )
+    .into()
+}
+
+/// What a tracing command says when there is a login but its installation
+/// has no AI Tracing: not "log in", which would change nothing.
+pub fn no_tracing_message(login_url: &str) -> String {
+    crate::program::say(&format!(
+        "this Visdom installation ({login_url}) has no AI Tracing: you are logged in, but there \
+         is no tracing server for this command. If AI Tracing was added since, run \
+         `tracevault login --server-url {login_url}` again."
+    ))
+}
+
+/// What a command that needs a tracing server says when none resolved:
+/// `otherwise` (its usual "log in" / "set a server URL"), unless there is a
+/// login and its installation has no AI Tracing.
+pub fn no_server_message(otherwise: &str) -> String {
+    match login_without_tracing() {
+        Some(login_url) => no_tracing_message(&login_url),
+        None => crate::program::say(otherwise),
+    }
+}
+
+/// The address of a saved login that names no tracing server, when that is
+/// why there is no server to talk to: no `TRACEVAULT_API_KEY` in force (it
+/// would be the credential, not the file).
+pub fn login_without_tracing() -> Option<String> {
+    let creds = login_in_force()?;
+    if creds.server_url.is_some() {
+        return None;
+    }
+    creds.control_plane_url
+}
+
+/// The Control Plane the saved login was given, while that login is the
+/// credential in force: the suite's entry point, which tells where the rest
+/// of the suite is. `None` for a login given a tracing server.
+pub fn login_control_plane() -> Option<String> {
+    login_in_force()?.control_plane_url
+}
+
+/// The saved login, when it holds a credential and no `TRACEVAULT_API_KEY`
+/// takes its place.
+fn login_in_force() -> Option<Credentials> {
+    if std::env::var("TRACEVAULT_API_KEY").is_ok() {
+        return None;
+    }
+    Credentials::load().filter(|creds| creds.credential().is_some())
 }
 
 #[cfg(test)]
@@ -1207,7 +1332,7 @@ mod tests {
 
         let creds =
             Credentials::load().expect("old credentials.json with org_slug must still parse");
-        assert_eq!(creds.server_url, "https://example.com");
+        assert_eq!(creds.server_url.as_deref(), Some("https://example.com"));
         assert_eq!(creds.token.as_deref(), Some("tok"));
         assert_eq!(creds.email, "a@b.com");
     }
@@ -1330,7 +1455,7 @@ mod tests {
             access_token: "at".into(),
             access_expires_at: 42,
         };
-        Credentials::keycloak("https://example.com", "a@b.com".into(), session)
+        Credentials::keycloak(Some("https://example.com"), None, "a@b.com".into(), session)
             .save()
             .unwrap();
 
@@ -1392,7 +1517,8 @@ mod tests {
         fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
 
         Credentials::keycloak(
-            "https://example.com",
+            Some("https://example.com"),
+            None,
             "a@b.com".into(),
             KeycloakSession {
                 issuer: "i".into(),
@@ -1441,7 +1567,8 @@ mod tests {
         };
         for i in 0..5 {
             Credentials::keycloak(
-                "https://example.com",
+                Some("https://example.com"),
+                None,
                 format!("a{i}@b.com"),
                 session.clone(),
             )
@@ -1511,7 +1638,8 @@ mod tests {
         fs::write(&fresh, "in flight in another process").unwrap();
 
         Credentials::keycloak(
-            "https://example.com",
+            Some("https://example.com"),
+            None,
             "a@b.com".into(),
             KeycloakSession {
                 issuer: "i".into(),
@@ -1577,7 +1705,8 @@ mod tests {
         );
 
         Credentials::keycloak(
-            "https://example.com",
+            Some("https://example.com"),
+            None,
             "new@b.com".into(),
             KeycloakSession {
                 issuer: "i".into(),
@@ -1614,7 +1743,8 @@ mod tests {
         );
 
         Credentials::keycloak(
-            "https://instance-a.example.com",
+            Some("https://instance-a.example.com"),
+            None,
             "a@b.com".into(),
             KeycloakSession {
                 issuer: "i".into(),
@@ -1632,11 +1762,163 @@ mod tests {
             reloaded.token, None,
             "another instance's key must not be moved into this instance's file"
         );
-        assert_eq!(reloaded.server_url, "https://instance-a.example.com");
+        assert_eq!(
+            reloaded.server_url.as_deref(),
+            Some("https://instance-a.example.com")
+        );
     }
 
     /// A refresh must update only the `auth` block — the file's `email`
     /// (used by `tracevault status`) has to survive.
+    const CP_ONLY_FILE: &str = r#"{"control_plane_url":"https://cp.example.com","email":"a@b.com","auth":{"issuer":"i","client_id":"c","refresh_token":"rt","access_token":"at","access_expires_at":9999999999}}"#;
+
+    /// A login to a suite that has no AI Tracing: there is no tracing address
+    /// to keep, and the file says so by leaving it out.
+    #[test]
+    fn a_login_without_tracing_loads_and_keeps_its_shape() {
+        let (_dir, _lock, _guard) = with_credentials_file(CP_ONLY_FILE);
+        let creds = Credentials::load().expect("a file without server_url is a login");
+        assert_eq!(creds.server_url, None);
+        assert_eq!(
+            creds.control_plane_url.as_deref(),
+            Some("https://cp.example.com")
+        );
+        assert_eq!(creds.login_url(), Some("https://cp.example.com"));
+        assert!(creds.credential().is_some());
+
+        creds.save().unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(Credentials::path().unwrap()).unwrap())
+                .unwrap();
+        assert!(written.get("server_url").is_none(), "{written}");
+        assert_eq!(written["control_plane_url"], "https://cp.example.com");
+    }
+
+    /// An earlier CLI's file has neither field's new meaning: it still reads,
+    /// and writing it back adds nothing an earlier CLI would not expect.
+    #[test]
+    fn a_login_from_before_control_plane_logins_is_unchanged() {
+        let (_dir, _lock, _guard) = with_credentials_file(
+            r#"{"server_url":"https://tv.example.com","email":"a@b.com","auth":{"issuer":"i","client_id":"c","refresh_token":"rt","access_token":"at","access_expires_at":1}}"#,
+        );
+        let creds = Credentials::load().unwrap();
+        assert_eq!(creds.server_url.as_deref(), Some("https://tv.example.com"));
+        assert_eq!(creds.control_plane_url, None);
+        assert_eq!(creds.login_url(), Some("https://tv.example.com"));
+        creds.save().unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(Credentials::path().unwrap()).unwrap())
+                .unwrap();
+        assert!(written.get("control_plane_url").is_none(), "{written}");
+    }
+
+    #[test]
+    fn a_login_is_for_either_of_its_own_addresses_and_no_other() {
+        let (_dir, _lock, _guard) = with_credentials_file(
+            r#"{"server_url":"https://tv.example.com","control_plane_url":"https://cp.example.com/","email":"","auth":{"issuer":"i","client_id":"c","refresh_token":"rt","access_token":"at","access_expires_at":1}}"#,
+        );
+        let creds = Credentials::load().unwrap();
+        assert!(creds.is_for("https://tv.example.com/"));
+        assert!(creds.is_for("https://cp.example.com"));
+        assert!(!creds.is_for("https://other.example.com"));
+        assert!(!creds.is_for(""));
+        assert_eq!(creds.login_url(), Some("https://cp.example.com/"));
+    }
+
+    /// Without AI Tracing there is a credential and no tracing server: the
+    /// caller is told both, and decides what to say.
+    #[test]
+    fn a_login_without_tracing_resolves_to_a_credential_and_no_server() {
+        let (_dir, _lock, mut guard) = with_credentials_file(CP_ONLY_FILE);
+        guard.remove("TRACEVAULT_SERVER_URL");
+        guard.remove("TRACEVAULT_API_KEY");
+        let project = tempfile::tempdir().unwrap();
+        let (server_url, credential) = resolve_credentials(project.path()).unwrap();
+        assert_eq!(server_url, None);
+        assert!(matches!(credential, Some(Credential::Keycloak(_))));
+    }
+
+    /// The token of a login that names no tracing server is not sent to one
+    /// named some other way.
+    #[test]
+    fn a_login_without_tracing_is_not_sent_to_a_server_named_in_the_environment() {
+        let (_dir, _lock, mut guard) = with_credentials_file(CP_ONLY_FILE);
+        guard.remove("TRACEVAULT_API_KEY");
+        guard.set("TRACEVAULT_SERVER_URL", "https://tv.example.com");
+        let project = tempfile::tempdir().unwrap();
+        let err = resolve_credentials(project.path()).unwrap_err().to_string();
+        assert!(err.contains("https://cp.example.com"), "{err}");
+        assert!(err.contains("https://tv.example.com"), "{err}");
+        assert!(err.contains("no AI Tracing"), "{err}");
+    }
+
+    /// "No AI Tracing here" is said only when that is the reason: a login,
+    /// naming no tracing server, and no key in the environment overriding it.
+    #[test]
+    fn only_a_login_that_names_no_tracing_server_is_a_login_without_tracing() {
+        let (_dir, _lock, mut guard) = with_credentials_file(CP_ONLY_FILE);
+        guard.remove("TRACEVAULT_API_KEY");
+        assert_eq!(
+            login_without_tracing().as_deref(),
+            Some("https://cp.example.com")
+        );
+        let said = no_server_message("Not logged in. Run `tracevault login`.");
+        assert!(said.contains("no AI Tracing"), "{said}");
+        assert!(said.contains("https://cp.example.com"), "{said}");
+
+        guard.set("TRACEVAULT_API_KEY", "tvk_env");
+        assert_eq!(login_without_tracing(), None);
+        guard.remove("TRACEVAULT_API_KEY");
+
+        fs::write(
+            Credentials::path().unwrap(),
+            r#"{"server_url":"https://tv.example.com","control_plane_url":"https://cp.example.com","email":"","auth":{"issuer":"i","client_id":"c","refresh_token":"rt","access_token":"at","access_expires_at":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(login_without_tracing(), None);
+        assert!(!no_server_message("Not logged in.").contains("no AI Tracing"));
+
+        fs::remove_file(Credentials::path().unwrap()).unwrap();
+        assert_eq!(login_without_tracing(), None);
+    }
+
+    /// The login's Control Plane is the suite's entry point only while the
+    /// login is the credential in force.
+    #[test]
+    fn the_logins_control_plane_counts_only_while_the_login_is_in_force() {
+        let (_dir, _lock, mut guard) = with_credentials_file(CP_ONLY_FILE);
+        guard.remove("TRACEVAULT_API_KEY");
+        assert_eq!(
+            login_control_plane().as_deref(),
+            Some("https://cp.example.com")
+        );
+        guard.set("TRACEVAULT_API_KEY", "tvk_env");
+        assert_eq!(login_control_plane(), None);
+        guard.remove("TRACEVAULT_API_KEY");
+        fs::write(
+            Credentials::path().unwrap(),
+            r#"{"server_url":"https://tv.example.com","email":"","token":"tvk_file"}"#,
+        )
+        .unwrap();
+        assert_eq!(login_control_plane(), None);
+    }
+
+    #[test]
+    fn persist_session_of_a_login_without_tracing_goes_by_the_control_plane_address() {
+        let (_dir, _lock, _guard) = with_credentials_file(CP_ONLY_FILE);
+        let mut session = Credentials::load().unwrap().auth.unwrap();
+        session.access_token = "at2".into();
+        Credentials::persist_session("https://tv.example.com", &session).unwrap();
+        assert_eq!(
+            Credentials::load().unwrap().auth.unwrap().access_token,
+            "at"
+        );
+        Credentials::persist_session("https://cp.example.com", &session).unwrap();
+        let reloaded = Credentials::load().unwrap();
+        assert_eq!(reloaded.auth.unwrap().access_token, "at2");
+        assert_eq!(reloaded.server_url, None);
+    }
+
     #[test]
     fn persist_session_preserves_other_fields() {
         let (_dir, _lock, _guard) = with_credentials_file(
@@ -1662,7 +1944,7 @@ mod tests {
 
         let reloaded = Credentials::load().unwrap();
         assert_eq!(reloaded.email, "a@b.com");
-        assert_eq!(reloaded.server_url, "https://example.com");
+        assert_eq!(reloaded.server_url.as_deref(), Some("https://example.com"));
         let auth = reloaded.auth.unwrap();
         assert_eq!(auth.access_token, "at2");
         assert_eq!(auth.refresh_token, "rt2");
@@ -1759,7 +2041,8 @@ mod tests {
     #[test]
     fn debug_impls_redact_secrets() {
         let creds = Credentials {
-            server_url: "https://example.com".into(),
+            server_url: Some("https://example.com".into()),
+            control_plane_url: None,
             token: Some("tvk_secret".into()),
             email: "a@b".into(),
             auth: None,
@@ -1768,7 +2051,8 @@ mod tests {
         assert!(!dbg.contains("tvk_secret"), "api key leaked: {dbg}");
 
         let creds = Credentials::keycloak(
-            "https://example.com",
+            Some("https://example.com"),
+            None,
             "a@b".into(),
             KeycloakSession {
                 issuer: "i".into(),

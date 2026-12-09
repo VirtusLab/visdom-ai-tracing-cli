@@ -882,7 +882,7 @@ fn init_login(runtime: &tokio::runtime::Runtime, args: &InitArgs, billing: Optio
     let known = args.server_url.clone().or(session.ctx.server_url);
     let Some(server_url) = known.or_else(|| {
         eprintln!("You are not logged in to Visdom.");
-        interactive::ask_url("Tracing server URL:")
+        interactive::ask_url("Visdom URL (your Control Plane, or the tracing server):")
     }) else {
         // Nothing given: `init` says what is needed.
         return;

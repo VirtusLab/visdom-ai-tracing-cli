@@ -16,7 +16,8 @@ pub async fn run_commit_push(
     let repo_id = config.repo_id.ok_or("repo_id not configured")?;
 
     let (server_url, credential) = resolve_credentials(project_root)?;
-    let server_url = server_url.ok_or("server_url not configured")?;
+    let server_url = server_url
+        .ok_or_else(|| crate::credentials::no_server_message("server_url not configured"))?;
     let client = ApiClient::with_credential(&server_url, credential);
 
     let req = collect_commit_request(cwd)?;

@@ -508,9 +508,11 @@ pub async fn check_policies(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (server_url, credential) = resolve_credentials(project_root)?;
 
-    let server_url = server_url.ok_or(crate::program::say(
-        "No server URL configured. Run `tracevault login --server-url=<url>` to set one.",
-    ))?;
+    let server_url = server_url.ok_or_else(|| {
+        crate::credentials::no_server_message(
+            "No server URL configured. Run `tracevault login --server-url=<url>` to set one.",
+        )
+    })?;
 
     if credential.is_none() {
         return Err(crate::program::say(

@@ -156,17 +156,31 @@ fn resolve_auth(config_server_url: Option<&str>, config_api_key: Option<&str>) -
         // much as a Keycloak session (see `api_client::resolve_credentials`,
         // which refuses this pairing for both).
         let url_override_mismatch = env_url.filter(|env| {
-            c.credential().is_some() && !crate::credentials::same_server(&c.server_url, env)
+            // A login without a tracing server is for no tracing server.
+            c.credential().is_some()
+                && !c
+                    .server_url
+                    .as_deref()
+                    .is_some_and(|file| crate::credentials::same_server(file, env))
         });
+        let file_url = c.server_url.clone();
+        let login_url = c.login_url().map(str::to_string);
         return AuthContext {
-            server_url: Some(c.server_url.clone()),
+            server_url: file_url.clone(),
             credential: c.credential(),
             source,
             // An empty email means a login saved credentials before
             // `/auth/me` could resolve the identity (e.g. the account lacks
             // a `tracevault` grant); there is nothing to compare against.
             email_from_creds: Some(c.email).filter(|e| !e.is_empty()),
-            url_override_mismatch: url_override_mismatch.map(|env| (c.server_url, env)),
+            url_override_mismatch: url_override_mismatch.map(|env| {
+                (
+                    file_url
+                        .or(login_url)
+                        .unwrap_or_else(|| "<no server>".into()),
+                    env,
+                )
+            }),
         };
     }
 

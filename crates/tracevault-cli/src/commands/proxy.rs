@@ -51,7 +51,15 @@ pub fn run_proxy_info() -> i32 {
         }
     };
 
-    let server_url = creds.server_url.trim_end_matches('/');
+    // The proxy is the tracing server's.
+    let Some(server_url) = creds.server_url.as_deref() else {
+        eprintln!(
+            "{}",
+            crate::credentials::no_tracing_message(creds.login_url().unwrap_or("<no server>"))
+        );
+        return 1;
+    };
+    let server_url = server_url.trim_end_matches('/');
     let proxy_url = format!("{server_url}/proxy/anthropic");
 
     println!("{ANSI_BOLD}Visdom LLM Proxy{ANSI_RESET}");
