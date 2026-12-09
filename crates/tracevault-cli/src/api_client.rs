@@ -177,6 +177,21 @@ pub struct CheckPoliciesRequest {
     pub commit_sha: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_paths: Option<Vec<String>>,
+    /// The refs this push updates, as git's pre-push hook reported them.
+    /// `changed_paths` is the diff of these ranges, and the server stores them
+    /// so its CI gate can recompute that diff (VIS-1500). Left out when there
+    /// is no pre-push stdin to read them from, and ignored by older servers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed_refs: Option<Vec<PushedRef>>,
+}
+
+/// One pushed ref: the push moves `remote_ref` from `remote_sha` to
+/// `local_sha`. `remote_sha` is all zeros for a ref that does not exist yet.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PushedRef {
+    pub remote_ref: String,
+    pub remote_sha: String,
+    pub local_sha: String,
 }
 
 #[derive(Debug, Serialize)]

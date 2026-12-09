@@ -1443,7 +1443,10 @@ program; see [`visdom auth token`](#visdom-auth-token--the-login-for-another-pro
 
 **`visdom trace check`** — evaluate the server's policies for the sessions behind the commits
 being pushed; exits 1 when a blocking policy fails. The pre-push hook runs it (feeding it git's
-pre-push input) and aborts the push on failure.
+pre-push input) and aborts the push on failure. From that input it sends the server the files the
+push changes and, for each pushed ref, the remote ref with the commit it is at and the commit the
+push moves it to, so the server's CI gate can recompute the same diff. Run by hand, with no
+pre-push input, it sends the files of `@{upstream}..HEAD` and no ranges.
 
 **`visdom trace flush`** — retry events that failed to stream in real time (network blip, server
 down) from the local queue, and then send what the sessions' transcripts still hold that no hook
