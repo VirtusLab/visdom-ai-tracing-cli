@@ -457,7 +457,18 @@ fn credential_url_mismatch(resolved: Option<&str>, explicit: Option<&str>) -> Op
     if env_key {
         return None;
     }
-    let (resolved, explicit) = (resolved?, explicit?);
+    let explicit = explicit?;
+    let Some(resolved) = resolved else {
+        // No tracing server resolved, yet there may be a credential: a login
+        // to an installation without AI Tracing is for no tracing server.
+        return crate::credentials::login_without_tracing().map(|login| {
+            format!(
+                "you are logged in to {login}, whose installation has no AI Tracing, not to \
+                 --server-url {explicit}; log in there first (`{TOP} login --server-url \
+                 {explicit}`) or omit --server-url"
+            )
+        });
+    };
     (!crate::credentials::same_server(resolved, explicit)).then(|| {
         format!(
             "the credential in use is for {resolved}, not --server-url {explicit}; log in \
@@ -3751,6 +3762,29 @@ mod tests {
         // An explicitly supplied key is paired with the explicit URL.
         _guard.set("TRACEVAULT_API_KEY", "tvk_for_b");
         assert!(credential_url_mismatch(Some("https://a"), Some("https://b")).is_none());
+    }
+
+    /// A login without a tracing server resolves no URL, and is still a
+    /// credential that must not go to whatever `--server-url` names.
+    #[tokio::test]
+    async fn a_login_without_tracing_is_not_handed_to_an_explicit_server() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = crate::test_helpers::EnvVarGuard::new();
+        guard.set("XDG_CONFIG_HOME", dir.path());
+        guard.remove("TRACEVAULT_API_KEY");
+        guard.remove("TRACEVAULT_SERVER_URL");
+        let creds_dir = dir.path().join("visdom");
+        fs::create_dir_all(&creds_dir).unwrap();
+        fs::write(
+            creds_dir.join("credentials.json"),
+            r#"{"control_plane_url":"https://cp.example.com","email":"","auth":{"issuer":"i","client_id":"c","refresh_token":"rt","access_token":"at","access_expires_at":9999999999}}"#,
+        )
+        .unwrap();
+        let msg = credential_url_mismatch(None, Some("https://unrelated.example.com"))
+            .expect("the login's token must not go to another server");
+        assert!(msg.contains("https://cp.example.com"), "{msg}");
+        assert!(credential_url_mismatch(None, None).is_none());
     }
 
     /// `init --global` migrates the current directory's legacy

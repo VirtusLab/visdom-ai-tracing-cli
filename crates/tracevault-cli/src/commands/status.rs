@@ -214,6 +214,18 @@ async fn auth_checks(auth: &AuthContext, config_server_url: Option<&str>) -> Vec
             out.push(Check::skip("Token valid", "no token to check"));
             return out;
         }
+        (Some(_), None) if crate::credentials::login_without_tracing().is_some() => {
+            let login = crate::credentials::login_without_tracing().unwrap_or_default();
+            out.push(Check::ok(
+                "Logged in",
+                format!(
+                    "{login} via {} — this installation has no AI Tracing",
+                    auth.source
+                ),
+            ));
+            out.push(Check::skip("Token valid", "no tracing server to call"));
+            return out;
+        }
         (Some(_), None) => {
             out.push(Check::err(
                 "Logged in",
@@ -2533,6 +2545,36 @@ mod tests {
     #[test]
     fn server_repo_lookup_none_when_neither() {
         assert!(server_repo_lookup(None, None).is_none());
+    }
+
+    /// A login to an installation without AI Tracing is a login, not a
+    /// broken one: nothing tells its owner to set a server URL.
+    #[tokio::test]
+    async fn a_login_without_tracing_is_reported_as_logged_in() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = crate::test_helpers::EnvVarGuard::new();
+        guard.set("XDG_CONFIG_HOME", dir.path());
+        guard.remove("TRACEVAULT_API_KEY");
+        guard.remove("TRACEVAULT_SERVER_URL");
+        let creds_dir = dir.path().join("visdom");
+        std::fs::create_dir_all(&creds_dir).unwrap();
+        std::fs::write(
+            creds_dir.join("credentials.json"),
+            r#"{"control_plane_url":"https://cp.example.com","email":"a@b.com","auth":{"issuer":"i","client_id":"c","refresh_token":"rt","access_token":"at","access_expires_at":9999999999}}"#,
+        )
+        .unwrap();
+
+        let auth = resolve_auth(None, None);
+        let checks = auth_checks(&auth, None).await;
+        assert!(
+            checks.iter().all(|c| !matches!(c.level, Level::Error)),
+            "{:?}",
+            checks.iter().map(|c| &c.detail).collect::<Vec<_>>()
+        );
+        let logged_in = checks.iter().find(|c| c.label == "Logged in").unwrap();
+        assert!(logged_in.detail.contains("https://cp.example.com"));
+        assert!(logged_in.detail.contains("no AI Tracing"));
     }
 
     fn unauthenticated() -> AuthContext {

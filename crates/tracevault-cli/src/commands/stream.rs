@@ -2020,12 +2020,13 @@ pub(crate) async fn stream_event(
     }
 
     // 6. Resolve credentials
-    let (server_url, credential) = crate::credentials::resolve_credentials_quiet(project_root)?;
+    let resolved = crate::credentials::resolve_login_quiet(project_root)?;
     // A login to an installation without AI Tracing: there is nowhere to send
     // this, now or later, and a hook says nothing about it on every event.
-    if server_url.is_none() && crate::credentials::login_without_tracing().is_some() {
+    if resolved.without_tracing().is_some() {
         return Ok(Sent::Skipped);
     }
+    let (server_url, credential) = (resolved.server_url, resolved.credential);
 
     // 7. Config (loaded above, alongside the user-level context layer
     // resolution) no longer directly gates repo_id — a missing config is not

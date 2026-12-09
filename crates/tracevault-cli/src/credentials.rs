@@ -649,10 +649,49 @@ pub fn resolve_credentials_quiet(
 }
 
 #[allow(clippy::type_complexity)]
+/// What a command runs with, from one reading of the credentials file: the
+/// tracing server, the credential for it, and the Control Plane of the login
+/// the credential came from.
+#[derive(Debug)]
+pub struct ResolvedLogin {
+    pub server_url: Option<String>,
+    pub credential: Option<Credential>,
+    /// The Control Plane the saved login was given; `None` when the
+    /// credential is not that login's (a key from the environment or a
+    /// repo's config) and for a login given a tracing server.
+    pub control_plane_url: Option<String>,
+}
+
+impl ResolvedLogin {
+    /// The login's Control Plane, when the login is to an installation that
+    /// has no AI Tracing: there is a credential and no tracing server.
+    pub fn without_tracing(&self) -> Option<&str> {
+        match (&self.server_url, &self.credential) {
+            (None, Some(_)) => self.control_plane_url.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// [`resolve_credentials_quiet`], with the login's Control Plane.
+pub fn resolve_login_quiet(
+    project_root: &Path,
+) -> Result<ResolvedLogin, Box<dyn std::error::Error>> {
+    resolve_login_inner(project_root, false)
+}
+
 fn resolve_credentials_inner(
     project_root: &Path,
     warn_on_conflict: bool,
 ) -> Result<(Option<String>, Option<Credential>), Box<dyn std::error::Error>> {
+    resolve_login_inner(project_root, warn_on_conflict)
+        .map(|resolved| (resolved.server_url, resolved.credential))
+}
+
+fn resolve_login_inner(
+    project_root: &Path,
+    warn_on_conflict: bool,
+) -> Result<ResolvedLogin, Box<dyn std::error::Error>> {
     // 1. Env var API key
     let env_key = std::env::var("TRACEVAULT_API_KEY").ok();
 
@@ -696,7 +735,8 @@ fn resolve_credentials_inner(
     }
 
     // Resolve server URL: env > creds > config
-    let server_url = pick_server_url(creds.as_ref(), config_server_url);
+    let mut server_url = pick_server_url(creds.as_ref(), config_server_url);
+    let mut control_plane_url = None;
 
     // Resolve the credential: env api key > credentials file > config api key
     let credential = match env_key {
@@ -728,15 +768,23 @@ fn resolve_credentials_inner(
                     match file_url {
                         Some(file_url) if same_server(file_url, target) => {}
                         Some(file_url) => return Err(server_mismatch_error(file_url, target)),
-                        None => {
+                        // Named on this invocation: refused, like any
+                        // other server that is not the login's.
+                        None if std::env::var("TRACEVAULT_SERVER_URL").is_ok() => {
                             let login = creds.as_ref().and_then(Credentials::login_url);
                             return Err(no_tracing_mismatch_error(
                                 login.unwrap_or("<no server>"),
                                 target,
                             ));
                         }
+                        // A repo's pin is not the login's server either, but
+                        // it is no reason to fail what needs the login alone
+                        // (`auth token`, hooks that must stay silent): the
+                        // login has no tracing server, here as anywhere.
+                        None => server_url = None,
                     }
                 }
+                control_plane_url = creds.as_ref().and_then(|c| c.control_plane_url.clone());
             }
             // A `config.toml` `api_key` is NOT guarded: committing a key to a
             // project config, next to that config's own `server_url`, is as
@@ -746,7 +794,11 @@ fn resolve_credentials_inner(
         }
     };
 
-    Ok((server_url, credential))
+    Ok(ResolvedLogin {
+        server_url,
+        credential,
+        control_plane_url,
+    })
 }
 
 /// Whether a repo-local `config.toml` `server_url` disagrees with the
@@ -831,8 +883,8 @@ fn no_tracing_mismatch_error(login_url: &str, target: &str) -> Box<dyn std::erro
          installation had no AI Tracing when you logged in, but this command is targeting the \
          tracing server '{target}'. A credential is not sent to a server its login did not name.\n\
          If the installation has AI Tracing now, run `{TOP} login --server-url {login_url}` \
-         again. Otherwise unset {ENV}_SERVER_URL (or remove `server_url` from the repo's \
-         tracing config), or set {ENV}_API_KEY to a `tvk_` key for '{target}'."
+         again. Otherwise unset {ENV}_SERVER_URL, or set {ENV}_API_KEY to a `tvk_` key for \
+         '{target}'."
     )
     .into()
 }
@@ -1880,6 +1932,56 @@ mod tests {
 
         fs::remove_file(Credentials::path().unwrap()).unwrap();
         assert_eq!(login_without_tracing(), None);
+    }
+
+    /// A repository that pins a tracing server is not this login's business:
+    /// the login has no tracing server, so the pin neither gets its token nor
+    /// breaks what needs the login alone (`auth token`, the silent hooks).
+    #[test]
+    fn a_repo_pin_neither_gets_nor_breaks_a_login_without_tracing() {
+        let (_dir, _lock, mut guard) = with_credentials_file(CP_ONLY_FILE);
+        guard.remove("TRACEVAULT_SERVER_URL");
+        guard.remove("TRACEVAULT_API_KEY");
+        let project = tempfile::tempdir().unwrap();
+        write_project_config(
+            project.path(),
+            "server_url = \"https://pinned.example.com\"\n",
+        );
+        let resolved = resolve_login_quiet(project.path()).unwrap();
+        assert_eq!(resolved.server_url, None);
+        assert!(matches!(resolved.credential, Some(Credential::Keycloak(_))));
+        assert_eq!(
+            resolved.control_plane_url.as_deref(),
+            Some("https://cp.example.com")
+        );
+        assert_eq!(resolved.without_tracing(), Some("https://cp.example.com"));
+    }
+
+    /// The addresses come with the credential, from one reading of the file;
+    /// a key from the environment has no Control Plane.
+    #[test]
+    fn the_control_plane_is_resolved_with_the_credential_it_belongs_to() {
+        let (_dir, _lock, mut guard) = with_credentials_file(
+            r#"{"server_url":"https://tv.example.com","control_plane_url":"https://cp.example.com","email":"","auth":{"issuer":"i","client_id":"c","refresh_token":"rt","access_token":"at","access_expires_at":1}}"#,
+        );
+        guard.remove("TRACEVAULT_SERVER_URL");
+        guard.remove("TRACEVAULT_API_KEY");
+        let project = tempfile::tempdir().unwrap();
+        let resolved = resolve_login_quiet(project.path()).unwrap();
+        assert_eq!(
+            resolved.server_url.as_deref(),
+            Some("https://tv.example.com")
+        );
+        assert_eq!(
+            resolved.control_plane_url.as_deref(),
+            Some("https://cp.example.com")
+        );
+        assert_eq!(resolved.without_tracing(), None);
+
+        guard.set("TRACEVAULT_API_KEY", "tvk_env");
+        let resolved = resolve_login_quiet(project.path()).unwrap();
+        assert_eq!(resolved.control_plane_url, None);
+        assert_eq!(resolved.without_tracing(), None);
     }
 
     /// The login's Control Plane is the suite's entry point only while the

@@ -6,7 +6,7 @@
 //! The refresh token stays here.
 
 use crate::api_client::ApiClient;
-use crate::credentials::{resolve_credentials_quiet, Credential};
+use crate::credentials::{resolve_login_quiet, Credential, ResolvedLogin};
 use crate::program::{ENV, TOP};
 use std::fmt;
 use std::path::Path;
@@ -63,8 +63,13 @@ impl fmt::Debug for TokenOutput {
 /// called it, and a conflict warning there is not theirs to act on.
 pub async fn token(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, String> {
     let project_root = crate::paths::resolve_project_root(cwd).root;
-    let (tracing_url, credential) =
-        resolve_credentials_quiet(&project_root).map_err(|e| e.to_string())?;
+    // One reading of the credentials file gives the token and the addresses
+    // it is for: a login made meanwhile cannot lend its address to this token.
+    let ResolvedLogin {
+        server_url: tracing_url,
+        credential,
+        control_plane_url,
+    } = resolve_login_quiet(&project_root).map_err(|e| e.to_string())?;
     let Some(credential) = credential else {
         return Err(format!(
             "Not logged in to Visdom. Run `{TOP} login` (or set {ENV}_API_KEY)."
@@ -76,7 +81,6 @@ pub async fn token(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, String>
     // The login's Control Plane counts only when the credential is the login's
     // own: a key named in the environment is a tracing server's, whatever the
     // file says.
-    let control_plane_url = crate::credentials::login_control_plane();
     let Some(server_url) = control_plane_url.or_else(|| tracing_url.clone()) else {
         return Err(format!(
             "No Visdom server URL is configured for this credential: set {ENV}_SERVER_URL or \
@@ -234,6 +238,28 @@ mod tests {
         assert_eq!(out.tracing_url, None);
         let value: serde_json::Value = serde_json::from_str(&out.render(true)).unwrap();
         assert!(value["tracing_url"].is_null(), "present and null: {value}");
+    }
+
+    /// ... also in a checkout whose config pins a tracing server.
+    #[tokio::test]
+    async fn a_login_without_tracing_is_handed_out_in_a_repo_that_pins_a_server() {
+        let m = machine().await;
+        m.write_credentials(&session_file(
+            r#""control_plane_url":"https://cp.example.com","#,
+            "http://127.0.0.1:9",
+            NEVER,
+        ));
+        let visdom = m.cwd.path().join(".visdom");
+        fs::create_dir_all(&visdom).unwrap();
+        fs::write(
+            visdom.join("tracing.toml"),
+            "server_url = \"https://pinned.example.com\"\n",
+        )
+        .unwrap();
+
+        let out = token(m.cwd.path(), 60).await.unwrap();
+        assert_eq!(out.server_url, "https://cp.example.com");
+        assert_eq!(out.tracing_url, None);
     }
 
     /// ... and its refresh is saved back, though no tracing server names the file.
