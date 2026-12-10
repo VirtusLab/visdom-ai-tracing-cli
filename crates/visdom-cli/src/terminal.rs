@@ -29,6 +29,8 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::error::Error as WsError;
 use tungstenite::Message;
 
+use crate::orchestrator::{Problem, LOG_IN_AGAIN};
+
 /// The key that detaches: Ctrl-\.
 pub const DETACH_KEY: u8 = 0x1c;
 /// The Orchestrator starts a pod that is not running and waits up to 120 s
@@ -78,57 +80,30 @@ pub fn resize_frame(rows: u16, cols: u16) -> String {
     format!(r#"{{"resize":{{"rows":{rows},"cols":{cols}}}}}"#)
 }
 
-/// The `code` and `detail` of a refusal's body (RFC 7807), when it has them.
-fn problem(body: &[u8]) -> (Option<String>, Option<String>) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return (None, None);
-    };
-    let field = |k: &str| {
-        v.get(k)
-            .and_then(|s| s.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    (field("code"), field("detail"))
-}
-
 /// The session status a 409 names. The Orchestrator answers
 /// `application/problem+json` whose `detail` is `status=<Status>` (`status`
-/// there is the HTTP code, a number); other shapes are read as well as they
-/// can be. `None` when the body names nothing.
-fn status_in(body: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(body);
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
+/// there is the HTTP code, a number); a body `{"status":"<Status>"}` is read
+/// as well. `None` when the body names nothing.
+fn status_in(problem: &Problem, body: &[u8]) -> Option<String> {
+    let named = |s: &str| Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_owned);
+    if let Some(detail) = problem.detail.as_deref().and_then(named) {
+        return Some(
+            detail
+                .strip_prefix("status=")
+                .map(str::to_owned)
+                .unwrap_or(detail),
+        );
     }
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
-        let field = |k: &str| {
-            v.get(k)
-                .and_then(|s| s.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        };
-        if let Some(d) = field("detail") {
-            return Some(d.strip_prefix("status=").unwrap_or(d).to_owned());
-        }
-        return field("status")
-            .or_else(|| field("message"))
-            .or_else(|| field("error"))
-            .map(str::to_owned);
-    }
-    Some(text.chars().take(120).collect())
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    value.get("status")?.as_str().and_then(named)
 }
 
 /// What a refused handshake means, in the developer's words.
 pub fn refusal(id: &str, status: u16, body: &[u8]) -> String {
-    let (code, detail) = problem(body);
+    let problem = Problem::from_body(body);
     match status {
-        401 => "the Orchestrator did not accept your Visdom login (401): log in again with \
-                `visdom login`"
-            .to_string(),
-        403 if code.as_deref() == Some("rbac.permission_denied") => format!(
+        401 => format!("the Orchestrator did not accept your Visdom login (401): {LOG_IN_AGAIN}"),
+        403 if problem.code.as_deref() == Some("rbac.permission_denied") => format!(
             "your role in the project of remote session {id} does not allow posting to its \
              chat, which attaching needs"
         ),
@@ -136,7 +111,7 @@ pub fn refusal(id: &str, status: u16, body: &[u8]) -> String {
             "remote session {id} is not yours: only the developer who started it can attach"
         ),
         404 => format!("the Orchestrator has no remote session {id} of yours"),
-        409 => match status_in(body) {
+        409 => match status_in(&problem, body) {
             Some(s) => {
                 format!("remote session {id} is not running ({s}): there is nothing to attach to")
             }
@@ -150,18 +125,10 @@ pub fn refusal(id: &str, status: u16, body: &[u8]) -> String {
             "the pod of remote session {id} did not start within the Orchestrator's 120 s: try \
              again in a moment"
         ),
-        other => {
-            let mut message = format!(
-                "the Orchestrator refused to attach to remote session {id}: it answered {other}"
-            );
-            if let Some(code) = code {
-                message.push_str(&format!(" ({code})"));
-            }
-            if let Some(detail) = detail {
-                message.push_str(&format!(": {detail}"));
-            }
-            message
-        }
+        other => format!(
+            "the Orchestrator refused to attach to remote session {id}: it {}",
+            problem.answered(other)
+        ),
     }
 }
 
