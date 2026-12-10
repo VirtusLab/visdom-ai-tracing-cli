@@ -1,6 +1,7 @@
-//! `visdom remote ps` and `visdom remote stop`: the developer's remote
-//! sessions (interactive Orchestrator chats, each running Claude Code in a
-//! pod), listed, and one of them stopped.
+//! `visdom remote ps`, `visdom remote stop` and `visdom remote attach`: the
+//! developer's remote sessions (interactive Orchestrator chats, each running
+//! Claude Code in a pod), listed, one of them stopped, and this terminal
+//! attached to one (the relay itself is [`crate::terminal`]).
 //!
 //! A session is named by a unique prefix of an active session's id, as
 //! `visdom remote ps` shows it, or by its full id. A full id is not looked
@@ -362,6 +363,106 @@ pub fn stop(
     Ok(Stopped::Completed(id))
 }
 
+/// `visdom remote attach` (and `--attach`) needs a terminal on standard
+/// input; without one it is a usage error, decided before anything is sent.
+pub fn needs_terminal(terminal: bool) -> Result<(), RemoteError> {
+    if terminal {
+        Ok(())
+    } else {
+        Err(RemoteError::Usage(
+            "attaching needs a terminal, and standard input is not one: run it in a terminal, \
+             without redirecting its input"
+                .to_string(),
+        ))
+    }
+}
+
+/// What to tell the developer about how attaching to session `id` ended.
+/// `status` is the session's status, looked up when the Orchestrator closed
+/// the connection (`None` when it could not be). A close by the other side
+/// is a failure unless the session ended.
+#[cfg(unix)]
+pub fn ended(
+    id: &str,
+    how: &crate::terminal::Ended,
+    status: Option<&str>,
+) -> Result<String, RemoteError> {
+    use crate::terminal::Ended;
+    match how {
+        Ended::Detached => Ok(format!(
+            "Detached; remote session {id} keeps running in its pod. Back with: visdom remote \
+             attach {id}"
+        )),
+        Ended::TakenOver => Ok(format!(
+            "Detached: another terminal attached to remote session {id}."
+        )),
+        Ended::Closed(_) if status.is_some_and(|s| s != "Active") => Ok(format!(
+            "Remote session {id} ended ({}).",
+            status.unwrap_or_default()
+        )),
+        Ended::Closed(why) => Err(RemoteError::Failed(format!(
+            "{why}; remote session {id} may still be running: attach again with `visdom remote \
+             attach {id}`"
+        ))),
+    }
+}
+
+/// Attaches this terminal to remote session `id` until the developer
+/// detaches or the session or its connection ends, then says on stderr how
+/// it ended. The way in for `visdom push --attach` and `visdom remote start
+/// --attach` once they have a session: call [`needs_terminal`] before
+/// anything is sent, and this outside `runtime`'s `block_on` (it blocks).
+#[cfg(unix)]
+pub fn attach_session(
+    runtime: &tokio::runtime::Runtime,
+    orchestrator: &Orchestrator,
+    id: &str,
+) -> Result<(), RemoteError> {
+    eprintln!(
+        "Connecting to remote session {id} (its pod is started first if it is not running)… \
+         Ctrl-\\ detaches."
+    );
+    let how = crate::terminal::attach(orchestrator.base(), orchestrator.token(), id)?;
+    let status = match how {
+        crate::terminal::Ended::Closed(_) => runtime
+            .block_on(orchestrator.chat_session(id))
+            .ok()
+            .flatten()
+            .map(|s| s.status),
+        _ => None,
+    };
+    eprintln!("{}", ended(id, &how, status.as_deref())?);
+    Ok(())
+}
+
+/// Remote sessions are not supported here yet.
+#[cfg(not(unix))]
+pub fn attach_session(
+    _runtime: &tokio::runtime::Runtime,
+    _orchestrator: &Orchestrator,
+    _id: &str,
+) -> Result<(), RemoteError> {
+    Err(RemoteError::Failed(
+        "attaching to a remote session is not supported on Windows yet: use macOS or Linux"
+            .to_string(),
+    ))
+}
+
+/// `visdom remote attach [<wanted>]`: `wanted` as [`session_id`] takes it
+/// (empty: the only active session). `terminal`: whether standard input is
+/// a terminal.
+pub fn attach(
+    env: &Environment,
+    runtime: &tokio::runtime::Runtime,
+    wanted: &str,
+    terminal: bool,
+) -> Result<(), RemoteError> {
+    needs_terminal(terminal)?;
+    let orchestrator = orchestrator::connect(env, runtime)?;
+    let id = runtime.block_on(session_id(&orchestrator, wanted))?;
+    attach_session(runtime, &orchestrator, &id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,6 +605,45 @@ mod tests {
         let err = orchestrator.list_interactive().await.unwrap_err();
         assert_eq!(err.lines().count(), 1, "{err}");
         assert!(err.contains("http://127.0.0.1:1"), "{err}");
+    }
+
+    #[test]
+    fn attaching_without_a_terminal_is_a_usage_error() {
+        let err = needs_terminal(false).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.message().contains("needs a terminal"), "{err:?}");
+        assert_eq!(needs_terminal(true), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn how_an_attach_ended_is_said() {
+        use crate::terminal::Ended;
+        let detached = ended(FULL_ID, &Ended::Detached, None).unwrap();
+        assert!(
+            detached.contains("keeps running")
+                && detached.ends_with(&format!("visdom remote attach {FULL_ID}")),
+            "{detached}"
+        );
+        assert_eq!(
+            ended(FULL_ID, &Ended::TakenOver, None).unwrap(),
+            format!("Detached: another terminal attached to remote session {FULL_ID}.")
+        );
+        let closed = Ended::Closed("the Orchestrator closed the connection".into());
+        assert_eq!(
+            ended(FULL_ID, &closed, Some("Completed")).unwrap(),
+            format!("Remote session {FULL_ID} ended (Completed).")
+        );
+        for status in [Some("Active"), None] {
+            let err = ended(FULL_ID, &closed, status).unwrap_err();
+            assert_eq!(err.exit_code(), 1);
+            assert!(
+                err.message()
+                    .starts_with("the Orchestrator closed the connection; remote session")
+                    && err.message().contains("attach again"),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]

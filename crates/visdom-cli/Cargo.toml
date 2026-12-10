@@ -41,6 +41,11 @@ tar = "0.4"
 flate2 = "1"
 tempfile = "3"
 
-# Waiting out the terminal's signals while a launched agent runs as a child.
+# Waiting out the terminal's signals while a launched agent runs as a child,
+# and the raw terminal of `visdom remote attach`.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# `visdom remote attach`: a blocking WebSocket client for the terminal relay,
+# on its own thread. TLS through rustls (0.23, as reqwest's) with the
+# system's roots.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-native-roots"] }

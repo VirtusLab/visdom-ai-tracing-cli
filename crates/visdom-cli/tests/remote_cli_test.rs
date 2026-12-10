@@ -285,3 +285,486 @@ fn a_login_without_the_orchestrators_audience_is_refused_before_it_is_asked() {
     );
     assert!(server.routes().is_empty(), "{:?}", server.routes());
 }
+
+#[test]
+fn attach_without_a_terminal_is_a_usage_error_before_anything_is_sent() {
+    let server = MockServer::start(&[(LIST, 200, THREE_SESSIONS)]);
+    let sb = Sandbox::new();
+    // The sandbox's standard input is not a terminal.
+    let output = remote(&sb, &server, &["attach", "0195"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stdout(&output), "");
+    let err = stderr(&output);
+    assert!(
+        err.starts_with("visdom remote attach: ") && err.contains("needs a terminal"),
+        "{err}"
+    );
+    assert!(server.routes().is_empty(), "{:?}", server.routes());
+}
+
+/// `visdom remote attach` on a terminal: a pseudo-terminal stands in for
+/// the developer's, and a small WebSocket server for the Orchestrator.
+#[cfg(unix)]
+mod attach {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::process::{Child, ExitStatus, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tungstenite::handshake::server::{Request, Response};
+    use tungstenite::{Message, WebSocket};
+
+    /// The size of the stand-in terminal.
+    const ROWS: u16 = 30;
+    const COLS: u16 = 100;
+
+    /// A pseudo-terminal of [`ROWS`] by [`COLS`]: (the side the test holds,
+    /// the side `visdom` gets as its terminal).
+    fn pty() -> (OwnedFd, OwnedFd) {
+        let (mut master, mut slave) = (-1, -1);
+        let mut size = libc::winsize {
+            ws_row: ROWS,
+            ws_col: COLS,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: openpty fills the two descriptors; default settings.
+        let ok = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        assert_eq!(ok, 0, "openpty");
+        // SAFETY: both were just opened and belong to nobody else.
+        unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
+    }
+
+    /// Whether the terminal is in its usual, line-by-line mode.
+    fn canonical(fd: &OwnedFd) -> bool {
+        // SAFETY: tcgetattr fills the struct we pass.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(fd.as_raw_fd(), &mut t), 0);
+            t.c_lflag & libc::ICANON != 0
+        }
+    }
+
+    /// `visdom` running on the pseudo-terminal.
+    struct OnTerminal {
+        child: Child,
+        master: std::fs::File,
+        shown: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl OnTerminal {
+        fn start(mut cmd: std::process::Command) -> OnTerminal {
+            let (master, slave) = pty();
+            cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
+                .stdout(Stdio::from(slave))
+                .stderr(Stdio::piped());
+            let child = cmd.spawn().unwrap();
+            // Our copies of the terminal's side close with the command.
+            drop(cmd);
+            let mut reader = std::fs::File::from(master.try_clone().unwrap());
+            let shown: Arc<Mutex<Vec<u8>>> = Arc::default();
+            let into = shown.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = reader.read(&mut buf) {
+                    into.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            });
+            OnTerminal {
+                child,
+                master: std::fs::File::from(master),
+                shown,
+            }
+        }
+
+        fn shown(&self) -> String {
+            String::from_utf8_lossy(&self.shown.lock().unwrap()).into_owned()
+        }
+
+        fn wait_until_shown(&self, text: &str) {
+            wait_for(&format!("{text:?} on the terminal"), || {
+                self.shown().contains(text)
+            });
+        }
+
+        fn type_keys(&mut self, keys: &[u8]) {
+            self.master.write_all(keys).unwrap();
+        }
+
+        fn canonical(&self) -> bool {
+            canonical(&OwnedFd::from(self.master.try_clone().unwrap()))
+        }
+
+        /// Waits for `visdom` to end: its exit status and stderr.
+        fn finish(mut self) -> (ExitStatus, String) {
+            let end = Instant::now() + Duration::from_secs(30);
+            let status = loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    break status;
+                }
+                if Instant::now() > end {
+                    let _ = self.child.kill();
+                    panic!("visdom did not end; the terminal shows {:?}", self.shown());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let mut err = String::new();
+            self.child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .unwrap();
+            (status, err)
+        }
+    }
+
+    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !ok() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A stand-in Orchestrator: the terminal relay of one session, run by
+    /// `serve`, and `GET /api/v1/chat_sessions/{id}` answering `session`
+    /// (a 404 when `None`). What reached it, in order, is in `seen`.
+    struct Orchestrator {
+        url: String,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Orchestrator {
+        // The handshake callback's error type is tungstenite's, as big as it is.
+        #[allow(clippy::result_large_err)]
+        fn start(
+            session: Option<&'static str>,
+            serve: impl FnOnce(&mut WebSocket<TcpStream>, &Mutex<Vec<String>>) + Send + 'static,
+        ) -> Orchestrator {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+            let log = seen.clone();
+            std::thread::spawn(move || {
+                let mut serve = Some(serve);
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(20)))
+                        .unwrap();
+                    if first_line(&stream).contains("/terminal") {
+                        let at = log.clone();
+                        let Ok(mut ws) = tungstenite::accept_hdr(
+                            stream,
+                            move |request: &Request, response: Response| {
+                                let auth = request
+                                    .headers()
+                                    .get("authorization")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("-")
+                                    .to_owned();
+                                at.lock()
+                                    .unwrap()
+                                    .push(format!("WS {} {auth}", request.uri().path()));
+                                Ok(response)
+                            },
+                        ) else {
+                            continue;
+                        };
+                        if let Some(serve) = serve.take() {
+                            serve(&mut ws, &log);
+                        }
+                        let _ = ws.close(None);
+                        let _ = ws.flush();
+                        while ws.read().is_ok() {}
+                    } else {
+                        let head = read_head(&mut stream);
+                        let line = head.lines().next().unwrap_or_default().to_owned();
+                        let path = line.split(' ').take(2).collect::<Vec<_>>().join(" ");
+                        log.lock().unwrap().push(path);
+                        let (status, body) = match session {
+                            Some(body) => ("200 OK", body),
+                            None => ("404 Not Found", r#"{"code":"chat_session.unknown"}"#),
+                        };
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                }
+            });
+            Orchestrator { url, seen }
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    /// The request line of what came in, left unread.
+    fn first_line(stream: &TcpStream) -> String {
+        let mut buf = [0u8; 1024];
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let n = stream.peek(&mut buf).unwrap_or(0);
+            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if text.contains("\r\n") || n == buf.len() || Instant::now() > end {
+                return text.lines().next().unwrap_or_default().to_owned();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn read_head(stream: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut b).unwrap_or(0) == 1 {
+            head.push(b[0]);
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    /// What the stand-in relay does on attach: notes the first frame (the
+    /// terminal's size), says "hello from the pod", then notes every
+    /// keystroke frame until the terminal closes.
+    fn echoing(ws: &mut WebSocket<TcpStream>, seen: &Mutex<Vec<String>>) {
+        if let Ok(Message::Text(size)) = ws.read() {
+            seen.lock().unwrap().push(size.to_string());
+        }
+        ws.send(Message::Binary(b"hello from the pod".to_vec().into()))
+            .unwrap();
+        while let Ok(m) = ws.read() {
+            match m {
+                Message::Binary(keys) => seen
+                    .lock()
+                    .unwrap()
+                    .push(format!("keys {}", String::from_utf8_lossy(&keys))),
+                Message::Close(_) => {
+                    seen.lock().unwrap().push("close".into());
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn attach_to(sb: &Sandbox, orchestrator: &Orchestrator, args: &[&str]) -> OnTerminal {
+        let mut full = vec!["attach"];
+        full.extend_from_slice(args);
+        OnTerminal::start(remote_as(
+            sb,
+            &orchestrator_token(),
+            &orchestrator.url,
+            &full,
+        ))
+    }
+
+    #[test]
+    fn attach_relays_the_terminal_until_ctrl_backslash() {
+        let orchestrator = Orchestrator::start(None, echoing);
+        let sb = Sandbox::new();
+        let mut on = attach_to(&sb, &orchestrator, &[FIRST]);
+        on.wait_until_shown("hello from the pod");
+        assert!(!on.canonical(), "the terminal is raw while attached");
+        on.type_keys(b"ls\r");
+        wait_for("the keys at the pod", || {
+            orchestrator.seen().contains(&"keys ls\r".to_string())
+        });
+        on.type_keys(b"\x1c");
+        let canonical_after = OwnedFd::from(on.master.try_clone().unwrap());
+        let (status, err) = on.finish();
+        assert!(status.success(), "{err}");
+        assert!(
+            canonical(&canonical_after),
+            "the terminal is back as it was"
+        );
+        assert!(
+            err.contains(&format!("Detached; remote session {FIRST} keeps running"))
+                && err.contains(&format!("visdom remote attach {FIRST}")),
+            "{err}"
+        );
+        assert_eq!(
+            orchestrator.seen(),
+            [
+                format!(
+                    "WS /api/v1/chat_sessions/{FIRST}/terminal Bearer {}",
+                    orchestrator_token()
+                ),
+                format!(r#"{{"resize":{{"rows":{ROWS},"cols":{COLS}}}}}"#),
+                "keys ls\r".to_string(),
+                "close".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn attach_without_an_id_takes_the_only_active_session() {
+        let only = r#"[{"id":"0195ffff-3333-7000-8000-000000000003","project_slug":"beta","title":"docs","pod_state":"ready","terminal_attached":false,"created_at":"2026-12-08T10:00:00Z"}]"#;
+        // The list and the relay on one stand-in: the list is the "session".
+        let orchestrator = Orchestrator::start(Some(only), echoing);
+        let sb = Sandbox::new();
+        let mut on = attach_to(&sb, &orchestrator, &[]);
+        on.wait_until_shown("hello from the pod");
+        on.type_keys(b"\x1c");
+        let (status, err) = on.finish();
+        assert!(status.success(), "{err}");
+        let seen = orchestrator.seen();
+        assert_eq!(seen[0], LIST);
+        assert!(
+            seen[1].starts_with(&format!("WS /api/v1/chat_sessions/{OTHER}/terminal")),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn attach_on_an_id_that_matches_nothing_names_the_active_sessions() {
+        let server = MockServer::start(&[(LIST, 200, THREE_SESSIONS)]);
+        let sb = Sandbox::new();
+        let on = OnTerminal::start(remote(&sb, &server, &["attach", "zz"]));
+        let (status, err) = on.finish();
+        assert_eq!(status.code(), Some(1), "{err}");
+        assert!(
+            err.starts_with("visdom remote attach: ")
+                && err.contains("\"zz\"")
+                && err.contains("0194aaaa-1")
+                && err.contains("0195ffff"),
+            "{err}"
+        );
+        assert_eq!(server.routes(), [LIST]);
+    }
+
+    #[test]
+    fn attach_without_an_id_among_several_names_them() {
+        let server = MockServer::start(&[(LIST, 200, THREE_SESSIONS)]);
+        let sb = Sandbox::new();
+        let on = OnTerminal::start(remote(&sb, &server, &["attach"]));
+        let (status, err) = on.finish();
+        assert_eq!(status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("3 remote sessions are active") && err.contains("say which one"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_refused_attach_says_why_and_leaves_the_terminal_alone() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_head(&mut s);
+            let body = r#"{"type":"about:blank","title":"Conflict","status":409,"detail":"status=Completed","code":"chat_session.not_active"}"#;
+            let _ = write!(
+                s,
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/problem+json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let sb = Sandbox::new();
+        let on = OnTerminal::start(remote_as(
+            &sb,
+            &orchestrator_token(),
+            &url,
+            &["attach", FIRST],
+        ));
+        let terminal = OwnedFd::from(on.master.try_clone().unwrap());
+        let (status, err) = on.finish();
+        assert_eq!(status.code(), Some(1), "{err}");
+        assert!(canonical(&terminal), "the terminal was never made raw");
+        assert!(!err.contains("Detached"), "{err}");
+        assert!(
+            err.contains(&format!(
+                "visdom remote attach: remote session {FIRST} is not running (Completed)"
+            )),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn another_terminal_taking_over_is_said() {
+        let orchestrator = Orchestrator::start(None, |ws, _| {
+            let _ = ws.read();
+            ws.send(Message::Text("detached: another terminal attached".into()))
+                .unwrap();
+        });
+        let sb = Sandbox::new();
+        let on = attach_to(&sb, &orchestrator, &[FIRST]);
+        let (status, err) = on.finish();
+        assert!(status.success(), "{err}");
+        assert!(
+            err.contains(&format!(
+                "Detached: another terminal attached to remote session {FIRST}."
+            )),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_session_that_ended_is_said_when_the_relay_closes() {
+        let orchestrator = Orchestrator::start(
+            Some(r#"{"status":"Completed","title":"fix it"}"#),
+            |ws, _| {
+                let _ = ws.read();
+            },
+        );
+        let sb = Sandbox::new();
+        let on = attach_to(&sb, &orchestrator, &[FIRST]);
+        let (status, err) = on.finish();
+        assert!(status.success(), "{err}");
+        assert!(
+            err.contains(&format!("Remote session {FIRST} ended (Completed).")),
+            "{err}"
+        );
+        assert_eq!(
+            orchestrator.seen().last().unwrap(),
+            &format!("GET /api/v1/chat_sessions/{FIRST}")
+        );
+    }
+
+    #[test]
+    fn a_relay_closed_while_the_session_runs_is_a_failure() {
+        let orchestrator =
+            Orchestrator::start(Some(r#"{"status":"Active","title":"fix it"}"#), |ws, _| {
+                let _ = ws.read();
+            });
+        let sb = Sandbox::new();
+        let on = attach_to(&sb, &orchestrator, &[FIRST]);
+        let (status, err) = on.finish();
+        assert_eq!(status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("visdom remote attach: the Orchestrator closed the connection")
+                && err.contains("attach again"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_signal_while_attached_puts_the_terminal_back() {
+        use std::os::unix::process::ExitStatusExt;
+        let orchestrator = Orchestrator::start(None, echoing);
+        let sb = Sandbox::new();
+        let on = attach_to(&sb, &orchestrator, &[FIRST]);
+        on.wait_until_shown("hello from the pod");
+        assert!(!on.canonical(), "the terminal is raw while attached");
+        let terminal = OwnedFd::from(on.master.try_clone().unwrap());
+        // SAFETY: signals the child this test started.
+        unsafe { libc::kill(on.child.id() as i32, libc::SIGTERM) };
+        let (status, _) = on.finish();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        assert!(canonical(&terminal), "the terminal is back as it was");
+    }
+}

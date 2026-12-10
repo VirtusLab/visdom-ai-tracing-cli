@@ -26,6 +26,8 @@ pub mod remote;
 pub mod subscription;
 pub mod suite;
 pub mod surface;
+#[cfg(unix)]
+pub mod terminal;
 #[cfg(test)]
 mod test_http;
 pub mod tiers;
