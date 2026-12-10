@@ -177,7 +177,8 @@ async fn read(
     }
 }
 
-fn parse<T: for<'de> Deserialize<'de>>(what: &str, body: &str) -> Result<T, String> {
+/// `body` read as a `T`; the error says what was being done (`what`).
+pub(crate) fn parse<T: for<'de> Deserialize<'de>>(what: &str, body: &str) -> Result<T, String> {
     serde_json::from_str(body).map_err(|e| format!("{what}: unreadable answer ({e})"))
 }
 
@@ -410,43 +411,80 @@ pub async fn models(
     Ok(list.data.into_iter().map(|m| m.id).collect())
 }
 
+/// A project a developer can name by its slug, id or name.
+pub(crate) trait NamedProject: Clone {
+    fn slug(&self) -> &str;
+    fn id(&self) -> &str;
+    fn name(&self) -> &str;
+}
+
+impl NamedProject for OpenProject {
+    fn slug(&self) -> &str {
+        &self.slug
+    }
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// The project to use among `projects`: the configured one (its slug, id or
+/// name), else the only one there is. Otherwise an error: `none` when there
+/// is no project, `unknown(wanted, slugs)` when none is the configured one,
+/// `several(slugs)` when the developer has to choose.
+pub(crate) fn pick_named<P: NamedProject>(
+    configured: Option<&str>,
+    projects: &[P],
+    none: &str,
+    unknown: impl FnOnce(&str, &str) -> String,
+    several: impl FnOnce(&str) -> String,
+) -> Result<P, String> {
+    let names = || {
+        projects
+            .iter()
+            .map(|p| p.slug())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if projects.is_empty() {
+        return Err(none.to_string());
+    }
+    match configured.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(wanted) => projects
+            .iter()
+            .find(|p| p.slug() == wanted || p.id() == wanted || p.name() == wanted)
+            .cloned()
+            .ok_or_else(|| unknown(wanted, &names())),
+        None if projects.len() == 1 => Ok(projects[0].clone()),
+        None => Err(several(&names())),
+    }
+}
+
 /// The project to use: the configured one (its slug, id or name), else the
 /// only one there is. Otherwise the choice is the developer's, and the error
 /// names what to choose from.
 pub fn pick_project(configured: Option<&str>, open: &[OpenProject]) -> Result<OpenProject, String> {
-    let names = || {
-        open.iter()
-            .map(|p| p.slug.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    if open.is_empty() {
-        return Err(
-            "no AI Gateway project lets you issue a personal key: ask a project operator to \
-             switch personal keys on (Budgets) and to grant you access"
-                .to_string(),
-        );
-    }
-    match configured.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(wanted) => open
-            .iter()
-            .find(|p| p.slug == wanted || p.id == wanted || p.name == wanted)
-            .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "AI Gateway project `{wanted}` does not let you issue a personal key (you \
-                     can for: {})",
-                    names()
-                )
-            }),
-        None if open.len() == 1 => Ok(open[0].clone()),
-        None => Err(format!(
-            "several AI Gateway projects are open to you ({}): set `project` under \
-             `[gateway]` in .visdom/config.toml or in your visdom config, or \
-             VISDOM_GATEWAY_PROJECT (`visdom init` asks and saves it)",
-            names()
-        )),
-    }
+    pick_named(
+        configured,
+        open,
+        "no AI Gateway project lets you issue a personal key: ask a project operator to switch \
+         personal keys on (Budgets) and to grant you access",
+        |wanted, names| {
+            format!(
+                "AI Gateway project `{wanted}` does not let you issue a personal key (you can \
+                 for: {names})"
+            )
+        },
+        |names| {
+            format!(
+                "several AI Gateway projects are open to you ({names}): set `project` under \
+                 `[gateway]` in .visdom/config.toml or in your visdom config, or \
+                 VISDOM_GATEWAY_PROJECT (`visdom init` asks and saves it)"
+            )
+        },
+    )
 }
 
 /// The model alias an agent should ask for: the configured one, else the
