@@ -29,7 +29,7 @@ use visdom_cli::subscription;
 use visdom_cli::suite::PolicyState;
 use visdom_cli::surface::{self, Platform, Surface};
 use visdom_cli::update::{self, Gate};
-use visdom_cli::{config, interactive, push, remote};
+use visdom_cli::{config, interactive, push, remote, start};
 use visdom_cli::{doctor as checks, endpoints, env_alias, instructions, launch};
 
 fn main() {
@@ -1481,6 +1481,33 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
             std::io::IsTerminal::is_terminal(&std::io::stdin()),
         )
         .map(|()| 0),
+        RemoteCommand::Start {
+            agent,
+            project,
+            title,
+            yes,
+            attach,
+        } => start::start(
+            &env,
+            runtime,
+            &push::PushOptions {
+                session: None,
+                agent,
+                project,
+                title,
+                yes,
+                attach,
+            },
+            push::Terminal::current(),
+            push::ask_send_on_terminal,
+        )
+        .map(|started| match started {
+            push::Pushed::Created(_) => 0,
+            push::Pushed::Declined => {
+                eprintln!("Nothing was sent.");
+                1
+            }
+        }),
     };
     match done {
         Ok(code) => exit(code),

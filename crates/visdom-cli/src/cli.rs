@@ -105,6 +105,31 @@ pub enum RemoteCommand {
         /// active session.
         id: Option<String>,
     },
+    /// Start a new Claude Code session in a pod, in this repository and on
+    /// this branch: the checkout (commits, uncommitted changes, untracked
+    /// files) goes to Visdom Orchestrator, without a conversation, and the
+    /// session runs in /<user>/<workspace>/<project>/<repo>. Shows what will
+    /// be sent and asks first.
+    Start {
+        /// The Orchestrator agent to run it (its name). Default: the
+        /// project's only Claude Code agent.
+        #[arg(long)]
+        agent: Option<String>,
+        /// The Orchestrator project (slug, id or name). Default: `project`
+        /// under `[orchestrator]` in `.visdom/config.toml`, then in the user
+        /// config, then the only project open to you.
+        #[arg(long)]
+        project: Option<String>,
+        /// The remote session's title. Default: "<repo> on <branch>".
+        #[arg(long)]
+        title: Option<String>,
+        /// Send without asking. Needed when there is no terminal to ask on.
+        #[arg(long)]
+        yes: bool,
+        /// Attach this terminal to the remote session once it is created.
+        #[arg(long)]
+        attach: bool,
+    },
 }
 
 impl RemoteCommand {
@@ -114,6 +139,7 @@ impl RemoteCommand {
             RemoteCommand::Ps { .. } => "remote ps",
             RemoteCommand::Stop { .. } => "remote stop",
             RemoteCommand::Attach { .. } => "remote attach",
+            RemoteCommand::Start { .. } => "remote start",
         }
     }
 }
@@ -207,7 +233,7 @@ pub enum VisdomCommand {
         json: bool,
     },
     /// Remote sessions, which run in a pod of Visdom Orchestrator: list
-    /// them, stop one, attach to one. macOS and Linux only.
+    /// them, start one, stop one, attach to one. macOS and Linux only.
     Remote {
         #[command(subcommand)]
         command: RemoteCommand,
@@ -424,6 +450,52 @@ mod tests {
         // Which session to stop is never guessed.
         assert!(VisdomCli::try_parse_from(["visdom", "remote", "stop"]).is_err());
         assert!(VisdomCli::try_parse_from(["visdom", "remote"]).is_err());
+    }
+
+    #[test]
+    fn parses_remote_start() {
+        let command = |args: &[&str]| match parse(args).command {
+            Some(VisdomCommand::Remote { command }) => command,
+            _ => panic!("expected remote"),
+        };
+        assert_eq!(
+            command(&[
+                "visdom",
+                "remote",
+                "start",
+                "--agent",
+                "coder",
+                "--project",
+                "alpha",
+                "--title",
+                "Explore",
+                "--yes",
+                "--attach",
+            ]),
+            RemoteCommand::Start {
+                agent: Some("coder".into()),
+                project: Some("alpha".into()),
+                title: Some("Explore".into()),
+                yes: true,
+                attach: true,
+            }
+        );
+        let bare = command(&["visdom", "remote", "start"]);
+        assert_eq!(
+            bare,
+            RemoteCommand::Start {
+                agent: None,
+                project: None,
+                title: None,
+                yes: false,
+                attach: false,
+            }
+        );
+        assert_eq!(bare.name(), "remote start");
+        // It hands over no conversation, so it takes no session.
+        assert!(
+            VisdomCli::try_parse_from(["visdom", "remote", "start", "--session", "12ab"]).is_err()
+        );
     }
 
     #[test]
