@@ -114,6 +114,11 @@ pub(crate) async fn bind_session_in(
         return AutoBind::default();
     }
     let budget = LOOKUP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+    // A spent budget skips the lookup: `timeout` polls its future before its
+    // timer, so a zero budget would still start (and may even finish) it.
+    if budget.is_zero() {
+        return AutoBind::default();
+    }
     let lookup = match tokio::time::timeout(budget, look_up(cwd, &git_url, client)).await {
         Ok(Ok(lookup)) => lookup,
         Ok(Err(_)) | Err(_) => return AutoBind::default(),
@@ -371,21 +376,20 @@ mod tests {
     async fn a_spent_deadline_skips_the_lookup_and_records_nothing() {
         let repo = checkout("git@github.com:org/repo.git");
         let sessions = tempfile::tempdir().unwrap();
-        let (base, rx) = spawn_seq(vec![resolved(), detail(&[(LOW, "repo")])]);
+        // A server that never answers: had the lookup started, its connection
+        // would wait here, whatever the timing of the call.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
         let client = ApiClient::new(&base, Some("tok"));
+        let spent = Instant::now() - Duration::from_millis(1);
 
-        let got = bind_session_in(
-            sessions.path(),
-            SESSION,
-            repo.path(),
-            &client,
-            Instant::now(),
-        )
-        .await;
+        let got = bind_session_in(sessions.path(), SESSION, repo.path(), &client, spent).await;
 
         assert!(got.binding.is_none() && got.notice.is_none());
         assert_eq!(state(sessions.path()), SessionState::default());
-        assert_eq!(rx.try_iter().count(), 0);
+        let connected = listener.accept().is_ok();
+        assert!(!connected, "a spent deadline must not even connect");
     }
 
     /// Serve `responses` in order, running `during` (another writer of the
