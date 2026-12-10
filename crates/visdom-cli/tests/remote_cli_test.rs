@@ -147,6 +147,31 @@ fn ps_on_an_orchestrator_that_cannot_be_reached_says_so_once() {
         err.starts_with("visdom remote ps: ") && err.contains("http://127.0.0.1:1"),
         "{err}"
     );
+    // Why it cannot be reached, not reqwest's "error sending request".
+    assert!(err.contains("refused"), "{err}");
+    assert!(!err.contains("error sending request"), "{err}");
+}
+
+#[test]
+fn ps_when_not_logged_in_says_how_to_log_in_and_not_to_use_an_api_key() {
+    let sb = Sandbox::new();
+    let output = sb
+        .visdom(sb.repo.path())
+        .args(["remote", "ps"])
+        .env("VISDOM_ORCHESTRATOR_URL", "http://127.0.0.1:1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    let err = stderr(&output);
+    assert!(
+        err.starts_with("visdom remote ps: ")
+            && err.contains("not logged in")
+            && err.contains("visdom login --server-url"),
+        "{err}"
+    );
+    // The Orchestrator takes no API key, so none is suggested.
+    assert!(!err.contains("API_KEY"), "{err}");
 }
 
 #[test]

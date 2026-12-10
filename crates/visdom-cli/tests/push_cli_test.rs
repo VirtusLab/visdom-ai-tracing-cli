@@ -223,7 +223,7 @@ fn push_yes_uploads_the_bundle_and_creates_the_interactive_chat() {
         "agent coder v3",
         &root.to_string_lossy(),
         "branch main",
-        "1 files changed",
+        "1 file changed",
         "lib.rs",
         "notes.txt",
         "Fix the parser",

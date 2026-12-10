@@ -163,6 +163,16 @@ struct Problem {
     detail: Option<String>,
 }
 
+/// The innermost cause of `e` ("Connection refused (os error 61)"), which
+/// says why; reqwest's own text only names the request.
+fn root_cause(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut cause = e;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    cause.to_string()
+}
+
 fn parse<T: for<'de> Deserialize<'de>>(step: &str, body: &str) -> Result<T, String> {
     serde_json::from_str(body).map_err(|e| format!("{step}: unreadable answer ({e})"))
 }
@@ -229,8 +239,9 @@ impl Orchestrator {
                     )
                 } else {
                     format!(
-                        "{step}: cannot reach the Orchestrator at {} ({e})",
-                        self.base
+                        "{step}: cannot reach the Orchestrator at {} ({})",
+                        self.base,
+                        root_cause(&e)
                     )
                 },
             })?;
@@ -509,9 +520,30 @@ pub fn check_login(login: &TokenOutput) -> Result<(), String> {
 pub async fn login_token(cwd: &Path) -> Result<String, String> {
     let login = tracevault_cli::commands::auth::token(cwd, MIN_TOKEN_SECONDS)
         .await
-        .map_err(|e| format!("the Orchestrator needs a Visdom account login: {e}"))?;
+        .map_err(|why| login_failure(has_credential(cwd), &why))?;
     check_login(&login)?;
     Ok(login.token)
+}
+
+/// Whether any login or key applies in `cwd`; `true` when that cannot be
+/// read, so that the reason the token could not be had is shown.
+fn has_credential(cwd: &Path) -> bool {
+    let root = tracevault_cli::paths::resolve_project_root(cwd).root;
+    tracevault_cli::credentials::resolve_login_quiet(&root)
+        .map_or(true, |login| login.credential.is_some())
+}
+
+/// What to say when the login gives no token. `logged_in`: whether there
+/// is a login at all. Without one, how to log in, and not the tracing
+/// commands' "or set VISDOM_API_KEY": the Orchestrator takes no API key.
+pub fn login_failure(logged_in: bool, why: &str) -> String {
+    if logged_in {
+        format!("the Orchestrator needs a Visdom account login: {why}")
+    } else {
+        "the Orchestrator needs a Visdom account login, and you are not logged in: run `visdom \
+         login --server-url <Control Plane address>`"
+            .to_string()
+    }
 }
 
 /// The Orchestrator, at its address and with the developer's checked login.
@@ -991,6 +1023,31 @@ mod tests {
                 "listing remote sessions: cannot reach the Orchestrator at http://127.0.0.1:1"
             ),
             "{err}"
+        );
+        // The cause, not reqwest's "error sending request for url (…)".
+        assert!(err.contains("Connection refused"), "{err}");
+        assert!(!err.contains("error sending request"), "{err}");
+    }
+
+    #[test]
+    fn no_login_at_all_says_how_to_log_in_and_not_to_use_an_api_key() {
+        let err = login_failure(
+            false,
+            "Not logged in to Visdom. Run `visdom login` (or set X).",
+        );
+        assert!(
+            err.contains("not logged in") && err.contains("visdom login --server-url"),
+            "{err}"
+        );
+        assert!(!err.contains("API") && !err.contains("(or set"), "{err}");
+    }
+
+    #[test]
+    fn a_login_that_gives_no_token_says_why() {
+        let err = login_failure(true, "the session ran out");
+        assert_eq!(
+            err,
+            "the Orchestrator needs a Visdom account login: the session ran out"
         );
     }
 

@@ -24,11 +24,11 @@ visdom doctor --fix         # …and offer the fixes (--yes applies all, --json 
 | `visdom login` / `visdom logout` | Same as `visdom login` / `logout`. |
 | `visdom auth token [--json] [--min-ttl <s>]` | Prints a bearer token for another program to authenticate with as you; see [`visdom auth token`](#visdom-auth-token--the-login-for-another-program). |
 | `visdom endpoints [--json]` | Prints the addresses of the suite known here — the tracing server, Control Plane, the AI Gateway console, the bazaar MCP endpoint, the Orchestrator; see [`visdom endpoints`](#visdom-endpoints--where-the-suite-is-for-another-program). |
-| `visdom remote ps [--json]` | Lists your remote sessions (Claude Code running in a Visdom Orchestrator pod): id, project, state (`starting`, `running`, `stopped`), whether a terminal is attached, age and title. `--json` prints them as a JSON array with full ids. macOS and Linux. |
-| `visdom remote attach [<id>]` | Attaches this terminal to a remote session's Claude Code, named by a unique prefix of its id or its full id; without one, your only active session. A session whose pod is not running is started first (up to two minutes). Keys, output and the window size are relayed; `Ctrl-\` detaches and leaves the session running, and a second terminal that attaches takes over from the first. Says how it ended: detached, taken over, or the session ended. Needs a terminal. macOS and Linux. |
-| `visdom remote start [--agent <slug>] [--project <slug>] [--title <text>] [--yes] [--attach]` | Starts a new Claude Code session in a pod, in this repository and on this branch: the checkout (commits not pushed, uncommitted changes, untracked files) goes to the Orchestrator in one bundle of at most 25 MB, without a transcript, so Claude Code starts a new conversation. The session runs in `/<user>/<workspace>/<project>/<repo>`: your login's user name (`preferred_username`, the part before `@` of an email), the workspace (`default`), the Orchestrator project's slug and the repository's folder name, each lowercased with characters outside `[a-z0-9._-]` replaced by `-`; a folder the Orchestrator refuses (a user name such as `tmp` or `usr`, over 200 bytes) is refused before anything is sent. The summary, the question, `--yes`, `--attach`, the project and the agent are as for `visdom push`; the title defaults to "`<repo>` on `<branch>`". Needs an Orchestrator that takes a bundle without a transcript. macOS and Linux. |
-| `visdom remote stop <id> [--yes]` | Stops a remote session, named by a unique prefix of its id or its full id: its pod is stopped and the session ends. Asks first; with no terminal to ask on, needs `--yes`. macOS and Linux. |
-| `visdom push [--session <id>] [--agent <slug>] [--project <slug>] [--title <text>] [--yes] [--attach]` | Hands this folder's Claude Code session to a remote session: the checkout (commits not pushed, uncommitted changes, untracked files) and the session's transcript (the one written last here, or `--session <id prefix>`; `CLAUDE_CONFIG_DIR` is honoured) go to the Orchestrator in one bundle of at most 25 MB, and Claude Code resumes the conversation in a pod. The session runs at the repository's own path, so a path the Orchestrator refuses (under `/tmp`, `/home/node`, a system directory, over 200 bytes) is refused before anything is sent. Shows what will be sent (project, agent, branch, every changed and untracked file, transcript, bundle size) and asks first; with no terminal to ask on, needs `--yes`. The project is `--project`, then `project` under `[orchestrator]` in `.visdom/config.toml` or the user config, then the only one open to you; the agent is `--agent`, else the project's only Claude Code agent. Prints the session's id, its page and how to attach; `--attach` attaches this terminal right away (needs a terminal). macOS and Linux. |
+| `visdom remote ps [--json]` | Lists your remote sessions (Claude Code running in a Visdom Orchestrator pod): id, project, state (`starting`, `running`, `stopped`), whether a terminal is attached, age and title. `--json` prints them as a JSON array with full ids. macOS and Linux; see [Remote sessions](#remote-sessions--visdom-remote-and-visdom-push). |
+| `visdom remote attach [<id>]` | Attaches this terminal to a remote session's Claude Code, named by a unique prefix of its id or its full id; without one, your only active session. A session whose pod is not running is started first (up to two minutes). Keys, output and the window size are relayed; `Ctrl-\` detaches and leaves the session running, and a second terminal that attaches takes over from the first. Says how it ended: detached, taken over, or the session ended. Needs a terminal. macOS and Linux; see [Remote sessions](#remote-sessions--visdom-remote-and-visdom-push). |
+| `visdom remote start [--agent <slug>] [--project <slug>] [--title <text>] [--yes] [--attach]` | Starts a new Claude Code session in a pod, in this repository and on this branch: the checkout (commits not pushed, uncommitted changes, untracked files) goes to the Orchestrator in one bundle of at most 25 MB, without a transcript, so Claude Code starts a new conversation. The session runs in `/<user>/<workspace>/<project>/<repo>`: your login's user name (`preferred_username`, the part before `@` of an email), the workspace (`default`), the Orchestrator project's slug and the repository's folder name, each lowercased with characters outside `[a-z0-9._-]` replaced by `-`; a folder the Orchestrator refuses (a user name such as `tmp` or `usr`, over 200 bytes) is refused before anything is sent. The summary, the question, `--yes`, `--attach`, the project and the agent are as for `visdom push`; the title defaults to "`<repo>` on `<branch>`". Needs an Orchestrator that takes a bundle without a transcript. macOS and Linux; see [Remote sessions](#remote-sessions--visdom-remote-and-visdom-push). |
+| `visdom remote stop <id> [--yes]` | Stops a remote session, named by a unique prefix of its id or its full id: its pod is stopped and the session ends. Asks first; with no terminal to ask on, needs `--yes`. macOS and Linux; see [Remote sessions](#remote-sessions--visdom-remote-and-visdom-push). |
+| `visdom push [--session <id>] [--agent <slug>] [--project <slug>] [--title <text>] [--yes] [--attach]` | Hands this folder's Claude Code session to a remote session: the checkout (commits not pushed, uncommitted changes, untracked files) and the session's transcript (the one written last here, or `--session <id prefix>`; `CLAUDE_CONFIG_DIR` is honoured) go to the Orchestrator in one bundle of at most 25 MB, and Claude Code resumes the conversation in a pod. The session runs at the repository's own path, so a path the Orchestrator refuses (under `/tmp`, `/home/node`, a system directory, over 200 bytes) is refused before anything is sent. Shows what will be sent (project, agent, branch, every changed and untracked file, transcript, bundle size) and asks first; with no terminal to ask on, needs `--yes`. The project is `--project`, then `project` under `[orchestrator]` in `.visdom/config.toml` or the user config, then the only one open to you; the agent is `--agent`, else the project's only Claude Code agent. Prints the session's id, its page and how to attach; `--attach` attaches this terminal right away (needs a terminal). macOS and Linux; see [Remote sessions](#remote-sessions--visdom-remote-and-visdom-push). |
 | `visdom init [...]` | Sets up this repository, the whole machine (`--global`) or a folder of checkouts (`--workspace`) — asked when no flag says which: tracing (`visdom trace init`, same flags), then registers the bazaar MCP server for the agent, then asks how your sessions are traced when that is yours to choose — and, through the AI Gateway, leaves the gateway ready to use. |
 | `visdom instructions [--agent <a>] [--mode <m>]` | Prints what an agent started here with `visdom` is told about Visdom's tools (see below). |
 | `visdom env [--agent <a>]` | Prints shell commands that send an agent you start *without* `visdom` through the AI Gateway: `source <(visdom env)`. |
@@ -946,6 +946,207 @@ An endpoint nobody knows is left out of the text and `null` in the object. When 
 cannot be asked, the others are what it said last time, with the reason on stderr. When
 no endpoint is known at all (not logged in, nothing set) it exits 1 with stdout empty.
 
+### Remote sessions — `visdom remote` and `visdom push`
+
+A remote session is Claude Code running in a pod of Visdom Orchestrator, with a terminal you can
+attach to from here. `visdom push` hands the Claude Code session you are in to one;
+`visdom remote start` starts a new one on the same checkout; `visdom remote ps`, `attach` and
+`stop` list them, connect this terminal to one and end one. These commands run on macOS and
+Linux; on Windows each says that it is not supported yet and exits 1.
+
+```sh
+visdom push                      # this folder's Claude Code session, resumed in a pod
+visdom remote start --attach     # a new session on this checkout, attached right away
+visdom remote ps
+# ID        PROJECT   STATE     ATTACHED  AGE    TITLE
+# 0194aaaa  payments  running   no        2h 5m  Fix the flaky build
+# 0195ffff  payments  starting  no        3m     api on main
+visdom remote attach 0194aaaa    # Ctrl-\ detaches; the session keeps running
+visdom remote stop 0195
+```
+
+#### Where the Orchestrator is
+
+The address is `VISDOM_ORCHESTRATOR_URL`, else `orchestrator_url` in the user config
+(`config.toml` in the Visdom config directory, see [Files](#files)), else what the suite
+publishes. It must be an `http(s)` address. `visdom endpoints` shows the one in use. When none is
+known, every command stops before sending anything:
+
+```sh
+visdom remote ps
+# visdom remote ps: the Visdom Orchestrator's address is not known: the suite does not publish it; set VISDOM_ORCHESTRATOR_URL, or `orchestrator_url` in ~/Library/Application Support/visdom/config.toml
+```
+
+#### The login
+
+The Orchestrator takes a Visdom account login (`visdom login`), not an API key. A key
+(`VISDOM_API_KEY` or `TRACEVAULT_API_KEY` in the environment, which wins over your login, or
+`api_key` in `.visdom/tracing.toml`) is refused, with what to unset; no login at all is refused
+with how to log in. The login's token must also carry the Orchestrator's audience,
+`orchestrator`; `visdom` reads the token's audiences and stops with what is missing instead of
+sending a request the Orchestrator would refuse with a bare 401. Before a command calls the
+Orchestrator it refreshes the token when less than ten minutes of it are left, so an upload does
+not outlive it. The token goes to the Orchestrator's address only; redirects are not followed.
+
+#### Project and agent
+
+A session runs in an Orchestrator project, as one of its agents. The project is the first of:
+
+1. `--project <slug, id or name>`;
+2. `project` under `[orchestrator]` in the checkout's `.visdom/config.toml`;
+3. the same in the user config;
+4. the only project open to you (archived ones do not count).
+
+```toml
+# .visdom/config.toml
+[orchestrator]
+project = "payments"
+```
+
+With several projects open to you and none named, the command stops and lists their slugs. The
+agent is `--agent <name or id>`, else the project's only agent with the Claude Code driver; with
+several, it lists them. The agent's container image must be tagged `capability:herdr`, which an
+interactive session needs; the Orchestrator refuses one without it, and `visdom` says so.
+
+#### `visdom remote ps [--json]`
+
+Lists your remote sessions, newest first: the id (its first eight characters, more when two
+sessions start alike), the project, the state (`starting` while the pod launches, `running`,
+`stopped` otherwise), whether a terminal is attached, the age and the title.
+`--json` prints a JSON array of the sessions as the Orchestrator lists them, full ids included,
+each with the `state` the table shows. With no session it prints `No remote sessions.` (or
+`[]`). It waits five seconds for the Orchestrator at most.
+
+#### `visdom remote attach [<id>]`
+
+Connects this terminal to a session's Claude Code. The session is named by a unique prefix of its
+id as `ps` shows it (in any case), or by its full id; without one, it is your only active
+session. A session whose pod is not running is started first, which the Orchestrator waits up to
+two minutes for. Keys, output and the window size are relayed until you press `Ctrl-\`, which
+detaches and leaves the session running:
+
+```sh
+visdom remote attach 0194
+# Connecting to remote session 0194aaaa-… (its pod is started first if it is not running)… Ctrl-\ detaches.
+# … Claude Code …
+# Detached; remote session 0194aaaa-… keeps running in its pod. Back with: visdom remote attach 0194aaaa-…
+```
+
+One terminal is attached at a time: a second one that attaches takes over, and the first says
+`Detached: another terminal attached to remote session …`. When the session ends it says so
+(`Remote session … ended (Completed).`); a connection that drops otherwise is an error that says
+how to attach again. Only the developer who started a session can attach to it. It needs a
+terminal on standard input.
+
+#### `visdom remote stop <id> [--yes]`
+
+Ends a session: its pod is stopped and the session is completed. The id is taken as for `attach`.
+It asks first, `Stop remote session … (title)? Its pod is stopped and the session ends. [y/N]`;
+`--yes` skips the question, and is needed when there is no terminal to ask on. It prints
+`Stopped remote session <id>.`; a no prints `Nothing was stopped.` and exits 1.
+
+#### `visdom push`
+
+`visdom push [--session <id>] [--agent <slug>] [--project <slug>] [--title <text>] [--yes] [--attach]`
+hands the Claude Code session of the folder you run it in to a remote session, which resumes the
+conversation (`claude --resume`) on the same code. It sends the Orchestrator one bundle,
+`handoff.tar.gz`, of at most 25 MB compressed, holding:
+
+- the repository: a git bundle of `HEAD` and the branch, so commits you have not pushed go too;
+- your uncommitted changes, staged or not, as a patch against `HEAD`;
+- the untracked files that are not ignored (symbolic links as links);
+- the session's transcript, `~/.claude/projects/<folder>/<session>.jsonl` (under
+  `CLAUDE_CONFIG_DIR` when that is set), and its side folder of subagent transcripts and tool
+  results. It is the session this folder wrote last, or the one whose id starts with `--session`.
+
+Nothing is written to the repository, its refs or its remote. The remote session runs at the
+repository's own path: a resumed Claude Code session reuses the absolute paths in its history,
+so the code has to be where they point. A path the Orchestrator refuses is refused here before
+anything is sent: under `/tmp`, `/home/node` (the pod's home), `/home` itself, a system directory
+(`/bin`, `/etc`, `/usr`, `/var`, …), `/workspace` or `/project-workspace`, or longer than 200
+bytes. Push from a checkout at another path then.
+
+Also refused before anything is sent: a folder outside a git repository, a repository without
+commits, one with submodules (`.gitmodules`) or Git LFS (`filter=lfs` in `.gitattributes`), and
+an API-key login. A bundle over 25 MB is not sent; when it holds untracked files, the message names the
+five largest, to ignore or remove.
+
+It shows what it will send and asks, on standard error:
+
+```text
+Push to https://orchestrator.example.com, project payments, agent coder v3
+  repository  /Users/me/src/api (branch fix-build), remote git@github.com:acme/api.git
+  commits     1 not on origin/fix-build
+  changes     1 file changed, not committed
+              src/build.rs
+  untracked   1 file, 2 KB
+                  2 KB  notes.txt
+  transcript  5f3c2a10 "Fix the flaky build", 412 KB
+  folder      /Users/me/src/api (in the remote session)
+  bundle      188 KB of 25.0 MB
+Send this to the Orchestrator? [y/N]
+```
+
+A no prints `Nothing was sent.` and exits 1. `--yes` sends without asking (the summary is still
+shown) and is needed when there is no terminal to ask on. Once the session exists, standard
+output says where it is:
+
+```text
+Remote session 0194aaaa-1111-7000-8000-000000000001: https://orchestrator.example.com/orchestrator/operate/chats/0194aaaa-1111-7000-8000-000000000001
+Attach to it with: visdom remote attach 0194aaaa-1111-7000-8000-000000000001
+```
+
+`--attach` attaches this terminal to it right away, as `visdom remote attach` does (it needs a
+terminal, checked before anything is sent). The title is `--title`, else the Claude Code
+session's own title, else `Handoff from <branch>`. A session whose pod did not start is reported
+with its page, where it can be retried, and exits 1.
+
+#### `visdom remote start`
+
+`visdom remote start [--agent <slug>] [--project <slug>] [--title <text>] [--yes] [--attach]`
+starts a new Claude Code session in a pod, on this repository and branch. It sends the same
+bundle as `visdom push` without a transcript, so Claude Code starts a new conversation; the
+summary, the question, `--yes`, `--attach`, the project and the agent are as for `visdom push`,
+and the title defaults to `<repo> on <branch>`.
+
+A new conversation has no paths to keep, so the session does not run at the repository's local
+path but in `/<user>/<workspace>/<project>/<repo>`:
+
+- `<user>`: your login's user name, `preferred_username` (the part before `@` of an email), else
+  the part of `email` before `@`, else `sub`;
+- `<workspace>`: `default`;
+- `<project>`: the Orchestrator project's slug;
+- `<repo>`: the name of the repository's folder.
+
+Each is lowercased, with every character outside `[a-z0-9._-]` replaced by `-`, so
+`Jan.Kowalski@example.com` working on `api` in `payments` gets `/jan.kowalski/default/payments/api`.
+A folder the Orchestrator refuses is refused before anything is sent: a user name that is a
+directory the Orchestrator reserves (`dev`, `tmp`, `usr`, `etc`, …), or a path over 200 bytes.
+
+#### Exit status
+
+`0` when the command did what it was asked. `2` when it was asked in a way it cannot do: no
+terminal to ask on and no `--yes` (`stop`, `push`, `start`), no terminal to attach
+(`attach`, `--attach`), or arguments it does not take. `1` for everything else, including a no
+to its question. Errors go to standard error, prefixed with the command
+(`visdom remote stop: …`); standard output carries only what was asked for.
+
+#### Current limits
+
+- **No login carries the `orchestrator` audience yet.** The Keycloak client `visdom-cli` does not
+  put it in the tokens it issues, so today every remote command stops at the login check:
+  ```text
+  visdom remote ps: your Visdom login does not carry the Orchestrator's audience (`orchestrator`); it carries: ai-tracing, control-plane, context, ai-gateway, account. The Keycloak client `visdom-cli` has to add that audience to the tokens it issues (ask your Visdom administrator); once it does, log in again: `visdom login --server-url <Control Plane address>`
+  ```
+  Once the client adds it, log in again.
+- **`visdom remote start` needs an Orchestrator that takes a bundle without a transcript**, which
+  the Orchestrator does not do yet; `visdom push` does not need it.
+- **Each session gets a fresh copy of the repository**, made from its bundle. There is no lasting
+  checkout per user that later sessions reuse: `git push` from a session the work that should
+  outlive it.
+- **The suite does not publish the Orchestrator's address yet**: set `VISDOM_ORCHESTRATOR_URL` or
+  `orchestrator_url`.
+
 ### Project attribution — `VISDOM_PROJECT` and `VISDOM_PROJECT_ATTRIBUTION`
 
 Two environment variables control which project captured events are attributed to, and who
@@ -1637,7 +1838,7 @@ All user-level files live in the Visdom config directory: `~/.config/visdom/` on
 |---|---|---|
 | `credentials.json` | `login` (mode `0600`) | Server URLs, access and refresh token. Private to the CLI: other programs use `visdom auth token`. |
 | `tracing.toml` | `init --global` | User-level tracing settings (the user context layer) |
-| `config.toml` | `visdom init`, by hand | The `visdom` launcher's settings (agent, tracing mode, gateway) |
+| `config.toml` | `visdom init`, by hand | The `visdom` launcher's settings (agent, tracing mode, gateway, the Orchestrator's address and project) |
 | `context.json` | `context … --user` | The user context layer (default location) |
 | `default_repo.toml` | `repo switch --user` | Machine-wide default repo binding |
 | `user_project.toml` | `project switch --user` | Machine-wide default project binding |
