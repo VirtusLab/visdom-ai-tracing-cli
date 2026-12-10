@@ -212,6 +212,36 @@ pub enum VisdomCommand {
         #[command(subcommand)]
         command: RemoteCommand,
     },
+    /// Hand this folder's Claude Code session to a remote session: the
+    /// checkout (commits, uncommitted changes, untracked files) and the
+    /// conversation go to Visdom Orchestrator, which resumes it in a pod at
+    /// the same path. Shows what will be sent and asks first. macOS and
+    /// Linux only.
+    Push {
+        /// The Claude Code session to hand over: a unique prefix of its id.
+        /// Default: the one this folder wrote last.
+        #[arg(long)]
+        session: Option<String>,
+        /// The Orchestrator agent to run it (its name). Default: the
+        /// project's only Claude Code agent.
+        #[arg(long)]
+        agent: Option<String>,
+        /// The Orchestrator project (slug, id or name). Default: `project`
+        /// under `[orchestrator]` in `.visdom/config.toml`, then in the user
+        /// config, then the only project open to you.
+        #[arg(long)]
+        project: Option<String>,
+        /// The remote session's title. Default: the Claude Code session's
+        /// title, else "Handoff from <branch>".
+        #[arg(long)]
+        title: Option<String>,
+        /// Send without asking. Needed when there is no terminal to ask on.
+        #[arg(long)]
+        yes: bool,
+        /// Attach this terminal to the remote session once it is created.
+        #[arg(long)]
+        attach: bool,
+    },
     /// Print what an agent started here with `visdom` is told about Visdom's
     /// tools: the tracing commands, the bazaar MCP server, the AI Gateway —
     /// each only if this session has it. Prints nothing when it has none.
@@ -394,6 +424,52 @@ mod tests {
         // Which session to stop is never guessed.
         assert!(VisdomCli::try_parse_from(["visdom", "remote", "stop"]).is_err());
         assert!(VisdomCli::try_parse_from(["visdom", "remote"]).is_err());
+    }
+
+    #[test]
+    fn parses_push() {
+        let cli = parse(&[
+            "visdom",
+            "push",
+            "--session",
+            "12ab",
+            "--agent",
+            "coder",
+            "--project",
+            "alpha",
+            "--title",
+            "Fix it",
+            "--yes",
+            "--attach",
+        ]);
+        match cli.command {
+            Some(VisdomCommand::Push {
+                session,
+                agent,
+                project,
+                title,
+                yes,
+                attach,
+            }) => {
+                assert_eq!(session.as_deref(), Some("12ab"));
+                assert_eq!(agent.as_deref(), Some("coder"));
+                assert_eq!(project.as_deref(), Some("alpha"));
+                assert_eq!(title.as_deref(), Some("Fix it"));
+                assert!(yes && attach);
+            }
+            _ => panic!("expected push"),
+        }
+        assert!(matches!(
+            parse(&["visdom", "push"]).command,
+            Some(VisdomCommand::Push {
+                session: None,
+                agent: None,
+                project: None,
+                title: None,
+                yes: false,
+                attach: false
+            })
+        ));
     }
 
     #[test]

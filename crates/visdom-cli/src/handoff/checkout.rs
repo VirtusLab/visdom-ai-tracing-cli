@@ -170,7 +170,7 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 

@@ -29,7 +29,7 @@ use visdom_cli::subscription;
 use visdom_cli::suite::PolicyState;
 use visdom_cli::surface::{self, Platform, Surface};
 use visdom_cli::update::{self, Gate};
-use visdom_cli::{config, interactive, remote};
+use visdom_cli::{config, interactive, push, remote};
 use visdom_cli::{doctor as checks, endpoints, env_alias, instructions, launch};
 
 fn main() {
@@ -173,6 +173,24 @@ fn main() {
         }
         Some(VisdomCommand::Endpoints { json }) => print_endpoints(&runtime, json),
         Some(VisdomCommand::Remote { command }) => remote_command(&runtime, command),
+        Some(VisdomCommand::Push {
+            session,
+            agent,
+            project,
+            title,
+            yes,
+            attach,
+        }) => push_command(
+            &runtime,
+            push::PushOptions {
+                session,
+                agent,
+                project,
+                title,
+                yes,
+                attach,
+            },
+        ),
         Some(VisdomCommand::Instructions { agent, mode }) => {
             let session = gather(
                 &Environment::current(),
@@ -1468,6 +1486,36 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
         Ok(code) => exit(code),
         Err(e) => {
             eprintln!("visdom {name}: {}", e.message());
+            exit(e.exit_code())
+        }
+    }
+}
+
+/// `visdom push`: as `visdom remote …`, errors on stderr prefixed with the
+/// command. What is sent is shown on stderr; stdout is the session created
+/// and how to reach it.
+fn push_command(runtime: &tokio::runtime::Runtime, options: push::PushOptions) -> ! {
+    if !cfg!(unix) {
+        eprintln!(
+            "visdom push: remote sessions are not supported on Windows yet: use macOS or Linux"
+        );
+        exit(1);
+    }
+    let done = push::push(
+        &Environment::current(),
+        runtime,
+        &options,
+        push::Terminal::current(),
+        push::ask_send_on_terminal,
+    );
+    match done {
+        Ok(push::Pushed::Created(_)) => exit(0),
+        Ok(push::Pushed::Declined) => {
+            eprintln!("Nothing was sent.");
+            exit(1)
+        }
+        Err(e) => {
+            eprintln!("visdom push: {}", e.message());
             exit(e.exit_code())
         }
     }
