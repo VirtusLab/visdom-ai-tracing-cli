@@ -162,11 +162,7 @@ pub fn ps_json(sessions: &[RemoteSession]) -> String {
 /// A full session id (a UUID: 8-4-4-4-12 hex digits), as opposed to a
 /// prefix of one.
 pub fn is_full_id(wanted: &str) -> bool {
-    let groups: Vec<&str> = wanted.split('-').collect();
-    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
-        && groups
-            .iter()
-            .all(|g| g.chars().all(|c| c.is_ascii_hexdigit()))
+    wanted.len() == 36 && uuid::Uuid::parse_str(wanted).is_ok()
 }
 
 /// The active session `wanted` names: the one whose id it begins (in any
@@ -265,38 +261,26 @@ pub enum Consent {
     Ask,
 }
 
-/// `--yes` stops without asking; otherwise there must be a terminal to ask
-/// on, or it is a usage error. Decided before anything is sent.
-pub fn consent(yes: bool, terminal: bool) -> Result<Consent, RemoteError> {
+/// What `visdom remote stop` says when it has nobody to ask.
+pub const STOP_NEEDS_TERMINAL: &str = "stopping a remote session asks first, and there is no \
+                                       terminal to ask on: pass --yes to stop it without asking";
+
+/// `--yes` goes ahead without asking; otherwise there must be a terminal to
+/// ask on, or it is a usage error saying `usage`. Decided before anything is
+/// sent.
+pub fn consent(yes: bool, terminal: bool, usage: &str) -> Result<Consent, RemoteError> {
     match (yes, terminal) {
         (true, _) => Ok(Consent::Given),
         (false, true) => Ok(Consent::Ask),
-        (false, false) => Err(RemoteError::Usage(
-            "stopping a remote session asks first, and there is no terminal to ask on: pass \
-             --yes to stop it without asking"
-                .to_string(),
-        )),
+        (false, false) => Err(RemoteError::Usage(usage.to_string())),
     }
 }
 
-/// Asks on `out` whether to stop session `id` and reads the answer from
+/// Asks `question` on `out`, followed by `[y/N]`, and reads the answer from
 /// `input`: `y` or `yes` (any case) is yes; anything else, or the end of
 /// input, is no.
-pub fn ask_stop(
-    id: &str,
-    title: Option<&str>,
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-) -> bool {
-    let title = title
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| format!(" ({t})"))
-        .unwrap_or_default();
-    let _ = write!(
-        out,
-        "Stop remote session {id}{title}? Its pod is stopped and the session ends. [y/N] "
-    );
+pub fn confirm(question: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> bool {
+    let _ = write!(out, "{question} [y/N] ");
     let _ = out.flush();
     let mut answer = String::new();
     match input.read_line(&mut answer) {
@@ -308,15 +292,41 @@ pub fn ask_stop(
     }
 }
 
-/// [`ask_stop`] on the terminal: the question on stderr, the answer from
+/// [`confirm`] on the terminal: the question on stderr, the answer from
 /// stdin.
-pub fn ask_stop_on_terminal(id: &str, title: Option<&str>) -> bool {
-    ask_stop(
-        id,
-        title,
+pub fn confirm_on_terminal(question: &str) -> bool {
+    confirm(
+        question,
         &mut std::io::stdin().lock(),
         &mut std::io::stderr(),
     )
+}
+
+/// The question [`ask_stop`] asks.
+fn stop_question(id: &str, title: Option<&str>) -> String {
+    let title = title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| format!(" ({t})"))
+        .unwrap_or_default();
+    format!("Stop remote session {id}{title}? Its pod is stopped and the session ends.")
+}
+
+/// Asks on `out` whether to stop session `id` and reads the answer from
+/// `input`, as [`confirm`] does.
+pub fn ask_stop(
+    id: &str,
+    title: Option<&str>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> bool {
+    confirm(&stop_question(id, title), input, out)
+}
+
+/// [`ask_stop`] on the terminal: the question on stderr, the answer from
+/// stdin.
+pub fn ask_stop_on_terminal(id: &str, title: Option<&str>) -> bool {
+    confirm_on_terminal(&stop_question(id, title))
 }
 
 /// `visdom remote ps`: what to print on stdout.
@@ -353,7 +363,7 @@ pub fn stop(
     terminal: bool,
     ask: impl FnOnce(&str, Option<&str>) -> bool,
 ) -> Result<Stopped, RemoteError> {
-    let consent = consent(yes, terminal)?;
+    let consent = consent(yes, terminal, STOP_NEEDS_TERMINAL)?;
     let orchestrator = orchestrator::connect(env, runtime)?;
     let (id, title) = runtime.block_on(stop_target(&orchestrator, wanted))?;
     if consent == Consent::Ask && !ask(&id, title.as_deref()) {
@@ -648,6 +658,7 @@ mod tests {
 
     #[test]
     fn stopping_without_a_terminal_or_yes_is_a_usage_error() {
+        let consent = |yes, terminal| consent(yes, terminal, STOP_NEEDS_TERMINAL);
         let err = consent(false, false).unwrap_err();
         assert!(matches!(err, RemoteError::Usage(_)), "{err:?}");
         assert!(err.message().contains("--yes"), "{err:?}");

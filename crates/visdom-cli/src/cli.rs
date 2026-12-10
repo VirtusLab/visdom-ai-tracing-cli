@@ -6,6 +6,7 @@ use tracevault_cli::cli::{AuthCmd, Command, InitArgs, LoginArgs};
 
 use crate::billing::Billing;
 use crate::mode::TracingMode;
+use crate::push::PushOptions;
 use crate::surface::Surface;
 
 #[derive(Parser)]
@@ -110,26 +111,52 @@ pub enum RemoteCommand {
     /// files) goes to Visdom Orchestrator, without a conversation, and the
     /// session runs in /<user>/<workspace>/<project>/<repo>. Shows what will
     /// be sent and asks first.
+    #[command(mut_arg("title", |a| a.help(
+        "The remote session's title. Default: \"<repo> on <branch>\""
+    )))]
     Start {
-        /// The Orchestrator agent to run it (its name). Default: the
-        /// project's only Claude Code agent.
-        #[arg(long)]
-        agent: Option<String>,
-        /// The Orchestrator project (slug, id or name). Default: `project`
-        /// under `[orchestrator]` in `.visdom/config.toml`, then in the user
-        /// config, then the only project open to you.
-        #[arg(long)]
-        project: Option<String>,
-        /// The remote session's title. Default: "<repo> on <branch>".
-        #[arg(long)]
-        title: Option<String>,
-        /// Send without asking. Needed when there is no terminal to ask on.
-        #[arg(long)]
-        yes: bool,
-        /// Attach this terminal to the remote session once it is created.
-        #[arg(long)]
-        attach: bool,
+        #[command(flatten)]
+        args: SessionArgs,
     },
+}
+
+/// The flags `visdom push` and `visdom remote start` share.
+#[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionArgs {
+    /// The Orchestrator agent to run it (its name). Default: the project's
+    /// only Claude Code agent.
+    #[arg(long)]
+    pub agent: Option<String>,
+    /// The Orchestrator project (slug, id or name). Default: `project` under
+    /// `[orchestrator]` in `.visdom/config.toml`, then in the user config,
+    /// then the only project open to you.
+    #[arg(long)]
+    pub project: Option<String>,
+    /// The remote session's title. Default: the Claude Code session's title,
+    /// else "Handoff from <branch>".
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Send without asking. Needed when there is no terminal to ask on.
+    #[arg(long)]
+    pub yes: bool,
+    /// Attach this terminal to the remote session once it is created.
+    #[arg(long)]
+    pub attach: bool,
+}
+
+impl SessionArgs {
+    /// What `visdom push` (with the Claude Code `session` it hands over) or
+    /// `visdom remote start` (with none) runs with.
+    pub fn options(self, session: Option<String>) -> PushOptions {
+        PushOptions {
+            session,
+            agent: self.agent,
+            project: self.project,
+            title: self.title,
+            yes: self.yes,
+            attach: self.attach,
+        }
+    }
 }
 
 impl RemoteCommand {
@@ -250,25 +277,8 @@ pub enum VisdomCommand {
         /// Default: the one this folder wrote last.
         #[arg(long)]
         session: Option<String>,
-        /// The Orchestrator agent to run it (its name). Default: the
-        /// project's only Claude Code agent.
-        #[arg(long)]
-        agent: Option<String>,
-        /// The Orchestrator project (slug, id or name). Default: `project`
-        /// under `[orchestrator]` in `.visdom/config.toml`, then in the user
-        /// config, then the only project open to you.
-        #[arg(long)]
-        project: Option<String>,
-        /// The remote session's title. Default: the Claude Code session's
-        /// title, else "Handoff from <branch>".
-        #[arg(long)]
-        title: Option<String>,
-        /// Send without asking. Needed when there is no terminal to ask on.
-        #[arg(long)]
-        yes: bool,
-        /// Attach this terminal to the remote session once it is created.
-        #[arg(long)]
-        attach: bool,
+        #[command(flatten)]
+        args: SessionArgs,
     },
     /// Print what an agent started here with `visdom` is told about Visdom's
     /// tools: the tracing commands, the bazaar MCP server, the AI Gateway —
@@ -475,22 +485,20 @@ mod tests {
                 "--attach",
             ]),
             RemoteCommand::Start {
-                agent: Some("coder".into()),
-                project: Some("alpha".into()),
-                title: Some("Explore".into()),
-                yes: true,
-                attach: true,
+                args: SessionArgs {
+                    agent: Some("coder".into()),
+                    project: Some("alpha".into()),
+                    title: Some("Explore".into()),
+                    yes: true,
+                    attach: true,
+                }
             }
         );
         let bare = command(&["visdom", "remote", "start"]);
         assert_eq!(
             bare,
             RemoteCommand::Start {
-                agent: None,
-                project: None,
-                title: None,
-                yes: false,
-                attach: false,
+                args: SessionArgs::default()
             }
         );
         assert_eq!(bare.name(), "remote start");
@@ -519,11 +527,14 @@ mod tests {
         match cli.command {
             Some(VisdomCommand::Push {
                 session,
-                agent,
-                project,
-                title,
-                yes,
-                attach,
+                args:
+                    SessionArgs {
+                        agent,
+                        project,
+                        title,
+                        yes,
+                        attach,
+                    },
             }) => {
                 assert_eq!(session.as_deref(), Some("12ab"));
                 assert_eq!(agent.as_deref(), Some("coder"));
@@ -537,11 +548,13 @@ mod tests {
             parse(&["visdom", "push"]).command,
             Some(VisdomCommand::Push {
                 session: None,
-                agent: None,
-                project: None,
-                title: None,
-                yes: false,
-                attach: false
+                args: SessionArgs {
+                    agent: None,
+                    project: None,
+                    title: None,
+                    yes: false,
+                    attach: false
+                }
             })
         ));
     }

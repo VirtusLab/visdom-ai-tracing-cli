@@ -16,6 +16,7 @@ use tracevault_cli::commands::auth::TokenOutput;
 
 use crate::config::{RepoConfig, UserConfig};
 use crate::doctor::Environment;
+use crate::gateway::{parse, pick_named, NamedProject};
 
 /// The audience the Orchestrator requires in a token (its
 /// `VP_OIDC_AUDIENCE`, `orchestrator` in its Helm chart). It checks `aud`
@@ -92,11 +93,12 @@ pub struct Handoff {
 }
 
 /// A chat the Orchestrator created.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Chat {
     pub id: String,
     /// Set when the chat exists but its pod did not start; the chat page
     /// offers a retry.
+    #[serde(default)]
     pub pod_launch_error: Option<String>,
 }
 
@@ -155,12 +157,36 @@ struct Failure {
 }
 
 /// The server's answer to a refused call (RFC 7807: `code`, `detail`).
-#[derive(Default, Deserialize)]
-struct Problem {
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct Problem {
     #[serde(default)]
-    code: Option<String>,
+    pub(crate) code: Option<String>,
     #[serde(default)]
-    detail: Option<String>,
+    pub(crate) detail: Option<String>,
+}
+
+/// What a developer whose login the Orchestrator refused (401) is told to do.
+pub(crate) const LOG_IN_AGAIN: &str = "log in again with `visdom login`";
+
+impl Problem {
+    /// The problem a refusal's body holds; none of it when the body is not
+    /// one.
+    pub(crate) fn from_body(body: &[u8]) -> Problem {
+        serde_json::from_slice(body).unwrap_or_default()
+    }
+
+    /// `answered {status} ({code}): {detail}`, the code and the detail when
+    /// the body has them.
+    pub(crate) fn answered(&self, status: u16) -> String {
+        let mut message = format!("answered {status}");
+        if let Some(code) = &self.code {
+            message.push_str(&format!(" ({code})"));
+        }
+        if let Some(detail) = &self.detail {
+            message.push_str(&format!(": {detail}"));
+        }
+        message
+    }
 }
 
 /// The innermost cause of `e` ("Connection refused (os error 61)"), which
@@ -171,10 +197,6 @@ fn root_cause(e: &(dyn std::error::Error + 'static)) -> String {
         cause = source;
     }
     cause.to_string()
-}
-
-fn parse<T: for<'de> Deserialize<'de>>(step: &str, body: &str) -> Result<T, String> {
-    serde_json::from_str(body).map_err(|e| format!("{step}: unreadable answer ({e})"))
 }
 
 /// The Orchestrator's code for an interactive chat whose agent's container
@@ -250,18 +272,12 @@ impl Orchestrator {
         if (200..300).contains(&status) {
             return Ok(body);
         }
-        let problem: Problem = serde_json::from_str(&body).unwrap_or_default();
-        let mut message = format!("{step}: the Orchestrator answered {status}");
-        if let Some(code) = &problem.code {
-            message.push_str(&format!(" ({code})"));
-        }
-        if let Some(detail) = &problem.detail {
-            message.push_str(&format!(": {detail}"));
-        }
+        let problem = Problem::from_body(body.as_bytes());
+        let mut message = format!("{step}: the Orchestrator {}", problem.answered(status));
         if status == 401 {
-            message.push_str(
-                "; it did not accept your Visdom login: log in again with `visdom login`",
-            );
+            message.push_str(&format!(
+                "; it did not accept your Visdom login: {LOG_IN_AGAIN}"
+            ));
         }
         Err(Failure {
             status: Some(status),
@@ -357,12 +373,6 @@ impl Orchestrator {
         title: &str,
         handoff: Option<&Handoff>,
     ) -> Result<Chat, String> {
-        #[derive(Deserialize)]
-        struct Created {
-            id: String,
-            #[serde(default)]
-            pod_launch_error: Option<String>,
-        }
         let step = "creating the chat";
         let mut payload = serde_json::json!({
             "agent_id": agent.id,
@@ -388,11 +398,7 @@ impl Orchestrator {
                     Some(NO_HERDR) => no_herdr(agent, &f.message),
                     _ => f.message,
                 })?;
-        let created: Created = parse(step, &body)?;
-        Ok(Chat {
-            id: created.id,
-            pod_launch_error: created.pod_launch_error,
-        })
+        parse(step, &body)
     }
 
     /// The developer's interactive chats, newest first as the Orchestrator
@@ -584,36 +590,38 @@ pub fn project_setting(env: &Environment, flag: Option<&str>) -> Result<Option<S
     Ok(configured_project(flag, &repo, &user))
 }
 
+impl NamedProject for Project {
+    fn slug(&self) -> &str {
+        &self.slug
+    }
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 /// The project to use: the configured one (its slug, id or name), else the
 /// only one there is. Otherwise the choice is the developer's, and the error
 /// names what to choose from.
 pub fn pick_project(configured: Option<&str>, projects: &[Project]) -> Result<Project, String> {
-    let names = || listed(projects.iter().map(|p| p.slug.as_str()));
-    if projects.is_empty() {
-        return Err(
-            "the Orchestrator lists no project open to you: ask a project operator to grant you \
-             access to one"
-                .to_string(),
-        );
-    }
-    match configured.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(wanted) => projects
-            .iter()
-            .find(|p| p.slug == wanted || p.id == wanted || p.name == wanted)
-            .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "the Orchestrator has no project `{wanted}` open to you (it lists: {})",
-                    names()
-                )
-            }),
-        None if projects.len() == 1 => Ok(projects[0].clone()),
-        None => Err(format!(
-            "several Orchestrator projects are open to you ({}): choose one with --project, or \
-             set `project` under `[orchestrator]` in .visdom/config.toml or in your visdom config",
-            names()
-        )),
-    }
+    pick_named(
+        configured,
+        projects,
+        "the Orchestrator lists no project open to you: ask a project operator to grant you \
+         access to one",
+        |wanted, names| {
+            format!("the Orchestrator has no project `{wanted}` open to you (it lists: {names})")
+        },
+        |names| {
+            format!(
+                "several Orchestrator projects are open to you ({names}): choose one with \
+                 --project, or set `project` under `[orchestrator]` in .visdom/config.toml or in \
+                 your visdom config"
+            )
+        },
+    )
 }
 
 /// The agent to use: the one asked for (its name or id), else the only one.

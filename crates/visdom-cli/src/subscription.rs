@@ -743,10 +743,7 @@ pub fn managed_settings_path() -> PathBuf {
 /// Claude Code's own settings directory: `CLAUDE_CONFIG_DIR`, else
 /// `~/.claude`.
 fn claude_config_dir(home: &Path) -> PathBuf {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".claude"))
+    crate::handoff::transcript::claude_dir(std::env::var_os("CLAUDE_CONFIG_DIR"), home)
 }
 
 fn read_json(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {

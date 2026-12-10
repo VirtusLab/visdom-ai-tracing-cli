@@ -173,24 +173,9 @@ fn main() {
         }
         Some(VisdomCommand::Endpoints { json }) => print_endpoints(&runtime, json),
         Some(VisdomCommand::Remote { command }) => remote_command(&runtime, command),
-        Some(VisdomCommand::Push {
-            session,
-            agent,
-            project,
-            title,
-            yes,
-            attach,
-        }) => push_command(
-            &runtime,
-            push::PushOptions {
-                session,
-                agent,
-                project,
-                title,
-                yes,
-                attach,
-            },
-        ),
+        Some(VisdomCommand::Push { session, args }) => {
+            push_command(&runtime, args.options(session))
+        }
         Some(VisdomCommand::Instructions { agent, mode }) => {
             let session = gather(
                 &Environment::current(),
@@ -1443,73 +1428,76 @@ fn print_endpoints(runtime: &tokio::runtime::Runtime, json: bool) -> ! {
 /// `visdom remote …`: errors on stderr, prefixed with the command; only
 /// what was asked for on stdout.
 fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> ! {
-    let name = command.name();
+    run_remote(command.name(), || {
+        let env = Environment::current();
+        match command {
+            RemoteCommand::Ps { json } => remote::ps(&env, runtime, json).map(|out| {
+                print!("{out}");
+                0
+            }),
+            RemoteCommand::Stop { id, yes } => remote::stop(
+                &env,
+                runtime,
+                &id,
+                yes,
+                interactive::is_interactive(),
+                remote::ask_stop_on_terminal,
+            )
+            .map(|stopped| match stopped {
+                remote::Stopped::Completed(id) => {
+                    println!("Stopped remote session {id}.");
+                    0
+                }
+                remote::Stopped::Declined => {
+                    eprintln!("Nothing was stopped.");
+                    1
+                }
+            }),
+            RemoteCommand::Attach { id } => remote::attach(
+                &env,
+                runtime,
+                id.as_deref().unwrap_or_default(),
+                std::io::IsTerminal::is_terminal(&std::io::stdin()),
+            )
+            .map(|()| 0),
+            RemoteCommand::Start { args } => start::start(
+                &env,
+                runtime,
+                &args.options(None),
+                push::Terminal::current(),
+                push::ask_send_on_terminal,
+            )
+            .map(sent),
+        }
+    })
+}
+
+/// `visdom push`: as `visdom remote …`, errors on stderr prefixed with the
+/// command. What is sent is shown on stderr; stdout is the session created
+/// and how to reach it.
+fn push_command(runtime: &tokio::runtime::Runtime, options: push::PushOptions) -> ! {
+    run_remote("push", || {
+        push::push(
+            &Environment::current(),
+            runtime,
+            &options,
+            push::Terminal::current(),
+            push::ask_send_on_terminal,
+        )
+        .map(sent)
+    })
+}
+
+/// Runs the remote-session command `visdom {name}` and exits with its code:
+/// refused on Windows; an error on stderr, prefixed with the command.
+fn run_remote(name: &str, run: impl FnOnce() -> Result<i32, remote::RemoteError>) -> ! {
     if !cfg!(unix) {
         eprintln!(
             "visdom {name}: remote sessions are not supported on Windows yet: use macOS or Linux"
         );
         exit(1);
     }
-    let env = Environment::current();
-    let done = match command {
-        RemoteCommand::Ps { json } => remote::ps(&env, runtime, json).map(|out| {
-            print!("{out}");
-            0
-        }),
-        RemoteCommand::Stop { id, yes } => remote::stop(
-            &env,
-            runtime,
-            &id,
-            yes,
-            interactive::is_interactive(),
-            remote::ask_stop_on_terminal,
-        )
-        .map(|stopped| match stopped {
-            remote::Stopped::Completed(id) => {
-                println!("Stopped remote session {id}.");
-                0
-            }
-            remote::Stopped::Declined => {
-                eprintln!("Nothing was stopped.");
-                1
-            }
-        }),
-        RemoteCommand::Attach { id } => remote::attach(
-            &env,
-            runtime,
-            id.as_deref().unwrap_or_default(),
-            std::io::IsTerminal::is_terminal(&std::io::stdin()),
-        )
-        .map(|()| 0),
-        RemoteCommand::Start {
-            agent,
-            project,
-            title,
-            yes,
-            attach,
-        } => start::start(
-            &env,
-            runtime,
-            &push::PushOptions {
-                session: None,
-                agent,
-                project,
-                title,
-                yes,
-                attach,
-            },
-            push::Terminal::current(),
-            push::ask_send_on_terminal,
-        )
-        .map(|started| match started {
-            push::Pushed::Created(_) => 0,
-            push::Pushed::Declined => {
-                eprintln!("Nothing was sent.");
-                1
-            }
-        }),
-    };
-    match done {
+    match run() {
         Ok(code) => exit(code),
         Err(e) => {
             eprintln!("visdom {name}: {}", e.message());
@@ -1518,32 +1506,13 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
     }
 }
 
-/// `visdom push`: as `visdom remote …`, errors on stderr prefixed with the
-/// command. What is sent is shown on stderr; stdout is the session created
-/// and how to reach it.
-fn push_command(runtime: &tokio::runtime::Runtime, options: push::PushOptions) -> ! {
-    if !cfg!(unix) {
-        eprintln!(
-            "visdom push: remote sessions are not supported on Windows yet: use macOS or Linux"
-        );
-        exit(1);
-    }
-    let done = push::push(
-        &Environment::current(),
-        runtime,
-        &options,
-        push::Terminal::current(),
-        push::ask_send_on_terminal,
-    );
-    match done {
-        Ok(push::Pushed::Created(_)) => exit(0),
-        Ok(push::Pushed::Declined) => {
+/// The exit code once a session was sent (0), or, saying so, not (1).
+fn sent(pushed: push::Pushed) -> i32 {
+    match pushed {
+        push::Pushed::Created(_) => 0,
+        push::Pushed::Declined => {
             eprintln!("Nothing was sent.");
-            exit(1)
-        }
-        Err(e) => {
-            eprintln!("visdom push: {}", e.message());
-            exit(e.exit_code())
+            1
         }
     }
 }
