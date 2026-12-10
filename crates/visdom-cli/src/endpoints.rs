@@ -113,15 +113,7 @@ pub fn find(env: &Environment, runtime: &tokio::runtime::Runtime) -> Result<Foun
     let login_control_plane = tracevault_cli::credentials::login_control_plane();
     let suite_url = login_control_plane.clone().or_else(|| tracing_url.clone());
     let (mut suite, unreachable) = match &suite_url {
-        Some(url) => {
-            let published = runtime.block_on(suite::fetch_suite_map(&http_client(), url));
-            let map = suite::suite_map_or_remembered(
-                &published,
-                url,
-                &suite::suite_cache_path_in(&env.config_root),
-            );
-            (map, published.err())
-        }
+        Some(url) => ask_suite(env, runtime, url),
         None => (SuiteMap::default(), None),
     };
     if suite.control_plane_url.is_none() {
@@ -134,6 +126,22 @@ pub fn find(env: &Environment, runtime: &tokio::runtime::Runtime) -> Result<Foun
             .map(|why| format!("{why}; the rest is what it said last time")),
         unreachable,
     })
+}
+
+/// What the suite at `url` publishes, else what it said last time, and why it
+/// could not be asked.
+fn ask_suite(
+    env: &Environment,
+    runtime: &tokio::runtime::Runtime,
+    url: &str,
+) -> (SuiteMap, Option<String>) {
+    let published = runtime.block_on(suite::fetch_suite_map(&http_client(), url));
+    let map = suite::suite_map_or_remembered(
+        &published,
+        url,
+        &suite::suite_cache_path_in(&env.config_root),
+    );
+    (map, published.err())
 }
 
 /// Where an Orchestrator address set on this machine was set.
@@ -183,9 +191,16 @@ pub struct Published {
 
 /// Visdom Orchestrator's address, for the commands that talk to it, in the
 /// order `visdom endpoints` uses. `Err` says what to set when nobody names it.
-pub fn orchestrator_url(
+///
+/// When nothing on this machine names it, the suite is asked at
+/// `suite_url()`: the address of the login the caller has read, once, for
+/// its token. Reading the credentials again here could find another login,
+/// made meanwhile in another terminal, and pair its installation's
+/// Orchestrator with the first one's token. `suite_url` is called only then.
+pub fn orchestrator_url_for(
     env: &Environment,
     runtime: &tokio::runtime::Runtime,
+    suite_url: impl FnOnce() -> Result<String, String>,
 ) -> Result<String, String> {
     let user = config::load_user_config_in(&env.config_root)?;
     resolve_orchestrator_url(
@@ -193,9 +208,10 @@ pub fn orchestrator_url(
         &user,
         &config::user_config_path_in(&env.config_root),
         || {
-            find(env, runtime).map(|found| Published {
-                url: found.endpoints.orchestrator_url,
-                unreachable: found.unreachable,
+            let (suite, unreachable) = ask_suite(env, runtime, &suite_url()?);
+            Ok(Published {
+                url: suite.orchestrator_url,
+                unreachable,
             })
         },
     )
@@ -267,6 +283,57 @@ mod tests {
                 unreachable: None,
             })
         }
+    }
+
+    fn env_in(config_root: &Path, orchestrator_url: Option<&str>) -> Environment {
+        Environment {
+            cwd: config_root.to_path_buf(),
+            home: config_root.to_path_buf(),
+            config_root: config_root.to_path_buf(),
+            codex_home: config_root.join(".codex"),
+            agent: None,
+            bazaar_url: None,
+            mode: None,
+            gateway_url: None,
+            control_plane_url: None,
+            orchestrator_url: orchestrator_url.map(str::to_string),
+            gateway_project: None,
+            gateway_model: None,
+            gateway_billing: None,
+            surface: None,
+        }
+    }
+
+    #[test]
+    fn the_suite_asked_is_the_one_the_login_read_once_is_for() {
+        let server = crate::test_http::MockServer::start(&[(
+            "GET /api/v1/auth/public-config",
+            200,
+            r#"{"orchestrator_url":"https://orch.example.com/"}"#,
+        )]);
+        let root = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let url = orchestrator_url_for(&env_in(root.path(), None), &runtime, || {
+            Ok(server.url.clone())
+        });
+        assert_eq!(url, Ok("https://orch.example.com".to_string()));
+        assert_eq!(server.routes(), ["GET /api/v1/auth/public-config"]);
+    }
+
+    #[test]
+    fn a_login_that_cannot_be_had_is_the_error_when_the_suite_must_be_asked() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let err = orchestrator_url_for(&env_in(root.path(), None), &runtime, || {
+            Err("not logged in".to_string())
+        });
+        assert_eq!(err, Err("not logged in".to_string()));
+        // An address set here needs no login to be found.
+        let env = env_in(root.path(), Some("https://orch.env.example.com"));
+        let url = orchestrator_url_for(&env, &runtime, || -> Result<String, String> {
+            panic!("the login is not read for an address set here")
+        });
+        assert_eq!(url, Ok("https://orch.env.example.com".to_string()));
     }
 
     const UNREACHABLE: &str = "https://cp.example.com could not be asked for it: HTTP 503";
