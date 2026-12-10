@@ -33,6 +33,9 @@ pub struct UserConfig {
     /// Visdom Orchestrator's address, when the server does not publish it.
     #[serde(default)]
     pub orchestrator_url: Option<String>,
+    /// The Orchestrator project remote sessions run in.
+    #[serde(default)]
+    pub orchestrator: OrchestratorConfig,
     /// Per-agent executable overrides.
     #[serde(default)]
     pub agents: AgentCommands,
@@ -77,6 +80,17 @@ impl GatewayConfig {
     }
 }
 
+/// `[orchestrator]`, in the user config or a repository's: where remote
+/// sessions run. The Orchestrator's address is `orchestrator_url`, at the top
+/// of the user config.
+#[derive(Debug, Default, Deserialize)]
+pub struct OrchestratorConfig {
+    /// The Orchestrator project (its slug, id or name) a remote session is
+    /// created in; `--project` still wins.
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
 /// `[agents]`: the executable to run for an agent instead of the default.
 #[derive(Debug, Default, Deserialize)]
 pub struct AgentCommands {
@@ -112,6 +126,9 @@ pub struct RepoConfig {
     pub surface: Option<Surface>,
     #[serde(default)]
     pub gateway: RepoGatewayConfig,
+    /// The Orchestrator project this repository's remote sessions run in.
+    #[serde(default)]
+    pub orchestrator: OrchestratorConfig,
 }
 
 /// `[gateway]` in a repository: the gateway project this repository belongs to.
@@ -458,6 +475,23 @@ mod tests {
         assert_eq!(repo.tracing_mode, Some(TracingMode::Hooks));
         assert_eq!(repo.gateway.project.as_deref(), Some("beta"));
         assert_eq!(repo.agent, None);
+    }
+
+    #[test]
+    fn both_config_files_name_an_orchestrator_project() {
+        let user: UserConfig = toml::from_str(
+            "orchestrator_url = \"https://orch.example.com\"\n\n[orchestrator]\nproject = \"alpha\"\n",
+        )
+        .unwrap();
+        assert_eq!(user.orchestrator.project.as_deref(), Some("alpha"));
+        assert_eq!(
+            user.orchestrator_url.as_deref(),
+            Some("https://orch.example.com")
+        );
+        let repo: RepoConfig = toml::from_str("[orchestrator]\nproject = \"beta\"\n").unwrap();
+        assert_eq!(repo.orchestrator.project.as_deref(), Some("beta"));
+        assert_eq!(UserConfig::default().orchestrator.project, None);
+        assert_eq!(RepoConfig::default().orchestrator.project, None);
     }
 
     #[test]
