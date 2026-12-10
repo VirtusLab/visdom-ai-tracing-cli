@@ -30,7 +30,6 @@ pub const WORKSPACE: &str = "default";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Names {
     pub user: String,
-    pub workspace: String,
     pub repo: String,
 }
 
@@ -41,7 +40,7 @@ impl Names {
     pub fn workdir(&self, project: &str) -> Result<String, String> {
         let slug = path_safe(project)
             .ok_or_else(|| format!("the project's slug `{project}` cannot name a folder"))?;
-        let path = format!("/{}/{}/{slug}/{}", self.user, self.workspace, self.repo);
+        let path = format!("/{}/{WORKSPACE}/{slug}/{}", self.user, self.repo);
         orchestrator::validate_workdir(&path).map_err(|why| {
             format!(
                 "the Orchestrator cannot run this session in {path}: {why}. `visdom remote start` \
@@ -60,7 +59,7 @@ impl Names {
 ///   verified: they name a folder, they decide nothing):
 ///   `preferred_username`, its part before `@` when it is an email; else
 ///   the part of `email` before `@`; else `sub`.
-/// - `workspace`: [`WORKSPACE`].
+/// - `workspace`: [`WORKSPACE`], added by [`Names::workdir`].
 /// - `project`: the chosen Orchestrator project's slug (Orchestrator
 ///   projects mirror Control Plane's), added by [`Names::workdir`].
 /// - `repo`: the name of the repository root's folder (`repo_root`).
@@ -82,11 +81,7 @@ pub fn names(token: &str, repo_root: &Path) -> Result<Names, String> {
             repo_root.display()
         )
     })?;
-    Ok(Names {
-        user,
-        workspace: WORKSPACE.to_string(),
-        repo,
-    })
+    Ok(Names { user, repo })
 }
 
 /// The user name in a login's claims, as [`names`] takes it.
@@ -217,7 +212,6 @@ mod tests {
             names,
             Names {
                 user: "jan".into(),
-                workspace: "default".into(),
                 repo: "my-repo".into(),
             }
         );
@@ -241,7 +235,6 @@ mod tests {
     fn named(user: &str) -> Names {
         Names {
             user: user.into(),
-            workspace: WORKSPACE.into(),
             repo: "r".into(),
         }
     }

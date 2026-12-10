@@ -173,24 +173,9 @@ fn main() {
         }
         Some(VisdomCommand::Endpoints { json }) => print_endpoints(&runtime, json),
         Some(VisdomCommand::Remote { command }) => remote_command(&runtime, command),
-        Some(VisdomCommand::Push {
-            session,
-            agent,
-            project,
-            title,
-            yes,
-            attach,
-        }) => push_command(
-            &runtime,
-            push::PushOptions {
-                session,
-                agent,
-                project,
-                title,
-                yes,
-                attach,
-            },
-        ),
+        Some(VisdomCommand::Push { session, args }) => {
+            push_command(&runtime, args.options(session))
+        }
         Some(VisdomCommand::Instructions { agent, mode }) => {
             let session = gather(
                 &Environment::current(),
@@ -1475,23 +1460,10 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
                 std::io::IsTerminal::is_terminal(&std::io::stdin()),
             )
             .map(|()| 0),
-            RemoteCommand::Start {
-                agent,
-                project,
-                title,
-                yes,
-                attach,
-            } => start::start(
+            RemoteCommand::Start { args } => start::start(
                 &env,
                 runtime,
-                &push::PushOptions {
-                    session: None,
-                    agent,
-                    project,
-                    title,
-                    yes,
-                    attach,
-                },
+                &args.options(None),
                 push::Terminal::current(),
                 push::ask_send_on_terminal,
             )

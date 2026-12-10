@@ -639,7 +639,6 @@ mod tests {
         local.transcript = None;
         local.workdir = Workdir::Named(start::Names {
             user: "jan".into(),
-            workspace: "default".into(),
             repo: "my-repo".into(),
         });
         local
@@ -993,7 +992,6 @@ mod tests {
             checkout: checkout::capture(&root).unwrap(),
             workdir: Workdir::Named(start::Names {
                 user: user.into(),
-                workspace: "default".into(),
                 repo: "r".into(),
             }),
             transcript: None,
