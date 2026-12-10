@@ -19,14 +19,6 @@ pub fn claude_dir(config_dir: Option<OsString>, home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join(".claude"))
 }
 
-/// `claude_dir` for this process: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
-pub fn default_claude_dir() -> PathBuf {
-    claude_dir(
-        std::env::var_os("CLAUDE_CONFIG_DIR"),
-        &dirs::home_dir().unwrap_or_default(),
-    )
-}
-
 /// Claude Code's folder name for a working directory: every character outside
 /// `[A-Za-z0-9]` becomes `-`.
 pub fn encode_project_dir(path: &Path) -> String {
@@ -122,13 +114,16 @@ pub fn find(claude_dir: &Path, cwd: &Path, wanted: Option<&str>) -> Result<Trans
     })
 }
 
+/// The last `ai-title` line's title. Only lines that mention `"ai-title"` are
+/// parsed, from the end.
 fn last_title(bytes: &[u8]) -> Option<String> {
     String::from_utf8_lossy(bytes)
         .lines()
+        .rev()
+        .filter(|line| line.contains("\"ai-title\""))
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|v| v["type"] == "ai-title")
-        .filter_map(|v| v["aiTitle"].as_str().map(str::to_string))
-        .next_back()
+        .find_map(|v| v["aiTitle"].as_str().map(str::to_string))
 }
 
 /// The part of a transcript up to and including its last newline: a session

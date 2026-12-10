@@ -13,16 +13,16 @@
 //! Entry names and manifest fields are what the Orchestrator's restore reads;
 //! they match what `visbox push` writes.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
-use super::checkout::Checkout;
+use super::checkout::{git_run, Checkout};
 use super::transcript::{complete_lines, Transcript};
 
 pub const MAX_BUNDLE_BYTES: u64 = 25 * 1024 * 1024;
@@ -74,23 +74,18 @@ impl std::error::Error for BuildError {}
 /// it is read.
 fn repo_bundle(checkout: &Checkout, out_dir: &Path, limit: u64) -> Result<Vec<u8>, BuildError> {
     let file = out_dir.join("repo.bundle.tmp");
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(&checkout.root)
-        .args(["bundle", "create"])
-        .arg(&file)
-        .arg("HEAD");
+    let mut args: Vec<OsString> = vec![
+        "bundle".into(),
+        "create".into(),
+        file.clone().into(),
+        "HEAD".into(),
+    ];
     if let Some(branch) = &checkout.branch {
-        cmd.arg(format!("refs/heads/{branch}"));
+        args.push(format!("refs/heads/{branch}").into());
     }
-    let out = cmd.output().map_err(|e| format!("cannot run git: {e}"))?;
-    if !out.status.success() {
+    if let Err(why) = git_run(&checkout.root, &args) {
         let _ = fs::remove_file(&file);
-        return Err(format!(
-            "git bundle failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )
-        .into());
+        return Err(why.into());
     }
     let size = fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
     let bytes = if size > limit {
