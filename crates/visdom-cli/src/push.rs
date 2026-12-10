@@ -232,9 +232,12 @@ pub fn summary(
         Some(t) => (
             "Push to",
             format!(
-                "\n  transcript  {} \"{}\", {}",
+                "\n  transcript  {} {}, {}",
                 short(&t.id, 8),
-                shown(t.title.as_deref().unwrap_or("")),
+                match t.title.as_deref() {
+                    Some(title) => format!("\"{}\"", shown(title)),
+                    None => "(no title)".to_string(),
+                },
                 human(t.size)
             ),
         ),
@@ -536,6 +539,16 @@ mod tests {
             }),
             project: None,
         }
+    }
+
+    #[test]
+    fn a_transcript_without_a_title_is_shown_without_empty_quotes() {
+        // `claude -p` sessions record no AI title.
+        let text = summary("http://o", "alpha", &coder(), &sample(), "/r", Some(2048));
+        assert!(
+            text.contains("  transcript  12345678 (no title), 10 B\n"),
+            "{text}"
+        );
     }
 
     #[test]
