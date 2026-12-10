@@ -92,6 +92,9 @@ pub struct Found {
     /// Why the tracing server could not be asked, when the rest is what it
     /// said last time.
     pub warning: Option<String>,
+    /// The bare reason the suite could not be asked, without the note that
+    /// the rest is remembered.
+    pub unreachable: Option<String>,
 }
 
 /// The endpoints known in `env`. `Err` when the settings that name them
@@ -109,7 +112,7 @@ pub fn find(env: &Environment, runtime: &tokio::runtime::Runtime) -> Result<Foun
     // given a tracing server asks that.
     let login_control_plane = tracevault_cli::credentials::login_control_plane();
     let suite_url = login_control_plane.clone().or_else(|| tracing_url.clone());
-    let (mut suite, warning) = match &suite_url {
+    let (mut suite, unreachable) = match &suite_url {
         Some(url) => {
             let published = runtime.block_on(suite::fetch_suite_map(&http_client(), url));
             let map = suite::suite_map_or_remembered(
@@ -117,10 +120,7 @@ pub fn find(env: &Environment, runtime: &tokio::runtime::Runtime) -> Result<Foun
                 url,
                 &suite::suite_cache_path_in(&env.config_root),
             );
-            let warning = published
-                .err()
-                .map(|why| format!("{why}; the rest is what it said last time"));
-            (map, warning)
+            (map, published.err())
         }
         None => (SuiteMap::default(), None),
     };
@@ -129,7 +129,10 @@ pub fn find(env: &Environment, runtime: &tokio::runtime::Runtime) -> Result<Foun
     }
     Ok(Found {
         endpoints: Endpoints::resolve(env, &user, tracing_url, suite),
-        warning,
+        warning: unreachable
+            .as_ref()
+            .map(|why| format!("{why}; the rest is what it said last time")),
+        unreachable,
     })
 }
 
@@ -169,6 +172,15 @@ fn configured_orchestrator(
     })
 }
 
+/// What asking the suite gave for the Orchestrator.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Published {
+    /// The address it publishes, or published last time it could be asked.
+    pub url: Option<String>,
+    /// Why it could not be asked this time.
+    pub unreachable: Option<String>,
+}
+
 /// Visdom Orchestrator's address, for the commands that talk to it, in the
 /// order `visdom endpoints` uses. `Err` says what to set when nobody names it.
 pub fn orchestrator_url(
@@ -180,7 +192,12 @@ pub fn orchestrator_url(
         env.orchestrator_url.clone(),
         &user,
         &config::user_config_path_in(&env.config_root),
-        || find(env, runtime).map(|found| found.endpoints.orchestrator_url),
+        || {
+            find(env, runtime).map(|found| Published {
+                url: found.endpoints.orchestrator_url,
+                unreachable: found.unreachable,
+            })
+        },
     )
 }
 
@@ -191,7 +208,7 @@ pub fn resolve_orchestrator_url(
     env_value: Option<String>,
     user: &UserConfig,
     user_config_path: &Path,
-    published: impl FnOnce() -> Result<Option<String>, String>,
+    published: impl FnOnce() -> Result<Published, String>,
 ) -> Result<String, String> {
     let url = match configured_orchestrator(env_value, user) {
         Some((url, source)) => {
@@ -203,13 +220,24 @@ pub fn resolve_orchestrator_url(
             }
             url
         }
-        None => published()?.ok_or_else(|| {
-            format!(
-                "the Visdom Orchestrator's address is not known: the suite does not publish it; \
-                 set {ORCHESTRATOR_URL_ENV}, or `orchestrator_url` in {}",
-                user_config_path.display()
-            )
-        })?,
+        None => {
+            let published = published()?;
+            published.url.ok_or_else(|| {
+                let set = format!(
+                    "set {ORCHESTRATOR_URL_ENV}, or `orchestrator_url` in {}",
+                    user_config_path.display()
+                );
+                match published.unreachable {
+                    Some(why) => format!(
+                        "could not reach the suite to find the Visdom Orchestrator: {why}; {set}"
+                    ),
+                    None => format!(
+                        "the Visdom Orchestrator's address is not known: the suite does not \
+                         publish it; {set}"
+                    ),
+                }
+            })?
+        }
     };
     Ok(url.trim_end_matches('/').to_string())
 }
@@ -228,13 +256,20 @@ mod tests {
         }
     }
 
-    fn not_asked() -> Result<Option<String>, String> {
+    fn not_asked() -> Result<Published, String> {
         panic!("the suite is asked only when nothing here names the Orchestrator")
     }
 
-    fn published(url: &str) -> impl FnOnce() -> Result<Option<String>, String> + '_ {
-        move || Ok(Some(url.to_string()))
+    fn published(url: &str) -> impl FnOnce() -> Result<Published, String> + '_ {
+        move || {
+            Ok(Published {
+                url: Some(url.to_string()),
+                unreachable: None,
+            })
+        }
     }
+
+    const UNREACHABLE: &str = "https://cp.example.com could not be asked for it: HTTP 503";
 
     #[test]
     fn the_environment_wins_over_the_config_and_the_suite() {
@@ -277,12 +312,43 @@ mod tests {
 
     #[test]
     fn an_unknown_address_says_what_to_set() {
-        let err = resolve_orchestrator_url(None, &user(None), Path::new(CONFIG), || Ok(None))
-            .unwrap_err();
+        let err = resolve_orchestrator_url(None, &user(None), Path::new(CONFIG), || {
+            Ok(Published::default())
+        })
+        .unwrap_err();
         assert!(err.contains("Orchestrator"), "{err}");
         assert!(err.contains("VISDOM_ORCHESTRATOR_URL"), "{err}");
         assert!(err.contains("orchestrator_url"), "{err}");
         assert!(err.contains(CONFIG), "{err}");
+    }
+
+    #[test]
+    fn a_suite_that_cannot_be_reached_is_not_said_to_withhold_the_address() {
+        let err = resolve_orchestrator_url(None, &user(None), Path::new(CONFIG), || {
+            Ok(Published {
+                url: None,
+                unreachable: Some(UNREACHABLE.to_string()),
+            })
+        })
+        .unwrap_err();
+        assert!(err.contains("could not reach the suite"), "{err}");
+        assert!(err.contains(UNREACHABLE), "{err}");
+        assert!(!err.contains("does not publish"), "{err}");
+        assert!(err.contains("VISDOM_ORCHESTRATOR_URL"), "{err}");
+        assert!(err.contains(CONFIG), "{err}");
+    }
+
+    #[test]
+    fn an_address_remembered_from_an_unreachable_suite_is_used() {
+        assert_eq!(
+            resolve_orchestrator_url(None, &user(None), Path::new(CONFIG), || {
+                Ok(Published {
+                    url: Some("https://orch.example.com/".to_string()),
+                    unreachable: Some(UNREACHABLE.to_string()),
+                })
+            }),
+            Ok("https://orch.example.com".to_string())
+        );
     }
 
     #[test]
