@@ -100,6 +100,19 @@ fn age_since(created_at: &str, now: DateTime<Utc>) -> String {
         .unwrap_or_else(|_| "-".to_string())
 }
 
+/// Text from elsewhere (a session's title, a file name) as printed on a
+/// terminal: text with a control character (an escape sequence, a carriage
+/// return, a newline) is quoted and escaped, so that it can neither steer
+/// the terminal nor pass for other lines. JSON output keeps the text as it
+/// is.
+pub fn shown(text: &str) -> String {
+    if text.chars().any(char::is_control) {
+        format!("{text:?}")
+    } else {
+        text.to_string()
+    }
+}
+
 /// `visdom remote ps`: one row per session, the title last as it may hold
 /// spaces.
 pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
@@ -127,8 +140,8 @@ pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
     let mut out = row("ID", "PROJECT", "STATE", "ATTACHED", "AGE", "TITLE");
     for (i, s) in sessions.iter().enumerate() {
         let title = match s.title.as_deref().map(str::trim) {
-            Some(t) if !t.is_empty() => t,
-            _ => "-",
+            Some(t) if !t.is_empty() => shown(t),
+            _ => "-".to_string(),
         };
         out.push_str(&row(
             &ids[i],
@@ -136,7 +149,7 @@ pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
             state(s),
             if s.terminal_attached { "yes" } else { "no" },
             &ages[i],
-            title,
+            &title,
         ));
     }
     out
@@ -265,6 +278,11 @@ pub enum Consent {
 pub const STOP_NEEDS_TERMINAL: &str = "stopping a remote session asks first, and there is no \
                                        terminal to ask on: pass --yes to stop it without asking";
 
+/// What `visdom remote stop` says when given a blank id.
+pub const STOP_NEEDS_ID: &str =
+    "say which remote session to stop: give its id, or the start of it, as `visdom remote ps` \
+     shows it";
+
 /// `--yes` goes ahead without asking; otherwise there must be a terminal to
 /// ask on, or it is a usage error saying `usage`. Decided before anything is
 /// sent.
@@ -307,7 +325,7 @@ fn stop_question(id: &str, title: Option<&str>) -> String {
     let title = title
         .map(str::trim)
         .filter(|t| !t.is_empty())
-        .map(|t| format!(" ({t})"))
+        .map(|t| format!(" ({})", shown(t)))
         .unwrap_or_default();
     format!("Stop remote session {id}{title}? Its pod is stopped and the session ends.")
 }
@@ -363,6 +381,10 @@ pub fn stop(
     terminal: bool,
     ask: impl FnOnce(&str, Option<&str>) -> bool,
 ) -> Result<Stopped, RemoteError> {
+    // A blank id would name "the only session", and stop it.
+    if wanted.trim().is_empty() {
+        return Err(RemoteError::Usage(STOP_NEEDS_ID.to_string()));
+    }
     let consent = consent(yes, terminal, STOP_NEEDS_TERMINAL)?;
     let orchestrator = orchestrator::connect(env, runtime)?;
     let (id, title) = runtime.block_on(stop_target(&orchestrator, wanted))?;
@@ -744,6 +766,63 @@ mod tests {
              0196eeee  alpha             stopped   no        -    -\n"
         );
         assert_eq!(ps_table(&[], now), "No remote sessions.\n");
+    }
+
+    const FORGED_TITLES: [&str; 3] = [
+        "\x1b[2J\x1b[Hcleared",
+        "half\rrewritten",
+        "fix it\n0195ffff  alpha  running  yes  1m   forged row",
+    ];
+
+    #[test]
+    fn titles_cannot_steer_the_terminal_or_forge_rows() {
+        let now = at("2026-12-08T10:02:05Z");
+        let sessions: Vec<RemoteSession> = FORGED_TITLES
+            .iter()
+            .enumerate()
+            .map(|(i, title)| {
+                let mut s = session(&format!("019{i}aaaa-1111"));
+                s.title = Some(title.to_string());
+                s
+            })
+            .collect();
+        let table = ps_table(&sessions, now);
+        assert!(!table.contains(['\x1b', '\r']), "{table:?}");
+        assert_eq!(table.lines().count(), 4, "{table}");
+        assert!(table.contains(r#""\u{1b}[2J\u{1b}[Hcleared""#), "{table}");
+        assert!(table.contains(r#""half\rrewritten""#), "{table}");
+        assert!(table.contains(r#""fix it\n0195ffff"#), "{table}");
+        // Plain titles are shown as they are.
+        assert!(
+            shown("fix the build") == "fix the build" && shown("ü ok") == "ü ok",
+            "{}",
+            shown("fix the build")
+        );
+    }
+
+    #[test]
+    fn the_stop_question_cannot_be_rewritten_by_the_title() {
+        for title in FORGED_TITLES {
+            let question = stop_question(FULL_ID, Some(title));
+            assert!(!question.chars().any(char::is_control), "{question:?}");
+            assert!(question.starts_with(&format!("Stop remote session {FULL_ID} (\"")));
+        }
+    }
+
+    #[test]
+    fn the_json_keeps_titles_as_they_are() {
+        let sessions: Vec<RemoteSession> = FORGED_TITLES
+            .iter()
+            .map(|title| {
+                let mut s = session(FULL_ID);
+                s.title = Some(title.to_string());
+                s
+            })
+            .collect();
+        let json: serde_json::Value = serde_json::from_str(&ps_json(&sessions)).unwrap();
+        for (row, title) in json.as_array().unwrap().iter().zip(FORGED_TITLES) {
+            assert_eq!(row["title"], title);
+        }
     }
 
     #[test]

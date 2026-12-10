@@ -24,7 +24,7 @@ use crate::handoff::bundle::{self, BuildError, Session, MAX_BUNDLE_BYTES};
 use crate::handoff::checkout::{self, Checkout};
 use crate::handoff::transcript::{self, Transcript};
 use crate::orchestrator::{self, Agent, Chat, Handoff, Orchestrator};
-use crate::remote::{self, Consent, RemoteError};
+use crate::remote::{self, shown, Consent, RemoteError};
 use crate::start;
 
 /// What `visdom push` was asked for.
@@ -171,17 +171,6 @@ fn human(bytes: u64) -> String {
 
 fn short(s: &str, n: usize) -> &str {
     s.get(..n).unwrap_or(s)
-}
-
-/// A path as printed: one with a control character (a newline in a file
-/// name) is quoted and escaped, so that it cannot pass for other lines of
-/// the summary.
-fn shown(path: &str) -> String {
-    if path.chars().any(char::is_control) {
-        format!("{path:?}")
-    } else {
-        path.to_string()
-    }
 }
 
 /// `lines` indented under a summary heading, the first [`LISTED`] of them,

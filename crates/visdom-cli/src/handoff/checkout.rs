@@ -2,8 +2,9 @@
 //! written to the repo, its refs or its remote.
 
 use std::ffi::OsStr;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Checkout {
@@ -46,6 +47,38 @@ pub(super) fn git_run<A: AsRef<OsStr>>(dir: &Path, args: &[A]) -> Result<Vec<u8>
     }
 }
 
+/// `git_run` with `input` on git's stdin.
+fn git_run_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut child = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    // Written from a thread: git answers while it reads, and a full stdout
+    // pipe would otherwise stop both sides.
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let written = writer.join().unwrap_or(Ok(()));
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    written.map_err(|e| format!("cannot run git: {e}"))?;
+    Ok(out.stdout)
+}
+
 /// Like `git_run`, for probes where failure just means "not there".
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     git_run(dir, args).ok()
@@ -63,6 +96,40 @@ fn split_z(bytes: &[u8]) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect()
+}
+
+/// The paths in NUL-separated git output, byte for byte: a name that is not
+/// UTF-8 is still the file's name.
+fn paths_z(bytes: &[u8]) -> Vec<PathBuf> {
+    bytes
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(path_from_bytes)
+        .collect()
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Whether a tracked file is stored with Git LFS, by any `.gitattributes` in
+/// the tree (or `.git/info/attributes`), as git itself reads them.
+fn uses_lfs(root: &Path) -> Result<bool, String> {
+    let tracked = git_run(root, &["ls-files", "-z"])?;
+    if tracked.is_empty() {
+        return Ok(false);
+    }
+    let attrs = git_run_with_input(root, &["check-attr", "-z", "--stdin", "filter"], &tracked)?;
+    // `<path> NUL filter NUL <value> NUL`, per path.
+    let fields: Vec<&[u8]> = attrs.split(|b| *b == 0).collect();
+    Ok(fields.chunks(3).any(|f| f.get(2) == Some(&&b"lfs"[..])))
 }
 
 /// A remote URL without the credentials it may embed, which would otherwise be
@@ -106,8 +173,7 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
             "this repository uses submodules, which visdom cannot carry to a remote session".into(),
         );
     }
-    if std::fs::read_to_string(root.join(".gitattributes")).is_ok_and(|a| a.contains("filter=lfs"))
-    {
+    if uses_lfs(&root)? {
         return Err(
             "this repository uses Git LFS, which visdom cannot carry to a remote session".into(),
         );
@@ -130,23 +196,25 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
     let remote_url = remote
         .and_then(|r| git_text(&root, &["remote", "get-url", &r]))
         .map(|u| strip_userinfo(&u));
-    // Fixed prefixes and no color/external/textconv, so user config cannot
-    // change what `git apply` must read.
+    // Fixed prefixes, normal context and no color/external/textconv, so user
+    // config cannot change what `git apply` must read. Against the commit
+    // read above, not HEAD, which may have moved since.
     let diff = [
         "diff",
+        "--unified=3",
         "--src-prefix=a/",
         "--dst-prefix=b/",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
     ];
-    let patch = git_run(&root, &[&diff[..], &["--binary", "HEAD"]].concat())?;
+    let patch = git_run(&root, &[&diff[..], &["--binary", &head]].concat())?;
     let patch = (!patch.is_empty()).then_some(patch);
     let changed = split_z(&git_run(
         &root,
-        &[&diff[..], &["--name-only", "-z", "HEAD"]].concat(),
+        &[&diff[..], &["--name-only", "-z", &head]].concat(),
     )?);
-    let untracked = split_z(&git_run(
+    let untracked = paths_z(&git_run(
         &root,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )?)
@@ -155,7 +223,7 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
         let size = std::fs::symlink_metadata(root.join(&name))
             .map(|m| m.len())
             .unwrap_or(0);
-        (PathBuf::from(name), size)
+        (name, size)
     })
     .collect();
     Ok(Checkout {
@@ -340,6 +408,9 @@ pub(crate) mod tests {
         );
     }
 
+    const LFS_REFUSAL: &str =
+        "this repository uses Git LFS, which visdom cannot carry to a remote session";
+
     #[test]
     fn refuses_lfs() {
         let dir = repo();
@@ -348,10 +419,88 @@ pub(crate) mod tests {
             "*.bin filter=lfs diff=lfs merge=lfs -text\n",
         )
         .unwrap();
-        assert_eq!(
-            capture(dir.path()).unwrap_err(),
-            "this repository uses Git LFS, which visdom cannot carry to a remote session"
+        fs::write(dir.path().join("x.bin"), "pointer").unwrap();
+        run(dir.path(), &["add", "."]);
+        run(dir.path(), &["commit", "-q", "-m", "lfs"]);
+        assert_eq!(capture(dir.path()).unwrap_err(), LFS_REFUSAL);
+    }
+
+    #[test]
+    fn refuses_lfs_set_in_a_nested_gitattributes() {
+        let dir = repo();
+        let p = dir.path();
+        fs::create_dir(p.join("assets")).unwrap();
+        fs::write(
+            p.join("assets/.gitattributes"),
+            "*.png filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        fs::write(p.join("assets/logo.png"), "pointer").unwrap();
+        run(p, &["add", "."]);
+        run(p, &["commit", "-q", "-m", "lfs"]);
+        assert_eq!(capture(p).unwrap_err(), LFS_REFUSAL);
+    }
+
+    #[test]
+    fn a_zero_context_diff_config_still_gives_a_patch_git_applies() {
+        let dir = repo();
+        let p = dir.path();
+        fs::write(p.join("long.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n").unwrap();
+        run(p, &["add", "long.txt"]);
+        run(p, &["commit", "-q", "-m", "long"]);
+        let clone = tempfile::tempdir().unwrap();
+        run(clone.path(), &["clone", "-q", p.to_str().unwrap(), "."]);
+        run(p, &["config", "diff.context", "0"]);
+        run(p, &["config", "diff.noprefix", "true"]);
+        run(p, &["config", "diff.mnemonicPrefix", "true"]);
+        fs::write(p.join("long.txt"), "1\n2\n3\n4\nfive\n6\n7\n8\n9\n").unwrap();
+        let patch = capture(p).unwrap().patch.unwrap();
+        let mut apply = Command::new("git")
+            .arg("-C")
+            .arg(clone.path())
+            .args(["apply", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(apply.stdin.as_mut().unwrap(), &patch).unwrap();
+        let applied = apply.wait_with_output().unwrap();
+        assert!(
+            applied.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&applied.stderr),
+            String::from_utf8_lossy(&patch)
         );
+        assert_eq!(
+            fs::read_to_string(clone.path().join("long.txt")).unwrap(),
+            "1\n2\n3\n4\nfive\n6\n7\n8\n9\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_git_lists_keeps_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw: &[u8] = b"bad\xff.txt";
+        let names = paths_z(b"bad\xff.txt\0ok.txt\0");
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0].as_os_str().as_bytes(), raw);
+        assert_eq!(names[1], PathBuf::from("ok.txt"));
+    }
+
+    /// Where the file system takes a name that is not UTF-8 (Linux; not
+    /// APFS), the untracked file is listed under its own name.
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_name_that_is_not_utf8_is_listed_as_it_is() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = repo();
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
+        if fs::write(dir.path().join(name), "x").is_err() {
+            return;
+        }
+        let c = capture(dir.path()).unwrap();
+        assert_eq!(c.untracked, [(PathBuf::from(name), 1)]);
     }
 
     #[test]
