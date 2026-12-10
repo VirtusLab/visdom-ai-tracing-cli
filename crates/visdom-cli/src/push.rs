@@ -15,7 +15,6 @@
 //! `visdom remote start` takes the same way with a bundle that holds no
 //! transcript.
 
-use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -115,26 +114,18 @@ pub fn check_terminal(
     options: &PushOptions,
     terminal: Terminal,
 ) -> Result<Consent, RemoteError> {
-    let consent = match (options.yes, terminal.can_ask) {
-        (true, _) => Consent::Given,
-        (false, true) => Consent::Ask,
-        (false, false) => {
-            return Err(RemoteError::Usage(format!(
-                "`visdom {command}` shows what it will send and asks first, and there is no \
-                 terminal to ask on: pass --yes to send without asking"
-            )))
-        }
-    };
+    let consent = remote::consent(
+        options.yes,
+        terminal.can_ask,
+        &format!(
+            "`visdom {command}` shows what it will send and asks first, and there is no \
+             terminal to ask on: pass --yes to send without asking"
+        ),
+    )?;
     if options.attach {
         remote::needs_terminal(terminal.can_attach)?;
     }
     Ok(consent)
-}
-
-/// Where Claude Code keeps its sessions: `config_dir` (`CLAUDE_CONFIG_DIR`,
-/// which a session run with it passes on) when set, else `~/.claude`.
-pub fn claude_dir(env: &Environment, config_dir: Option<OsString>) -> PathBuf {
-    transcript::claude_dir(config_dir, &env.home)
 }
 
 /// Why the Orchestrator cannot run a session in `workdir`, said so that the
@@ -328,25 +319,19 @@ pub fn title(given: Option<&str>, local: &Local) -> String {
         })
 }
 
-/// Asks on `out` whether to send and reads the answer from `input`: `y` or
-/// `yes` (any case) is yes; anything else, or the end of input, is no.
+/// The question [`ask_send`] asks.
+const SEND_QUESTION: &str = "Send this to the Orchestrator?";
+
+/// Asks on `out` whether to send and reads the answer from `input`, as
+/// [`remote::confirm`] does.
 pub fn ask_send(input: &mut dyn BufRead, out: &mut dyn Write) -> bool {
-    let _ = write!(out, "Send this to the Orchestrator? [y/N] ");
-    let _ = out.flush();
-    let mut answer = String::new();
-    match input.read_line(&mut answer) {
-        Ok(0) | Err(_) => {
-            let _ = writeln!(out);
-            false
-        }
-        Ok(_) => matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
-    }
+    remote::confirm(SEND_QUESTION, input, out)
 }
 
 /// [`ask_send`] on the terminal: the question on stderr, the answer from
 /// stdin.
 pub fn ask_send_on_terminal() -> bool {
-    ask_send(&mut std::io::stdin().lock(), &mut std::io::stderr())
+    remote::confirm_on_terminal(SEND_QUESTION)
 }
 
 /// Chooses the project and the agent, names and checks the session's
@@ -446,7 +431,7 @@ pub fn push(
     ask: impl FnOnce() -> bool,
 ) -> Result<Pushed, RemoteError> {
     let consent = check_terminal("push", options, terminal)?;
-    let claude_dir = claude_dir(env, std::env::var_os("CLAUDE_CONFIG_DIR"));
+    let claude_dir = transcript::claude_dir(std::env::var_os("CLAUDE_CONFIG_DIR"), &env.home);
     let local = prepare(env, options, &claude_dir)?;
     let orchestrator = orchestrator::connect(env, runtime)?;
     deliver(runtime, &orchestrator, &local, options, consent, ask)
@@ -767,21 +752,6 @@ mod tests {
         assert_eq!(
             check_terminal("push", &options(true, true), redirected),
             Ok(Consent::Given)
-        );
-    }
-
-    #[test]
-    fn claude_config_dir_wins_over_home() {
-        let mut env = Environment::current();
-        env.home = "/Users/me".into();
-        assert_eq!(claude_dir(&env, None), Path::new("/Users/me/.claude"));
-        assert_eq!(
-            claude_dir(&env, Some("".into())),
-            Path::new("/Users/me/.claude")
-        );
-        assert_eq!(
-            claude_dir(&env, Some("/Users/me/.claude-work".into())),
-            Path::new("/Users/me/.claude-work")
         );
     }
 

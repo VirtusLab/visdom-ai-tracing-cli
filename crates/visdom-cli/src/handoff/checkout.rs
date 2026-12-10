@@ -1,6 +1,7 @@
 //! Reads the state of the developer's git checkout. Only reads: nothing is
 //! written to the repo, its refs or its remote.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -25,7 +26,7 @@ pub struct Checkout {
 
 /// Runs git in `dir` without refreshing the index; `Err` when it cannot run or
 /// exits non-zero.
-fn git_run(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(super) fn git_run<A: AsRef<OsStr>>(dir: &Path, args: &[A]) -> Result<Vec<u8>, String> {
     let out = Command::new("git")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
@@ -38,7 +39,8 @@ fn git_run(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     } else {
         Err(format!(
             "git {} failed: {}",
-            args.first().unwrap_or(&""),
+            args.first()
+                .map_or("".into(), |a| a.as_ref().to_string_lossy()),
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
