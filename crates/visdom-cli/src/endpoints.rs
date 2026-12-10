@@ -2,11 +2,13 @@
 //! addresses are the ones the other commands use: the environment, then the
 //! user config, then what the tracing server publishes.
 
+use std::path::Path;
+
 use serde::Serialize;
 
-use crate::components::bazaar::resolve_bazaar_url;
+use crate::components::bazaar::{is_http_url, resolve_bazaar_url};
 use crate::config::{self, UserConfig};
-use crate::doctor::{first_set, git_toplevel, http_client, Environment};
+use crate::doctor::{first_set, git_toplevel, http_client, Environment, ORCHESTRATOR_URL_ENV};
 use crate::suite::{self, SuiteMap};
 
 /// The suite's addresses as far as this machine knows them.
@@ -18,6 +20,8 @@ pub struct Endpoints {
     /// The AI Gateway console.
     pub ai_gateway_url: Option<String>,
     pub bazaar_mcp_url: Option<String>,
+    /// Visdom Orchestrator, where remote sessions run.
+    pub orchestrator_url: Option<String>,
 }
 
 impl Endpoints {
@@ -41,18 +45,24 @@ impl Endpoints {
                 user.gateway.url.clone(),
                 suite.ai_gateway_url.clone(),
             ]),
+            orchestrator_url: first_set([
+                env.orchestrator_url.clone(),
+                user.orchestrator_url.clone(),
+                suite.orchestrator_url.clone(),
+            ]),
             bazaar_mcp_url: resolve_bazaar_url(env.bazaar_url.clone(), user, &Ok(suite))
                 .ok()
                 .flatten(),
         }
     }
 
-    fn named(&self) -> [(&'static str, &Option<String>); 4] {
+    fn named(&self) -> [(&'static str, &Option<String>); 5] {
         [
             ("tracing", &self.tracing_url),
             ("control-plane", &self.control_plane_url),
             ("ai-gateway", &self.ai_gateway_url),
             ("bazaar-mcp", &self.bazaar_mcp_url),
+            ("orchestrator", &self.orchestrator_url),
         ]
     }
 
@@ -122,4 +132,162 @@ pub fn find(env: &Environment, runtime: &tokio::runtime::Runtime) -> Result<Foun
         endpoints: Endpoints::resolve(env, &user, tracing_url, suite),
         warning,
     })
+}
+
+/// Visdom Orchestrator's address, for the commands that talk to it, in the
+/// order `visdom endpoints` uses. `Err` says what to set when nobody names it.
+pub fn orchestrator_url(
+    env: &Environment,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<String, String> {
+    let user = config::load_user_config_in(&env.config_root)?;
+    resolve_orchestrator_url(
+        env.orchestrator_url.clone(),
+        &user,
+        &config::user_config_path_in(&env.config_root),
+        || find(env, runtime).map(|found| found.endpoints.orchestrator_url),
+    )
+}
+
+/// [`orchestrator_url`] given the variable, the user config (read from
+/// `user_config_path`) and, asked only when neither names it, the suite.
+/// The address has no trailing slash, so that paths are appended to it.
+pub fn resolve_orchestrator_url(
+    env_value: Option<String>,
+    user: &UserConfig,
+    user_config_path: &Path,
+    published: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<String, String> {
+    let configured = [
+        (env_value, ORCHESTRATOR_URL_ENV.to_string()),
+        (
+            user.orchestrator_url.clone(),
+            format!("`orchestrator_url` in {}", user_config_path.display()),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(value, source)| value.filter(|v| !v.trim().is_empty()).map(|v| (v, source)));
+    let url = match configured {
+        Some((url, source)) => {
+            let url = url.trim().to_string();
+            if !is_http_url(&url) {
+                return Err(format!(
+                    "{source} is `{url}`, which is not an http(s) address of the Orchestrator"
+                ));
+            }
+            url
+        }
+        None => published()?.ok_or_else(|| {
+            format!(
+                "the Visdom Orchestrator's address is not known: the suite does not publish it; \
+                 set {ORCHESTRATOR_URL_ENV}, or `orchestrator_url` in {}",
+                user_config_path.display()
+            )
+        })?,
+    };
+    Ok(url.trim_end_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const CONFIG: &str = "/home/dev/.config/visdom/config.toml";
+
+    fn user(orchestrator_url: Option<&str>) -> UserConfig {
+        UserConfig {
+            orchestrator_url: orchestrator_url.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn not_asked() -> Result<Option<String>, String> {
+        panic!("the suite is asked only when nothing here names the Orchestrator")
+    }
+
+    fn published(url: &str) -> impl FnOnce() -> Result<Option<String>, String> + '_ {
+        move || Ok(Some(url.to_string()))
+    }
+
+    #[test]
+    fn the_environment_wins_over_the_config_and_the_suite() {
+        assert_eq!(
+            resolve_orchestrator_url(
+                Some("https://orch.env.example.com/".to_string()),
+                &user(Some("https://orch.user.example.com")),
+                Path::new(CONFIG),
+                not_asked,
+            ),
+            Ok("https://orch.env.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn the_user_config_wins_over_the_suite() {
+        assert_eq!(
+            resolve_orchestrator_url(
+                Some("  ".to_string()),
+                &user(Some("https://orch.user.example.com/")),
+                Path::new(CONFIG),
+                not_asked,
+            ),
+            Ok("https://orch.user.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn the_suite_is_asked_last() {
+        assert_eq!(
+            resolve_orchestrator_url(
+                None,
+                &user(None),
+                Path::new(CONFIG),
+                published("https://orch.example.com"),
+            ),
+            Ok("https://orch.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn an_unknown_address_says_what_to_set() {
+        let err = resolve_orchestrator_url(None, &user(None), Path::new(CONFIG), || Ok(None))
+            .unwrap_err();
+        assert!(err.contains("Orchestrator"), "{err}");
+        assert!(err.contains("VISDOM_ORCHESTRATOR_URL"), "{err}");
+        assert!(err.contains("orchestrator_url"), "{err}");
+        assert!(err.contains(CONFIG), "{err}");
+    }
+
+    #[test]
+    fn a_suite_that_cannot_be_read_gives_its_reason() {
+        let err = resolve_orchestrator_url(None, &user(None), Path::new(CONFIG), || {
+            Err("cannot parse config.toml".to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("cannot parse config.toml"), "{err}");
+    }
+
+    #[test]
+    fn what_is_not_an_http_address_is_refused_naming_where_it_was_set() {
+        let err = resolve_orchestrator_url(
+            Some("orch.example.com".to_string()),
+            &user(None),
+            Path::new(CONFIG),
+            not_asked,
+        )
+        .unwrap_err();
+        assert!(err.contains("VISDOM_ORCHESTRATOR_URL"), "{err}");
+        assert!(err.contains("orch.example.com"), "{err}");
+
+        let err = resolve_orchestrator_url(
+            None,
+            &user(Some("ftp://orch.example.com")),
+            Path::new(CONFIG),
+            not_asked,
+        )
+        .unwrap_err();
+        assert!(err.contains(CONFIG), "{err}");
+        assert!(err.contains("ftp://orch.example.com"), "{err}");
+    }
 }

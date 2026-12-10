@@ -62,6 +62,7 @@ pub fn settings_dir(cwd: &Path) -> Option<PathBuf> {
 pub const GATEWAY_URL_ENV: &str = "VISDOM_GATEWAY_URL";
 pub const GATEWAY_PROJECT_ENV: &str = "VISDOM_GATEWAY_PROJECT";
 pub const GATEWAY_MODEL_ENV: &str = "VISDOM_GATEWAY_MODEL";
+pub const ORCHESTRATOR_URL_ENV: &str = "VISDOM_ORCHESTRATOR_URL";
 
 /// Where the gateway settings of a session come from, each said as a person
 /// would read it (`VISDOM_GATEWAY_URL in the environment`, a config file's
@@ -104,6 +105,8 @@ pub struct Environment {
     pub gateway_url: Option<String>,
     /// `VISDOM_CONTROL_PLANE_URL`.
     pub control_plane_url: Option<String>,
+    /// `VISDOM_ORCHESTRATOR_URL`.
+    pub orchestrator_url: Option<String>,
     /// `VISDOM_GATEWAY_PROJECT`: the gateway project (slug, id or name).
     pub gateway_project: Option<String>,
     /// `VISDOM_GATEWAY_MODEL`: the model alias the agent asks the gateway for.
@@ -129,6 +132,7 @@ impl Environment {
             mode: set(MODE_ENV),
             gateway_url: set("VISDOM_GATEWAY_URL"),
             control_plane_url: set("VISDOM_CONTROL_PLANE_URL"),
+            orchestrator_url: set(ORCHESTRATOR_URL_ENV),
             gateway_project: set(GATEWAY_PROJECT_ENV),
             gateway_model: set(GATEWAY_MODEL_ENV),
             gateway_billing: set(billing::BILLING_ENV),
