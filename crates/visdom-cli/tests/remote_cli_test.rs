@@ -362,7 +362,8 @@ mod attach {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut size,
+                // A raw pointer: Linux takes `*const winsize`, macOS `*mut`.
+                &raw mut size,
             )
         };
         assert_eq!(ok, 0, "openpty");
@@ -692,12 +693,15 @@ mod attach {
             let (mut s, _) = listener.accept().unwrap();
             read_head(&mut s);
             let body = r#"{"type":"about:blank","title":"Conflict","status":409,"detail":"status=Completed","code":"chat_session.not_active"}"#;
-            let _ = write!(
-                s,
+            // One write, as a server sends a small answer: tungstenite keeps
+            // only the body that comes with the headers, and `write!` on a
+            // socket can send them in separate segments.
+            let answer = format!(
                 "HTTP/1.1 409 Conflict\r\nContent-Type: application/problem+json\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
+            let _ = s.write_all(answer.as_bytes());
         });
         let sb = Sandbox::new();
         let on = OnTerminal::start(remote_as(
