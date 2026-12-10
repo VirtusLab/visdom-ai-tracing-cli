@@ -85,14 +85,18 @@ impl Sandbox {
         self.repo.path().canonicalize().unwrap()
     }
 
-    /// Where `visdom` reads its user config on this platform.
-    pub fn user_config(&self) -> PathBuf {
-        let config_root = if cfg!(target_os = "macos") {
+    /// The user config directory on this platform, as `visdom` finds it.
+    pub fn config_root(&self) -> PathBuf {
+        if cfg!(target_os = "macos") {
             self.home.path().join("Library/Application Support")
         } else {
             self.home.path().join(".config")
-        };
-        config_root.join("visdom/config.toml")
+        }
+    }
+
+    /// Where `visdom` reads its user config on this platform.
+    pub fn user_config(&self) -> PathBuf {
+        self.config_root().join("visdom/config.toml")
     }
 
     /// Where `visdom` reads the Claude Code settings an organisation manages,
@@ -194,7 +198,7 @@ impl Sandbox {
                 "access_expires_at": now + 3600,
             },
         });
-        let path = self.home.path().join(".config/visdom/credentials.json");
+        let path = self.config_root().join("visdom/credentials.json");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, credentials.to_string()).unwrap();
     }

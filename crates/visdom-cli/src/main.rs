@@ -9,7 +9,7 @@ use tracevault_cli::commands::stream::LAUNCHED_BY_VISDOM_ENV;
 use visdom_cli::agents::via_gateway::AgentCommand;
 use visdom_cli::agents::McpScope;
 use visdom_cli::billing::{self, Billing, BillingUse};
-use visdom_cli::cli::{DesktopCommand, VisdomCli, VisdomCommand};
+use visdom_cli::cli::{DesktopCommand, RemoteCommand, VisdomCli, VisdomCommand};
 use visdom_cli::components::CredentialState;
 use visdom_cli::desktop::{self, Closing, GatewayClosing};
 use visdom_cli::desktop_gateway::{self, State, Wanted};
@@ -29,7 +29,7 @@ use visdom_cli::subscription;
 use visdom_cli::suite::PolicyState;
 use visdom_cli::surface::{self, Platform, Surface};
 use visdom_cli::update::{self, Gate};
-use visdom_cli::{config, interactive};
+use visdom_cli::{config, interactive, remote};
 use visdom_cli::{doctor as checks, endpoints, env_alias, instructions, launch};
 
 fn main() {
@@ -172,6 +172,7 @@ fn main() {
             env_script(&runtime, agent.or(cli.agent), cli.billing)
         }
         Some(VisdomCommand::Endpoints { json }) => print_endpoints(&runtime, json),
+        Some(VisdomCommand::Remote { command }) => remote_command(&runtime, command),
         Some(VisdomCommand::Instructions { agent, mode }) => {
             let session = gather(
                 &Environment::current(),
@@ -1419,6 +1420,50 @@ fn print_endpoints(runtime: &tokio::runtime::Runtime, json: bool) -> ! {
         print!("{}", found.endpoints.render_text());
     }
     exit(0);
+}
+
+/// `visdom remote …`: errors on stderr, prefixed with the command; only
+/// what was asked for on stdout.
+fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> ! {
+    let name = command.name();
+    if !cfg!(unix) {
+        eprintln!(
+            "visdom {name}: remote sessions are not supported on Windows yet: use macOS or Linux"
+        );
+        exit(1);
+    }
+    let env = Environment::current();
+    let done = match command {
+        RemoteCommand::Ps { json } => remote::ps(&env, runtime, json).map(|out| {
+            print!("{out}");
+            0
+        }),
+        RemoteCommand::Stop { id, yes } => remote::stop(
+            &env,
+            runtime,
+            &id,
+            yes,
+            interactive::is_interactive(),
+            remote::ask_stop_on_terminal,
+        )
+        .map(|stopped| match stopped {
+            remote::Stopped::Completed(id) => {
+                println!("Stopped remote session {id}.");
+                0
+            }
+            remote::Stopped::Declined => {
+                eprintln!("Nothing was stopped.");
+                1
+            }
+        }),
+    };
+    match done {
+        Ok(code) => exit(code),
+        Err(e) => {
+            eprintln!("visdom {name}: {}", e.message());
+            exit(e.exit_code())
+        }
+    }
 }
 
 /// `visdom env`: the shell commands for an agent started without `visdom`.
