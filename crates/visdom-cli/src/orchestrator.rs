@@ -189,6 +189,16 @@ impl Problem {
     }
 }
 
+/// The innermost cause of `e` ("Connection refused (os error 61)"), which
+/// says why; reqwest's own text only names the request.
+fn root_cause(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut cause = e;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    cause.to_string()
+}
+
 /// The Orchestrator's code for an interactive chat whose agent's container
 /// image is not tagged `capability:herdr`.
 const NO_HERDR: &str = "chat.interactive_image";
@@ -257,7 +267,22 @@ impl Orchestrator {
                 },
             })?;
         let status = response.status().as_u16();
-        let body = response.text().await.unwrap_or_default();
+        let body = match response.text().await {
+            Ok(body) => body,
+            // A refusal is told by its status even when its detail is lost.
+            Err(_) if !(200..300).contains(&status) => String::new(),
+            Err(e) => {
+                return Err(Failure {
+                    status: Some(status),
+                    code: None,
+                    message: format!(
+                        "{step}: the Orchestrator answered {status}, but its answer could not \
+                         be read ({})",
+                        root_cause(&e)
+                    ),
+                })
+            }
+        };
         if (200..300).contains(&status) {
             return Ok(body);
         }
@@ -510,24 +535,36 @@ pub fn check_login(login: &TokenOutput) -> Result<(), String> {
     ))
 }
 
-/// The developer's token for the Orchestrator, refreshed if needed, from
-/// the login that applies in `cwd`.
-pub async fn login_token(cwd: &Path) -> Result<String, String> {
+/// The login that applies in `cwd`, checked, its token refreshed if needed:
+/// the token and the address it is for, from one reading of the
+/// credentials.
+pub async fn checked_login(cwd: &Path) -> Result<TokenOutput, String> {
     let login = tracevault_cli::commands::auth::token(cwd, MIN_TOKEN_SECONDS)
         .await
         .map_err(|e| format!("the Orchestrator needs a Visdom account login: {e}"))?;
     check_login(&login)?;
-    Ok(login.token)
+    Ok(login)
 }
 
 /// The Orchestrator, at its address and with the developer's checked login.
+/// The login is read once: when the suite has to be asked where the
+/// Orchestrator is, it is asked at the address that login is for.
 pub fn connect(
     env: &Environment,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<Orchestrator, String> {
-    let url = crate::endpoints::orchestrator_url(env, runtime)?;
-    let token = runtime.block_on(login_token(&env.cwd))?;
-    Ok(Orchestrator::new(&url, &token))
+    let mut login = None;
+    let url = crate::endpoints::orchestrator_url_for(env, runtime, || {
+        let read = runtime.block_on(checked_login(&env.cwd))?;
+        let suite = read.server_url.clone();
+        login = Some(read);
+        Ok(suite)
+    })?;
+    let login = match login {
+        Some(login) => login,
+        None => runtime.block_on(checked_login(&env.cwd))?,
+    };
+    Ok(Orchestrator::new(&url, &login.token))
 }
 
 /// The project somebody chose: `--project`, then `project` under
@@ -570,9 +607,9 @@ impl NamedProject for Project {
     }
 }
 
-/// The project to use: the configured one (its slug, id or name), else the
-/// only one there is. Otherwise the choice is the developer's, and the error
-/// names what to choose from.
+/// The project to use: the configured one (its id, slug or name; see
+/// [`pick_named`]), else the only one there is. Otherwise the choice is the
+/// developer's, and the error names what to choose from.
 pub fn pick_project(configured: Option<&str>, projects: &[Project]) -> Result<Project, String> {
     pick_named(
         configured,
@@ -581,6 +618,12 @@ pub fn pick_project(configured: Option<&str>, projects: &[Project]) -> Result<Pr
          access to one",
         |wanted, names| {
             format!("the Orchestrator has no project `{wanted}` open to you (it lists: {names})")
+        },
+        |wanted, names| {
+            format!(
+                "several Orchestrator projects open to you are named `{wanted}` ({names}): choose \
+                 one by its slug or id with --project"
+            )
         },
         |names| {
             format!(
@@ -757,6 +800,74 @@ mod tests {
         );
         let err = pick_project(None, &[]).unwrap_err();
         assert!(err.contains("no project"), "{err}");
+    }
+
+    #[test]
+    fn an_exact_slug_wins_over_another_projects_name() {
+        let projects = [
+            project("P1", "one", "alpha"),
+            project("P2", "alpha", "Two"),
+            project("P3", "P1", "Three"),
+        ];
+        assert_eq!(pick_project(Some("alpha"), &projects).unwrap().id, "P2");
+        // An id wins over a slug.
+        assert_eq!(pick_project(Some("P1"), &projects).unwrap().id, "P1");
+    }
+
+    #[test]
+    fn a_name_several_projects_have_is_refused_as_ambiguous() {
+        let projects = [
+            project("P1", "team-a", "Team"),
+            project("P2", "team-b", "Team"),
+            project("P3", "other", "Other"),
+        ];
+        let err = pick_project(Some("Team"), &projects).unwrap_err();
+        assert!(
+            err.contains("`Team`")
+                && err.contains("team-a, team-b")
+                && !err.contains("other")
+                && err.contains("--project"),
+            "{err}"
+        );
+        assert_eq!(pick_project(Some("team-b"), &projects).unwrap().id, "P2");
+        assert_eq!(pick_project(Some("Other"), &projects).unwrap().id, "P3");
+    }
+
+    /// A server that promises `length` bytes, sends `sent` and hangs up.
+    fn cut_short(status: u16, length: usize, sent: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                     content-length: {length}\r\nconnection: close\r\n\r\n{sent}"
+                );
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_short_is_an_error_naming_the_step_and_status() {
+        let o = Orchestrator::new(&cut_short(200, 100, "{\"id\""), "tok-1");
+        let err = o.complete_chat("C1").await.unwrap_err();
+        assert!(
+            err.starts_with("completing the remote session: the Orchestrator answered 200"),
+            "{err}"
+        );
+        assert!(err.contains("could not be read"), "{err}");
+        let err = o.chat_session("C1").await.unwrap_err();
+        assert!(
+            err.starts_with("looking up the remote session: the Orchestrator answered 200"),
+            "{err}"
+        );
+        assert!(!err.contains("EOF while parsing"), "{err}");
     }
 
     #[tokio::test]

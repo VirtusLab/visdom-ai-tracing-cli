@@ -430,41 +430,49 @@ impl NamedProject for OpenProject {
     }
 }
 
-/// The project to use among `projects`: the configured one (its slug, id or
-/// name), else the only one there is. Otherwise an error: `none` when there
-/// is no project, `unknown(wanted, slugs)` when none is the configured one,
+/// The project to use among `projects`: the configured one, else the only
+/// one there is. The configured one is the project with that id, else with
+/// that slug, else the one project with that name. Otherwise an error:
+/// `none` when there is no project, `unknown(wanted, slugs)` when none is the
+/// configured one, `ambiguous(wanted, slugs)` when several have that name,
 /// `several(slugs)` when the developer has to choose.
 pub(crate) fn pick_named<P: NamedProject>(
     configured: Option<&str>,
     projects: &[P],
     none: &str,
     unknown: impl FnOnce(&str, &str) -> String,
+    ambiguous: impl FnOnce(&str, &str) -> String,
     several: impl FnOnce(&str) -> String,
 ) -> Result<P, String> {
-    let names = || {
-        projects
-            .iter()
-            .map(|p| p.slug())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let slugs = |of: &[&P]| of.iter().map(|p| p.slug()).collect::<Vec<_>>().join(", ");
+    let all: Vec<&P> = projects.iter().collect();
     if projects.is_empty() {
         return Err(none.to_string());
     }
-    match configured.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(wanted) => projects
-            .iter()
-            .find(|p| p.slug() == wanted || p.id() == wanted || p.name() == wanted)
-            .cloned()
-            .ok_or_else(|| unknown(wanted, &names())),
-        None if projects.len() == 1 => Ok(projects[0].clone()),
-        None => Err(several(&names())),
+    let Some(wanted) = configured.map(str::trim).filter(|c| !c.is_empty()) else {
+        return match projects {
+            [only] => Ok(only.clone()),
+            _ => Err(several(&slugs(&all))),
+        };
+    };
+    if let Some(p) = projects
+        .iter()
+        .find(|p| p.id() == wanted)
+        .or_else(|| projects.iter().find(|p| p.slug() == wanted))
+    {
+        return Ok(p.clone());
+    }
+    let named: Vec<&P> = projects.iter().filter(|p| p.name() == wanted).collect();
+    match named.as_slice() {
+        [] => Err(unknown(wanted, &slugs(&all))),
+        [only] => Ok((*only).clone()),
+        _ => Err(ambiguous(wanted, &slugs(&named))),
     }
 }
 
-/// The project to use: the configured one (its slug, id or name), else the
-/// only one there is. Otherwise the choice is the developer's, and the error
-/// names what to choose from.
+/// The project to use: the configured one (its id, slug or name; see
+/// [`pick_named`]), else the only one there is. Otherwise the choice is the
+/// developer's, and the error names what to choose from.
 pub fn pick_project(configured: Option<&str>, open: &[OpenProject]) -> Result<OpenProject, String> {
     pick_named(
         configured,
@@ -475,6 +483,12 @@ pub fn pick_project(configured: Option<&str>, open: &[OpenProject]) -> Result<Op
             format!(
                 "AI Gateway project `{wanted}` does not let you issue a personal key (you can \
                  for: {names})"
+            )
+        },
+        |wanted, names| {
+            format!(
+                "several AI Gateway projects you can issue a personal key for are named \
+                 `{wanted}` ({names}): set `project` to the slug or id of one"
             )
         },
         |names| {
@@ -1123,6 +1137,26 @@ mod tests {
         );
         let err = pick_project(Some("alpha"), &[]).unwrap_err();
         assert!(err.contains("personal keys on"), "{err}");
+    }
+
+    #[test]
+    fn a_gateway_project_is_its_id_then_its_slug_then_its_one_name() {
+        let named = |id: &str, slug: &str, name: &str| OpenProject {
+            name: name.to_string(),
+            ..project(id, slug)
+        };
+        let projects = [
+            named("p-1", "one", "alpha"),
+            named("p-2", "alpha", "Two"),
+            named("p-3", "three", "Team"),
+            named("p-4", "four", "Team"),
+        ];
+        assert_eq!(pick_project(Some("alpha"), &projects).unwrap().id, "p-2");
+        let err = pick_project(Some("Team"), &projects).unwrap_err();
+        assert!(
+            err.contains("`Team`") && err.contains("three, four"),
+            "{err}"
+        );
     }
 
     #[test]
