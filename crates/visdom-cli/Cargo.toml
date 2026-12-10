@@ -36,10 +36,11 @@ chrono.workspace = true
 uuid.workspace = true
 dirs = "6"
 toml = { version = "0.8", features = ["preserve_order"] }
+# The session handoff bundle (`handoff.tar.gz`) and its scratch space.
+tar = "0.4"
+flate2 = "1"
+tempfile = "3"
 
 # Waiting out the terminal's signals while a launched agent runs as a child.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-tempfile = "3"
