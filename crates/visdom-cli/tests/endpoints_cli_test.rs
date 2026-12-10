@@ -13,7 +13,7 @@ fn whole_suite() -> MockServer {
     MockServer::start(&[(
         PUBLIC_CONFIG,
         200,
-        r#"{"control_plane_url":"https://cp.example.com/","ai_gateway_url":"https://gw.example.com","bazaar_mcp_url":"https://bazaar.example.com/mcp"}"#,
+        r#"{"control_plane_url":"https://cp.example.com/","ai_gateway_url":"https://gw.example.com","bazaar_mcp_url":"https://bazaar.example.com/mcp","orchestrator_url":"https://orch.example.com/"}"#,
     )])
 }
 
@@ -39,7 +39,8 @@ fn endpoints_prints_the_tracing_server_and_what_it_publishes() {
             "tracing        {}\n\
              control-plane  https://cp.example.com\n\
              ai-gateway     https://gw.example.com\n\
-             bazaar-mcp     https://bazaar.example.com/mcp\n",
+             bazaar-mcp     https://bazaar.example.com/mcp\n\
+             orchestrator   https://orch.example.com\n",
             server.url
         )
     );
@@ -57,7 +58,8 @@ fn endpoints_json_prints_only_the_object() {
         format!(
             "{{\"tracing_url\":\"{}\",\"control_plane_url\":\"https://cp.example.com\",\
              \"ai_gateway_url\":\"https://gw.example.com\",\
-             \"bazaar_mcp_url\":\"https://bazaar.example.com/mcp\"}}\n",
+             \"bazaar_mcp_url\":\"https://bazaar.example.com/mcp\",\
+             \"orchestrator_url\":\"https://orch.example.com\"}}\n",
             server.url
         )
     );
@@ -86,7 +88,7 @@ fn an_endpoint_nobody_knows_is_left_out_of_the_text_and_null_in_json() {
         stdout(&json),
         format!(
             "{{\"tracing_url\":\"{}\",\"control_plane_url\":null,\"ai_gateway_url\":null,\
-             \"bazaar_mcp_url\":\"https://bazaar.example.com/mcp\"}}\n",
+             \"bazaar_mcp_url\":\"https://bazaar.example.com/mcp\",\"orchestrator_url\":null}}\n",
             server.url
         )
     );
@@ -101,6 +103,7 @@ fn the_environment_and_the_user_config_win_over_the_server() {
     sb.write_user_config(
         "bazaar_url = \"https://bazaar.user.example.com/mcp\"\n\
          control_plane_url = \"https://cp.user.example.com\"\n\
+         orchestrator_url = \"https://orch.user.example.com\"\n\
          [gateway]\nurl = \"https://gw.user.example.com\"\n",
     );
     let output = endpoints(&sb, &server.url, &[])
@@ -114,9 +117,43 @@ fn the_environment_and_the_user_config_win_over_the_server() {
             "tracing        {}\n\
              control-plane  https://cp.env.example.com\n\
              ai-gateway     https://gw.user.example.com\n\
-             bazaar-mcp     https://bazaar.user.example.com/mcp\n",
+             bazaar-mcp     https://bazaar.user.example.com/mcp\n\
+             orchestrator   https://orch.user.example.com\n",
             server.url
         )
+    );
+}
+
+/// The Orchestrator's address follows the same order: the environment, then
+/// the user config, then the server.
+#[test]
+fn the_orchestrator_is_found_in_the_environment_the_config_and_the_server() {
+    let server = whole_suite();
+    let sb = Sandbox::new();
+    let orchestrator = |cmd: &mut std::process::Command| {
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        stdout(&output)
+            .lines()
+            .find_map(|line| line.strip_prefix("orchestrator   "))
+            .map(str::to_string)
+    };
+    assert_eq!(
+        orchestrator(&mut endpoints(&sb, &server.url, &[])).as_deref(),
+        Some("https://orch.example.com")
+    );
+    sb.write_user_config("orchestrator_url = \"https://orch.user.example.com\"\n");
+    assert_eq!(
+        orchestrator(&mut endpoints(&sb, &server.url, &[])).as_deref(),
+        Some("https://orch.user.example.com")
+    );
+    assert_eq!(
+        orchestrator(
+            endpoints(&sb, &server.url, &[])
+                .env("VISDOM_ORCHESTRATOR_URL", "https://orch.env.example.com")
+        )
+        .as_deref(),
+        Some("https://orch.env.example.com")
     );
 }
 
