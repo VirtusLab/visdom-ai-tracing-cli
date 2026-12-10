@@ -25,6 +25,32 @@ use crate::session_state::{RepoBinding, SessionState};
 /// the caller's deadline can shorten it further.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Why [`within`] has no result.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Late {
+    /// The budget was already spent: the future was never polled.
+    Spent,
+    /// The future started but did not finish in time.
+    TimedOut,
+}
+
+/// Run `fut` for at most `cap`, and not past `deadline`. A spent budget does
+/// not start `fut` at all: `tokio::time::timeout` polls its future before its
+/// timer, so a zero budget would still start (and may even finish) it.
+pub(crate) async fn within<T>(
+    deadline: Instant,
+    cap: Duration,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, Late> {
+    let budget = cap.min(deadline.saturating_duration_since(Instant::now()));
+    if budget.is_zero() {
+        return Err(Late::Spent);
+    }
+    tokio::time::timeout(budget, fut)
+        .await
+        .map_err(|_| Late::TimedOut)
+}
+
 /// What the server says about a checkout's origin remote.
 #[derive(Debug)]
 enum Lookup {
@@ -113,13 +139,7 @@ pub(crate) async fn bind_session_in(
     ) {
         return AutoBind::default();
     }
-    let budget = LOOKUP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-    // A spent budget skips the lookup: `timeout` polls its future before its
-    // timer, so a zero budget would still start (and may even finish) it.
-    if budget.is_zero() {
-        return AutoBind::default();
-    }
-    let lookup = match tokio::time::timeout(budget, look_up(cwd, &git_url, client)).await {
+    let lookup = match within(deadline, LOOKUP_TIMEOUT, look_up(cwd, &git_url, client)).await {
         Ok(Ok(lookup)) => lookup,
         Ok(Err(_)) | Err(_) => return AutoBind::default(),
     };
@@ -253,6 +273,43 @@ mod tests {
 
     fn state(sessions: &Path) -> SessionState {
         crate::session_state::load_from(sessions, SESSION)
+    }
+
+    // ── within ───────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn within_a_spent_deadline_never_polls_the_future() {
+        let polled = std::cell::Cell::new(false);
+        let spent = Instant::now() - Duration::from_millis(1);
+
+        let got = within(spent, LOOKUP_TIMEOUT, async { polled.set(true) }).await;
+
+        assert_eq!(got, Err(Late::Spent));
+        assert!(!polled.get(), "a spent deadline must not start the future");
+    }
+
+    #[tokio::test]
+    async fn within_a_zero_cap_never_polls_the_future() {
+        let polled = std::cell::Cell::new(false);
+
+        let got = within(later(), Duration::ZERO, async { polled.set(true) }).await;
+
+        assert_eq!(got, Err(Late::Spent));
+        assert!(!polled.get());
+    }
+
+    #[tokio::test]
+    async fn within_the_budget_hands_back_the_result() {
+        assert_eq!(within(later(), LOOKUP_TIMEOUT, async { 7 }).await, Ok(7));
+    }
+
+    #[tokio::test]
+    async fn within_gives_up_on_a_future_that_outlives_the_deadline() {
+        let soon = Instant::now() + Duration::from_millis(20);
+
+        let got = within(soon, LOOKUP_TIMEOUT, std::future::pending::<()>()).await;
+
+        assert_eq!(got, Err(Late::TimedOut));
     }
 
     #[tokio::test]
