@@ -271,6 +271,43 @@ fn stop_without_a_terminal_needs_yes() {
 }
 
 #[test]
+fn stop_on_a_blank_id_is_a_usage_error_and_asks_nothing() {
+    let server = MockServer::start(&[(
+        LIST,
+        200,
+        r#"[{"id":"0194aaaa-1111-7000-8000-000000000001","project_slug":"alpha","title":"only","pod_state":"ready","terminal_attached":false,"created_at":"2026-12-08T10:00:00Z"}]"#,
+    )]);
+    let sb = Sandbox::new();
+    for blank in ["", "  "] {
+        let output = remote(&sb, &server, &["stop", blank, "--yes"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        let err = stderr(&output);
+        assert!(
+            err.starts_with("visdom remote stop: ") && err.contains("id"),
+            "{err}"
+        );
+    }
+    assert!(server.routes().is_empty(), "{:?}", server.routes());
+}
+
+#[test]
+fn ps_shows_a_title_with_control_characters_escaped_on_its_own_row() {
+    let server = MockServer::start(&[(
+        LIST,
+        200,
+        r#"[{"id":"0194aaaa-1111-7000-8000-000000000001","project_slug":"alpha","title":"x\u001b[2J\r\n0195ffff  beta  running  yes  1m  forged","pod_state":"ready","terminal_attached":false,"created_at":"2026-12-08T10:00:00Z"}]"#,
+    )]);
+    let sb = Sandbox::new();
+    let output = remote(&sb, &server, &["ps"]).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(!text.contains(['\x1b', '\r']), "{text:?}");
+}
+
+#[test]
 fn an_api_key_is_refused_before_the_orchestrator_is_asked() {
     let server = MockServer::start(&[(LIST, 200, THREE_SESSIONS)]);
     let sb = Sandbox::new();
