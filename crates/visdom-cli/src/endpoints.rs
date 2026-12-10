@@ -45,11 +45,10 @@ impl Endpoints {
                 user.gateway.url.clone(),
                 suite.ai_gateway_url.clone(),
             ]),
-            orchestrator_url: first_set([
-                env.orchestrator_url.clone(),
-                user.orchestrator_url.clone(),
-                suite.orchestrator_url.clone(),
-            ]),
+            orchestrator_url: configured_orchestrator(env.orchestrator_url.clone(), user)
+                .map(|(url, _)| url)
+                .or_else(|| suite.orchestrator_url.clone())
+                .map(|url| url.trim_end_matches('/').to_string()),
             bazaar_mcp_url: resolve_bazaar_url(env.bazaar_url.clone(), user, &Ok(suite))
                 .ok()
                 .flatten(),
@@ -134,6 +133,42 @@ pub fn find(env: &Environment, runtime: &tokio::runtime::Runtime) -> Result<Foun
     })
 }
 
+/// Where an Orchestrator address set on this machine was set.
+enum Source {
+    Environment,
+    UserConfig,
+}
+
+impl Source {
+    /// How an error names it.
+    fn describe(&self, user_config_path: &Path) -> String {
+        match self {
+            Source::Environment => ORCHESTRATOR_URL_ENV.to_string(),
+            Source::UserConfig => format!("`orchestrator_url` in {}", user_config_path.display()),
+        }
+    }
+}
+
+/// The Orchestrator address set on this machine, trimmed, and where: the
+/// environment, then the user config. A blank value is not set. Both
+/// [`Endpoints::resolve`] and [`resolve_orchestrator_url`] ask this first.
+fn configured_orchestrator(
+    env_value: Option<String>,
+    user: &UserConfig,
+) -> Option<(String, Source)> {
+    [
+        (env_value, Source::Environment),
+        (user.orchestrator_url.clone(), Source::UserConfig),
+    ]
+    .into_iter()
+    .find_map(|(value, source)| {
+        value
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| (v, source))
+    })
+}
+
 /// Visdom Orchestrator's address, for the commands that talk to it, in the
 /// order `visdom endpoints` uses. `Err` says what to set when nobody names it.
 pub fn orchestrator_url(
@@ -158,21 +193,12 @@ pub fn resolve_orchestrator_url(
     user_config_path: &Path,
     published: impl FnOnce() -> Result<Option<String>, String>,
 ) -> Result<String, String> {
-    let configured = [
-        (env_value, ORCHESTRATOR_URL_ENV.to_string()),
-        (
-            user.orchestrator_url.clone(),
-            format!("`orchestrator_url` in {}", user_config_path.display()),
-        ),
-    ]
-    .into_iter()
-    .find_map(|(value, source)| value.filter(|v| !v.trim().is_empty()).map(|v| (v, source)));
-    let url = match configured {
+    let url = match configured_orchestrator(env_value, user) {
         Some((url, source)) => {
-            let url = url.trim().to_string();
             if !is_http_url(&url) {
                 return Err(format!(
-                    "{source} is `{url}`, which is not an http(s) address of the Orchestrator"
+                    "{} is `{url}`, which is not an http(s) address of the Orchestrator",
+                    source.describe(user_config_path)
                 ));
             }
             url
