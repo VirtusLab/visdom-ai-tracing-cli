@@ -39,7 +39,7 @@ use tungstenite::error::{Error as WsError, ProtocolError, SubProtocolError};
 use tungstenite::protocol::Role;
 use tungstenite::Message;
 
-use crate::orchestrator::{Problem, LOG_IN_AGAIN};
+use crate::orchestrator::{id_segment, Problem, LOG_IN_AGAIN};
 use crate::remote::shown;
 
 /// The key that detaches: Ctrl-\.
@@ -105,14 +105,17 @@ pub enum Ended {
 
 /// The relay's address: `http` becomes `ws`, `https` becomes `wss`, in
 /// any case. Any other scheme is left as it is, for [`connect`] to refuse.
-pub fn terminal_url(base: &str, id: &str) -> String {
+/// The id is one segment of its path ([`id_segment`]); one that cannot be
+/// is refused.
+pub fn terminal_url(base: &str, id: &str) -> Result<String, String> {
+    let segment = id_segment(id).map_err(|e| format!("cannot attach: {e}"))?;
     let base = base.trim_end_matches('/');
     let base = match base.split_once("://") {
         Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => format!("wss://{rest}"),
         Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => format!("ws://{rest}"),
         _ => base.to_owned(),
     };
-    format!("{base}/api/v1/chat_sessions/{id}/terminal")
+    Ok(format!("{base}/api/v1/chat_sessions/{segment}/terminal"))
 }
 
 /// The text frame that resizes the pod's terminal.
@@ -373,7 +376,7 @@ fn open(
     timeout: Duration,
     tls: Option<Arc<rustls::ClientConfig>>,
 ) -> Result<Connection, String> {
-    let url = terminal_url(base, id);
+    let url = terminal_url(base, id)?;
     let mut request = url
         .as_str()
         .into_client_request()
@@ -1413,24 +1416,24 @@ mod tests {
     #[test]
     fn the_relay_address_maps_the_scheme() {
         assert_eq!(
-            terminal_url("http://h:8071", "X"),
+            terminal_url("http://h:8071", "X").unwrap(),
             "ws://h:8071/api/v1/chat_sessions/X/terminal"
         );
         assert_eq!(
-            terminal_url("https://o.example/", "X"),
+            terminal_url("https://o.example/", "X").unwrap(),
             "wss://o.example/api/v1/chat_sessions/X/terminal"
         );
         // A scheme is the same in any case.
         assert_eq!(
-            terminal_url("HTTPS://o.example", "X"),
+            terminal_url("HTTPS://o.example", "X").unwrap(),
             "wss://o.example/api/v1/chat_sessions/X/terminal"
         );
         assert_eq!(
-            terminal_url("Https://o.example:8443/", "X"),
+            terminal_url("Https://o.example:8443/", "X").unwrap(),
             "wss://o.example:8443/api/v1/chat_sessions/X/terminal"
         );
         assert_eq!(
-            terminal_url("HTTP://h:8071", "X"),
+            terminal_url("HTTP://h:8071", "X").unwrap(),
             "ws://h:8071/api/v1/chat_sessions/X/terminal"
         );
     }
@@ -1671,6 +1674,49 @@ mod tests {
                 Some("Bearer tok".to_string())
             ))
         );
+    }
+
+    #[test]
+    fn the_session_id_is_one_segment_of_the_relays_path() {
+        const ODD_ID: &str = "a/b?c#d e";
+        assert_eq!(
+            terminal_url("https://o.example", ODD_ID).unwrap(),
+            "wss://o.example/api/v1/chat_sessions/a%2Fb%3Fc%23d%20e/terminal"
+        );
+        let rig = rig(|mut ws| {
+            finish(&mut ws);
+            vec![]
+        });
+        match connect(&rig.base, "tok", ODD_ID) {
+            Ok(connection) => drop(connection),
+            Err(e) => panic!("{e}"),
+        }
+        rig.server.join().unwrap();
+        assert_eq!(
+            rig.handshake.lock().unwrap().clone(),
+            Some((
+                "/api/v1/chat_sessions/a%2Fb%3Fc%23d%20e/terminal".to_string(),
+                Some("Bearer tok".to_string())
+            ))
+        );
+    }
+
+    #[test]
+    fn a_dot_id_is_refused_before_anything_is_sent() {
+        for id in ["", ".", ".."] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let err = match connect(&base, "tok", id) {
+                Err(e) => e,
+                Ok(_) => panic!("{id:?} is not a session id"),
+            };
+            assert_eq!(
+                err,
+                format!("cannot attach: {id:?} is not a remote session id")
+            );
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err(), "{id:?}: a connection was made");
+        }
     }
 
     #[test]
