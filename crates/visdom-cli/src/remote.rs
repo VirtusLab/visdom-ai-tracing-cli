@@ -251,7 +251,7 @@ pub async fn stop_target(
             )),
             Some(s) if s.status != "Active" => Err(format!(
                 "remote session {wanted} is not active ({}): there is nothing to stop",
-                s.status
+                shown(&s.status)
             )),
             Some(s) => Ok((wanted.to_string(), s.title)),
         };
@@ -423,6 +423,8 @@ pub fn ended(
     status: Result<Option<&str>, &str>,
 ) -> Result<String, RemoteError> {
     use crate::terminal::Ended;
+    // The id may come from the server (`visdom push --attach`).
+    let id = shown(id);
     match how {
         Ended::Detached => Ok(format!(
             "Detached; remote session {id} keeps running in its pod. Back with: visdom remote \
@@ -437,7 +439,7 @@ pub fn ended(
         ))),
         Ended::Closed(_) if status.is_ok_and(|s| s.is_some_and(|s| s != "Active")) => Ok(format!(
             "Remote session {id} ended ({}).",
-            status.ok().flatten().unwrap_or_default()
+            shown(status.ok().flatten().unwrap_or_default())
         )),
         Ended::Closed(why) => {
             let unknown = match status {
@@ -452,6 +454,15 @@ pub fn ended(
     }
 }
 
+/// What is said as attaching to session `id` begins.
+pub fn connecting(id: &str) -> String {
+    let id = shown(id);
+    format!(
+        "Connecting to remote session {id} (its pod is started first if it is not running)… \
+         Ctrl-\\ detaches."
+    )
+}
+
 /// Attaches this terminal to remote session `id` until the developer
 /// detaches or the session or its connection ends, then says on stderr how
 /// it ended. The way in for `visdom push --attach` and `visdom remote start
@@ -463,10 +474,7 @@ pub fn attach_session(
     orchestrator: &Orchestrator,
     id: &str,
 ) -> Result<(), RemoteError> {
-    eprintln!(
-        "Connecting to remote session {id} (its pod is started first if it is not running)… \
-         Ctrl-\\ detaches."
-    );
+    eprintln!("{}", connecting(id));
     let how = crate::terminal::attach(orchestrator.base(), orchestrator.token(), id)?;
     // The token the attach began with may have expired while it lasted:
     // the status is asked with the login read again.
@@ -694,6 +702,65 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    /// Whether `text` has no control character that could steer a terminal.
+    fn plain(text: &str) -> bool {
+        !text.chars().any(char::is_control)
+    }
+
+    #[test]
+    fn the_id_attaching_begins_with_is_escaped() {
+        assert!(
+            connecting(FULL_ID).starts_with(&format!("Connecting to remote session {FULL_ID} ("))
+        );
+        let said = connecting("x\x1b[2J\r\nfake");
+        assert!(
+            plain(&said) && said.contains(r"\u{1b}[2J\r\nfake"),
+            "{said:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_server_named_is_escaped_when_an_attach_ends() {
+        use crate::terminal::Ended;
+        let said = |id: &str, how: &Ended, status: Result<Option<&str>, &str>| match ended(
+            id, how, status,
+        ) {
+            Ok(text) => text,
+            Err(e) => e.message().to_string(),
+        };
+        let closed = Ended::Closed("the Orchestrator closed the connection".into());
+        let status = "Completed\x1b[31m\r\nRemote session done";
+        let text = said(FULL_ID, &closed, Ok(Some(status)));
+        assert!(plain(&text) && text.contains(r"\u{1b}[31m"), "{text:?}");
+        // An id from the server (`visdom push --attach`), however it ended.
+        let id = "x\x1b[2J\r\nfake";
+        for (how, status) in [
+            (Ended::Detached, Ok(None)),
+            (Ended::TakenOver, Ok(None)),
+            (Ended::LocalOutput("Broken pipe".into()), Ok(None)),
+            (closed.clone(), Ok(Some("Completed"))),
+            (closed.clone(), Ok(None)),
+            (closed, Err("lookup failed")),
+        ] {
+            let text = said(id, &how, status);
+            assert!(plain(&text), "{how:?}: {text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_status_of_a_session_not_to_stop_is_escaped() {
+        let look = format!("GET /api/v1/chat_sessions/{FULL_ID}");
+        let server = MockServer::start(&[(
+            &look,
+            200,
+            r#"{"status":"Completed\u001b[2J\r\nok","title":"t"}"#,
+        )]);
+        let orchestrator = Orchestrator::new(&server.url, "t");
+        let err = stop_target(&orchestrator, FULL_ID).await.unwrap_err();
+        assert!(plain(&err), "{err:?}");
     }
 
     #[cfg(unix)]

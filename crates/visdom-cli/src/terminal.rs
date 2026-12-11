@@ -40,6 +40,7 @@ use tungstenite::protocol::Role;
 use tungstenite::Message;
 
 use crate::orchestrator::{Problem, LOG_IN_AGAIN};
+use crate::remote::shown;
 
 /// The key that detaches: Ctrl-\.
 pub const DETACH_KEY: u8 = 0x1c;
@@ -87,7 +88,7 @@ const OUTPUT_BUDGET: usize = 64 * 1024;
 const QUEUE_RETRY: Duration = Duration::from_millis(10);
 
 /// How an attached session came to an end.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ended {
     /// The developer pressed the detach key (or standard input ended); the
     /// session keeps running in its pod.
@@ -141,8 +142,10 @@ fn status_in(problem: &Problem, body: &[u8]) -> Option<String> {
 /// creator (`ChatError::Forbidden`).
 const NOT_THE_CREATOR: &str = "chat.creator_only";
 
-/// What a refused handshake means, in the developer's words.
+/// What a refused handshake means, in the developer's words. What the
+/// server named (and the id, which may come from it) is escaped.
 pub fn refusal(id: &str, status: u16, body: &[u8]) -> String {
+    let id = shown(id);
     let problem = Problem::from_body(body);
     match status {
         401 => format!("the Orchestrator did not accept your Visdom login (401): {LOG_IN_AGAIN}"),
@@ -158,9 +161,10 @@ pub fn refusal(id: &str, status: u16, body: &[u8]) -> String {
         ),
         404 => format!("the Orchestrator has no remote session {id} of yours"),
         409 => match status_in(&problem, body) {
-            Some(s) => {
-                format!("remote session {id} is not running ({s}): there is nothing to attach to")
-            }
+            Some(s) => format!(
+                "remote session {id} is not running ({}): there is nothing to attach to",
+                shown(&s)
+            ),
             None => format!("remote session {id} is not running: there is nothing to attach to"),
         },
         422 => format!(
@@ -436,7 +440,10 @@ fn open(
         )
     };
     let failed = |e: &dyn std::fmt::Display| {
-        format!("could not open the terminal of remote session {id} at {base}: {e}")
+        format!(
+            "could not open the terminal of remote session {} at {base}: {e}",
+            shown(id)
+        )
     };
     let broke = |e: std::io::Error| {
         if is_timeout(&e) {
@@ -780,7 +787,9 @@ pub fn relay(
                         .map(|f| f.reason.to_string())
                         .filter(|r| !r.trim().is_empty());
                     return Ended::Closed(match why {
-                        Some(why) => format!("the Orchestrator closed the connection: {why}"),
+                        Some(why) => {
+                            format!("the Orchestrator closed the connection: {}", shown(&why))
+                        }
                         None => "the Orchestrator closed the connection".into(),
                     });
                 }
@@ -2095,6 +2104,62 @@ mod tests {
                  (runs.no_capacity): no room for another pod"
             )
         );
+    }
+
+    /// Whether `text` has no control character that could steer a terminal.
+    fn plain(text: &str) -> bool {
+        !text.chars().any(char::is_control)
+    }
+
+    #[test]
+    fn what_a_refusal_names_is_escaped() {
+        let bodies: [(u16, &[u8]); 4] = [
+            (409, br#"{"detail":"status=Completed\u001b[31m\r\nfake"}"#),
+            (409, br#"{"status":"Failed\u001b]0;title\u0007"}"#),
+            (
+                503,
+                br#"{"code":"runs\u001b[2J","detail":"no room\r\nfake line"}"#,
+            ),
+            (403, br#"{"code":"other","detail":"\u001b[1Ano"}"#),
+        ];
+        for (status, body) in bodies {
+            let said = refusal(ID, status, body);
+            assert!(plain(&said), "{status}: {said:?}");
+        }
+        // Plain text is left as it is.
+        assert_eq!(
+            refusal(ID, 409, br#"{"detail":"status=Completed"}"#),
+            format!(
+                "remote session {ID} is not running (Completed): there is nothing to attach to"
+            )
+        );
+        // The id may come from the server too.
+        for status in [401, 403, 404, 409, 422, 500, 504] {
+            let said = refusal("x\x1b[2J\r\nfake", status, b"");
+            assert!(plain(&said), "{status}: {said:?}");
+        }
+    }
+
+    #[test]
+    fn a_close_reason_is_escaped() {
+        let rig = rig(|mut ws| {
+            let _ = ws.close(Some(tungstenite::protocol::CloseFrame {
+                code: tungstenite::protocol::frame::coding::CloseCode::Normal,
+                reason: "bye\x1b[2J\r\nfake line".into(),
+            }));
+            let _ = ws.flush();
+            while ws.read().is_ok() {}
+            vec![]
+        });
+        let (_keys, input) = keys();
+        let ended = client(&rig.base, input, Sink::default());
+        match ended.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Ended::Closed(why) => assert!(
+                plain(&why) && why.starts_with("the Orchestrator closed the connection: "),
+                "{why:?}"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
