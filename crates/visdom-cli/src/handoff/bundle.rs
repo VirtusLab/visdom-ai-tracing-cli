@@ -1,0 +1,1118 @@
+//! Packs the checkout, and the transcript when there is one, into
+//! `handoff.tar.gz`, the archive the Orchestrator pod unpacks:
+//!
+//! ```text
+//! manifest.json
+//! git/repo.bundle          # git bundle of HEAD [and refs/heads/<branch>]
+//! git/worktree.patch       # when the work tree differs from HEAD
+//! git/untracked.tar        # untracked, non-ignored files; symlinks as links
+//! claude/<id>.jsonl        # with a transcript only
+//! claude/<id>/...          # its side folder, when it has one
+//! ```
+//!
+//! Entry names and manifest fields are what the Orchestrator's restore reads;
+//! they match what `visbox push` writes.
+
+use std::cell::Cell;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use flate2::write::GzEncoder;
+use flate2::Compression;
+
+use super::checkout::{fingerprint, git_run, Checkout};
+use super::transcript::Transcript;
+
+pub const MAX_BUNDLE_BYTES: u64 = 25 * 1024 * 1024;
+
+/// The Claude Code session that goes with the checkout: its transcript and the
+/// directory it was run in.
+#[derive(Debug, Clone, Copy)]
+pub struct Session<'a> {
+    pub transcript: &'a Transcript,
+    pub cwd: &'a Path,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum BuildError {
+    /// The archive is this many bytes, over `MAX_BUNDLE_BYTES`.
+    OverLimit(u64),
+    /// The repository's git bundle alone is this many bytes, over
+    /// `MAX_BUNDLE_BYTES`.
+    RepoOverLimit(u64),
+    Failed(String),
+}
+
+impl From<String> for BuildError {
+    fn from(e: String) -> BuildError {
+        BuildError::Failed(e)
+    }
+}
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BuildError::OverLimit(size) => write!(
+                f,
+                "the bundle is {size} bytes compressed, over the {MAX_BUNDLE_BYTES} byte limit"
+            ),
+            BuildError::RepoOverLimit(size) => write!(
+                f,
+                "the repository's git bundle alone is {size} bytes, over the {MAX_BUNDLE_BYTES} byte limit"
+            ),
+            BuildError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// Why a bundle is refused when the repository's HEAD or branch no longer
+/// points at the commit that was read, or the work tree is not the one that
+/// was read.
+const MOVED: &str = "the checkout changed while it was being packed; run the command again";
+
+/// A file in the build's scratch directory, removed when this is dropped.
+#[derive(Debug)]
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// `git bundle create` of HEAD (and the branch), in a scratch file. A git
+/// bundle is already compressed, so one over `limit` is refused before it is
+/// read. The refs are bundled as they are now, so a bundle whose heads are
+/// not the captured commit (a commit or a switch since) is refused: the
+/// manifest and the patch describe that commit.
+fn repo_bundle(checkout: &Checkout, out_dir: &Path, limit: u64) -> Result<Scratch, BuildError> {
+    let file = Scratch(out_dir.join("repo.bundle.tmp"));
+    let mut args: Vec<OsString> = vec![
+        "bundle".into(),
+        "create".into(),
+        file.0.clone().into(),
+        "HEAD".into(),
+    ];
+    if let Some(branch) = &checkout.branch {
+        args.push(format!("refs/heads/{branch}").into());
+    }
+    git_run(&checkout.root, &args)?;
+    let size = file_size(&file.0)?;
+    if size > limit {
+        return Err(BuildError::RepoOverLimit(size));
+    }
+    let heads = git_run(
+        &checkout.root,
+        &[
+            OsString::from("bundle"),
+            "list-heads".into(),
+            file.0.clone().into(),
+        ],
+    )?;
+    // `<commit> <ref>` per line.
+    let heads = String::from_utf8_lossy(&heads);
+    let tips: Vec<&str> = heads
+        .lines()
+        .filter_map(|line| Some(line.split_once(' ')?.0))
+        .collect();
+    if tips.is_empty() || tips.iter().any(|commit| *commit != checkout.head) {
+        return Err(BuildError::Failed(MOVED.to_string()));
+    }
+    Ok(file)
+}
+
+/// The size of a file the build wrote: one it cannot find is an error, not
+/// an empty file that passes the size limit.
+fn file_size(path: &Path) -> Result<u64, String> {
+    fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+/// Reads exactly the first `left` bytes of a file: a file cut shorter after
+/// its size went into the tar header is an error, not an archive whose sizes
+/// lie.
+struct Exactly {
+    file: fs::File,
+    left: u64,
+}
+
+impl Read for Exactly {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let max = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        if max == 0 {
+            return Ok(0);
+        }
+        let n = self.file.read(&mut buf[..max])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the file got shorter while it was being packed",
+            ));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+/// The length of the part of `file` (`len` bytes) up to and including its
+/// last newline, read back from its end: a transcript still being written
+/// may end mid-line.
+fn complete_len(file: &mut fs::File, len: u64) -> io::Result<u64> {
+    let mut buf = vec![0; 64 * 1024];
+    let mut end = len;
+    while end > 0 {
+        let start = end.saturating_sub(buf.len() as u64);
+        let chunk = &mut buf[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(chunk)?;
+        if let Some(i) = chunk.iter().rposition(|b| *b == b'\n') {
+            return Ok(start + i as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+/// The header of a file packed as it is on disk: its mode and time.
+fn file_header(meta: &fs::Metadata) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata(meta);
+    header
+}
+
+/// The header of a file the bundle itself is made of.
+fn plain_header(_: &fs::Metadata) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_mtime(0);
+    header
+}
+
+/// Adds the regular file at `path` as `name`, streamed from disk at the size
+/// it had when opened, never read into memory whole; with `lines`, only up to
+/// its last newline. What is written to it later is left out:
+/// `Builder::append` writes the size from `stat` and then copies up to EOF,
+/// so a file that grows in between (a transcript being written, a log) would
+/// corrupt the archive.
+fn append_streamed<W: Write>(
+    tar: &mut tar::Builder<W>,
+    name: &Path,
+    path: &Path,
+    lines: bool,
+    header: fn(&fs::Metadata) -> tar::Header,
+) -> io::Result<()> {
+    let mut file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    let mut left = meta.len();
+    if lines {
+        left = complete_len(&mut file, left)?;
+        file.seek(SeekFrom::Start(0))?;
+    }
+    let mut header = header(&meta);
+    header.set_size(left);
+    tar.append_data(&mut header, name, Exactly { file, left })
+}
+
+/// Counts what is written to it, and drops it.
+struct Counted(Rc<Cell<u64>>);
+
+impl Write for Counted {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.set(self.0.get() + buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The untracked files' tar on its way to its scratch file, compressed on the
+/// side as the archive will compress it: the write that takes the compressed
+/// size past `limit` fails before it reaches the file.
+struct Budgeted {
+    file: io::BufWriter<fs::File>,
+    compressed: GzEncoder<Counted>,
+    limit: u64,
+}
+
+impl Write for Budgeted {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.compressed.write_all(buf)?;
+        if self.compressed.get_ref().0.get() > self.limit {
+            return Err(io::Error::other("the bundle is over its size limit"));
+        }
+        self.file.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Writes the untracked files' tar to `file`, one file at a time from disk.
+/// The archive is `spent` bytes compressed so far; once the tar, compressed
+/// as the archive will compress it, takes that past `limit`, it is stopped
+/// there, rather than a large untracked dump being copied whole to the
+/// scratch folder before the archive's own cap is reached.
+fn untracked_tar(
+    checkout: &Checkout,
+    file: &Path,
+    spent: u64,
+    limit: u64,
+) -> Result<(), BuildError> {
+    let out =
+        fs::File::create(file).map_err(|e| format!("cannot create {}: {e}", file.display()))?;
+    let size = Rc::new(Cell::new(spent));
+    let mut tar = tar::Builder::new(Budgeted {
+        file: io::BufWriter::new(out),
+        compressed: GzEncoder::new(Counted(Rc::clone(&size)), Compression::default()),
+        limit,
+    });
+    tar.follow_symlinks(false);
+    let failed = |e: String| match size.get() {
+        size if size > limit => BuildError::OverLimit(size),
+        _ => BuildError::Failed(e),
+    };
+    for (path, _) in &checkout.untracked {
+        let full = checkout.root.join(path);
+        let packed = match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.is_file() => {
+                append_streamed(&mut tar, path, &full, false, file_header)
+            }
+            Ok(_) => tar.append_path_with_name(&full, path),
+            Err(e) => Err(e),
+        };
+        packed.map_err(|e| failed(format!("cannot pack {}: {e}", path.display())))?;
+    }
+    tar.into_inner()
+        .and_then(|out| out.file.into_inner().map_err(|e| e.into_error()))
+        .map(drop)
+        .map_err(|e| failed(format!("cannot pack untracked files: {e}")))
+}
+
+/// Adds the transcript's side folder as `name`, its `.jsonl` files cut to
+/// complete lines: subagents may still be writing them.
+fn append_side_dir<W: Write>(tar: &mut tar::Builder<W>, name: &Path, dir: &Path) -> io::Result<()> {
+    tar.append_dir(name, dir)?;
+    let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let (path, name) = (entry.path(), name.join(entry.file_name()));
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            append_side_dir(tar, &name, &path)?;
+        } else if meta.is_file() {
+            let lines = path.extension().is_some_and(|e| e == "jsonl");
+            append_streamed(tar, &name, &path, lines, file_header)?;
+        } else {
+            tar.append_path_with_name(&path, &name)?;
+        }
+    }
+    Ok(())
+}
+
+fn add_file<W: Write>(tar: &mut tar::Builder<W>, name: &str, data: &[u8]) -> Result<(), String> {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(data.len() as u64);
+    header.set_mode(0o644);
+    header.set_mtime(0);
+    tar.append_data(&mut header, name, data)
+        .map_err(|e| format!("cannot write {name}: {e}"))
+}
+
+/// [`add_file`] for a scratch file, streamed from disk.
+fn add_scratch<W: Write>(
+    tar: &mut tar::Builder<W>,
+    name: &str,
+    file: &Scratch,
+) -> Result<(), String> {
+    append_streamed(tar, Path::new(name), &file.0, false, plain_header)
+        .map_err(|e| format!("cannot write {name}: {e}"))
+}
+
+/// The archive file, counting what is written to it and failing the write
+/// that would take it past `limit` bytes, so an archive over the limit is
+/// stopped there rather than written whole first.
+struct Capped {
+    file: fs::File,
+    written: Rc<Cell<u64>>,
+    limit: u64,
+}
+
+impl Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let total = self.written.get() + buf.len() as u64;
+        if total > self.limit {
+            self.written.set(total);
+            return Err(io::Error::other("the bundle is over its size limit"));
+        }
+        let n = self.file.write(buf)?;
+        self.written.set(self.written.get() + n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Builds `out_dir/handoff.tar.gz` from the checkout and, for `visdom push`,
+/// the session; `visdom remote start` sends the checkout alone. Refuses a
+/// bundle over `MAX_BUNDLE_BYTES` compressed, leaving no archive behind.
+pub fn build(
+    checkout: &Checkout,
+    session: Option<Session>,
+    out_dir: &Path,
+) -> Result<PathBuf, BuildError> {
+    build_within(checkout, session, out_dir, MAX_BUNDLE_BYTES)
+}
+
+fn build_within(
+    checkout: &Checkout,
+    session: Option<Session>,
+    out_dir: &Path,
+    limit: u64,
+) -> Result<PathBuf, BuildError> {
+    // Git writes the repository's bundle from the repository's root: a
+    // relative folder would be taken from there, and the rest from here.
+    let out_dir = std::path::absolute(out_dir)
+        .map_err(|e| format!("cannot use {}: {e}", out_dir.display()))?;
+    let packed = pack(checkout, session, &out_dir, limit);
+    // A bundle over the limit is told as that, whatever changed meanwhile:
+    // running the command again would not help. `pack` left no archive.
+    if let Err(e @ (BuildError::OverLimit(_) | BuildError::RepoOverLimit(_))) = packed {
+        return Err(e);
+    }
+    // Taken again once everything is read: a work tree edited meanwhile
+    // (a file the patch was made from, or one packed as untracked) would
+    // send a mix of two states. It is checked when packing failed otherwise
+    // too: an untracked file removed meanwhile cannot be packed, and is told
+    // as the change it is. A fingerprint that cannot be taken does not hide
+    // why packing failed.
+    let unchanged = fingerprint(&checkout.root).map(|now| now == checkout.fingerprint);
+    if unchanged != Ok(true) {
+        if let Ok(path) = &packed {
+            let _ = fs::remove_file(path);
+        }
+        return Err(match (unchanged, packed) {
+            (Ok(_), _) => BuildError::Failed(MOVED.to_string()),
+            (Err(_), Err(e)) => e,
+            (Err(e), Ok(_)) => e.into(),
+        });
+    }
+    let path = packed?;
+    let size = file_size(&path).inspect_err(|_| {
+        let _ = fs::remove_file(&path);
+    })?;
+    if size > limit {
+        let _ = fs::remove_file(&path);
+        return Err(BuildError::OverLimit(size));
+    }
+    Ok(path)
+}
+
+fn manifest(checkout: &Checkout, session: Option<Session>) -> serde_json::Value {
+    let mut manifest = serde_json::json!({
+        "version": 1,
+        "created_at_unix": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        "created_by": format!("visdom {}", env!("CARGO_PKG_VERSION")),
+        "git": {
+            "remote_url": checkout.remote_url,
+            "branch": checkout.branch,
+            "head_commit": checkout.head,
+            "has_patch": checkout.patch.is_some(),
+            "has_untracked": !checkout.untracked.is_empty(),
+        },
+    });
+    if let Some(Session { transcript, cwd }) = session {
+        manifest["claude"] = serde_json::json!({
+            "session_id": transcript.id,
+            "original_cwd": cwd.to_string_lossy(),
+            "repo_root": checkout.root.to_string_lossy(),
+        });
+    }
+    manifest
+}
+
+fn pack(
+    checkout: &Checkout,
+    session: Option<Session>,
+    out_dir: &Path,
+    limit: u64,
+) -> Result<PathBuf, BuildError> {
+    let manifest = manifest(checkout, session);
+    let path = out_dir.join("handoff.tar.gz");
+    let file =
+        fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    let written = Rc::new(Cell::new(0));
+    let file = Capped {
+        file,
+        written: Rc::clone(&written),
+        limit,
+    };
+    let mut tar = tar::Builder::new(GzEncoder::new(file, Compression::default()));
+    tar.follow_symlinks(false);
+    // A write the cap refused fails the step that made it; it is told as the
+    // archive being over the limit. Checked before the builder is dropped,
+    // which writes the archive's end.
+    let over_limit = |e: BuildError| match e {
+        BuildError::Failed(_) if written.get() > limit => BuildError::OverLimit(written.get()),
+        e => e,
+    };
+    let entries = (|| -> Result<(), BuildError> {
+        let manifest = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+        add_file(&mut tar, "manifest.json", &manifest)?;
+        let bundle = repo_bundle(checkout, out_dir, limit)?;
+        add_scratch(&mut tar, "git/repo.bundle", &bundle)?;
+        drop(bundle);
+        if let Some(patch) = &checkout.patch {
+            add_file(&mut tar, "git/worktree.patch", patch)?;
+        }
+        if !checkout.untracked.is_empty() {
+            let inner = Scratch(out_dir.join("untracked.tar.tmp"));
+            untracked_tar(checkout, &inner.0, written.get(), limit)?;
+            add_scratch(&mut tar, "git/untracked.tar", &inner)?;
+        }
+        if let Some(Session { transcript, .. }) = session {
+            let name = PathBuf::from(format!("claude/{}.jsonl", transcript.id));
+            append_streamed(&mut tar, &name, &transcript.jsonl, true, plain_header)
+                .map_err(|e| format!("cannot read {}: {e}", transcript.jsonl.display()))?;
+            if let Some(side) = &transcript.side_dir {
+                let name = PathBuf::from(format!("claude/{}", transcript.id));
+                append_side_dir(&mut tar, &name, side)
+                    .map_err(|e| format!("cannot pack {}: {e}", side.display()))?;
+            }
+        }
+        Ok(())
+    })()
+    .map_err(over_limit);
+    let packed = entries.and_then(|()| {
+        let failed = |e: io::Error| over_limit(e.to_string().into());
+        let file = tar
+            .into_inner()
+            .and_then(GzEncoder::finish)
+            .map_err(failed)?;
+        Ok(file.file.sync_all().map_err(|e| e.to_string())?)
+    });
+    if let Err(e) = packed {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::checkout::{
+        capture,
+        tests::{repo, run},
+    };
+    use super::super::transcript::complete_lines;
+    use super::*;
+    use std::io::Read;
+    use std::process::Command;
+
+    type Entry = (String, tar::EntryType, u32, Vec<u8>);
+
+    fn unpack(path: &Path) -> Vec<Entry> {
+        let mut archive =
+            tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(path).unwrap()));
+        archive
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let mut e = e.unwrap();
+                let name = e
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .trim_end_matches('/')
+                    .to_string();
+                let (kind, mode) = (e.header().entry_type(), e.header().mode().unwrap());
+                let mut data = Vec::new();
+                e.read_to_end(&mut data).unwrap();
+                (name, kind, mode, data)
+            })
+            .collect()
+    }
+
+    fn names(entries: &[Entry]) -> Vec<&str> {
+        entries.iter().map(|e| e.0.as_str()).collect()
+    }
+
+    fn get(entries: &[Entry], name: &str) -> Vec<u8> {
+        entries
+            .iter()
+            .find(|e| e.0 == name)
+            .unwrap_or_else(|| panic!("{name} missing from {:?}", names(entries)))
+            .3
+            .clone()
+    }
+
+    fn manifest(entries: &[Entry]) -> serde_json::Value {
+        serde_json::from_slice(&get(entries, "manifest.json")).unwrap()
+    }
+
+    fn transcript(dir: &Path, content: &[u8]) -> Transcript {
+        let jsonl = dir.join("sess-1.jsonl");
+        fs::write(&jsonl, content).unwrap();
+        Transcript {
+            id: "sess-1".into(),
+            jsonl,
+            side_dir: None,
+            title: None,
+            size: content.len() as u64,
+        }
+    }
+
+    fn with<'a>(transcript: &'a Transcript, cwd: &'a Path) -> Option<Session<'a>> {
+        Some(Session { transcript, cwd })
+    }
+
+    /// Verifies the bundle's `git/repo.bundle` in `repo` (git needs one to
+    /// verify), clones it and returns the clone's path.
+    fn clone_repo_bundle(entries: &[Entry], repo: &Path, out: &Path) -> PathBuf {
+        let bundle = out.join("repo.bundle");
+        fs::write(&bundle, get(entries, "git/repo.bundle")).unwrap();
+        run(repo, &["bundle", "verify", bundle.to_str().unwrap()]);
+        let clone = out.join("clone");
+        run(
+            out,
+            &[
+                "clone",
+                "-q",
+                bundle.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        clone
+    }
+
+    fn git_out(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn untracked_names_modes_and_symlinks_survive() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = repo();
+        let p = dir.path();
+        let weird = "n\nl.txt";
+        fs::write(p.join("a b.txt"), "1").unwrap();
+        fs::write(p.join("ü.txt"), "2").unwrap();
+        fs::write(p.join(weird), "3").unwrap();
+        fs::write(p.join("run.sh"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(p.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("a.txt", p.join("link")).unwrap();
+        let c = capture(p).unwrap();
+        let names: Vec<String> = c
+            .untracked
+            .iter()
+            .map(|(n, _)| n.to_string_lossy().into_owned())
+            .collect();
+        for want in ["a b.txt", "ü.txt", weird, "run.sh", "link"] {
+            assert!(
+                names.iter().any(|n| n == want),
+                "{want:?} missing from {names:?}"
+            );
+        }
+        let out = tempfile::tempdir().unwrap();
+        let t = transcript(out.path(), b"{}\n");
+        let built = build(&c, with(&t, p), out.path()).unwrap();
+        let entries = unpack(&built);
+        assert_eq!(manifest(&entries)["git"]["has_untracked"], true);
+        let inner = get(&entries, "git/untracked.tar");
+        let inner: Vec<_> = tar::Archive::new(inner.as_slice())
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.path().unwrap().to_string_lossy().into_owned(),
+                    e.header().entry_type(),
+                    e.header().mode().unwrap(),
+                )
+            })
+            .collect();
+        assert!(
+            inner.iter().any(|(n, k, m)| n == "run.sh"
+                && *k == tar::EntryType::Regular
+                && m & 0o777 == 0o755),
+            "{inner:?}"
+        );
+        assert!(
+            inner
+                .iter()
+                .any(|(n, k, _)| n == "link" && *k == tar::EntryType::Symlink),
+            "{inner:?}"
+        );
+        assert!(inner.iter().any(|(n, _, _)| n == weird), "{inner:?}");
+    }
+
+    #[test]
+    fn bundle_has_manifest_repo_patch_and_transcript() {
+        let dir = repo();
+        let p = dir.path();
+        run(p, &["checkout", "-q", "-b", "feat/x"]);
+        let clean = capture(p).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let src = b"{\"a\":1}\n{\"b\":2}\n{\"cut";
+        let t = transcript(out.path(), src);
+        let cwd = p.join("sub");
+        let built = build(&clean, with(&t, &cwd), out.path()).unwrap();
+        assert_eq!(
+            names(&unpack(&built)),
+            ["manifest.json", "git/repo.bundle", "claude/sess-1.jsonl"]
+        );
+
+        fs::write(p.join("a.txt"), "changed\n").unwrap();
+        let c = capture(p).unwrap();
+        let built = build(&c, with(&t, &cwd), out.path()).unwrap();
+        let entries = unpack(&built);
+        assert_eq!(
+            names(&entries),
+            [
+                "manifest.json",
+                "git/repo.bundle",
+                "git/worktree.patch",
+                "claude/sess-1.jsonl"
+            ]
+        );
+        let m = manifest(&entries);
+        // The fields visbox writes and the Orchestrator's restore reads.
+        let keys: Vec<&str> = m.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            ["version", "created_at_unix", "created_by", "git", "claude"]
+        );
+        assert_eq!(m["version"], 1);
+        assert!(m["created_at_unix"].as_u64().unwrap() > 1_700_000_000);
+        assert_eq!(
+            m["created_by"],
+            format!("visdom {}", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(m["git"]["remote_url"], serde_json::Value::Null);
+        assert_eq!(m["git"]["branch"], "feat/x");
+        assert_eq!(m["git"]["head_commit"], c.head);
+        assert_eq!(m["git"]["has_patch"], true);
+        assert_eq!(m["git"]["has_untracked"], false);
+        assert_eq!(m["claude"]["session_id"], "sess-1");
+        assert_eq!(m["claude"]["original_cwd"], cwd.to_string_lossy().as_ref());
+        assert_eq!(m["claude"]["repo_root"], c.root.to_string_lossy().as_ref());
+        assert_eq!(get(&entries, "claude/sess-1.jsonl"), complete_lines(src));
+        assert_eq!(
+            get(&entries, "git/worktree.patch"),
+            c.patch.clone().unwrap()
+        );
+
+        let clone = clone_repo_bundle(&entries, p, out.path());
+        assert_eq!(git_out(&clone, &["rev-parse", "HEAD"]), c.head);
+    }
+
+    #[test]
+    fn repo_bundle_carries_commits_ahead_and_the_branch_by_name() {
+        let dir = repo();
+        let p = dir.path();
+        run(p, &["checkout", "-q", "-b", "feat/y"]);
+        fs::write(p.join("c.txt"), "c\n").unwrap();
+        run(p, &["add", "c.txt"]);
+        run(p, &["commit", "-q", "-m", "ahead"]);
+        let c = capture(p).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let built = build(&c, None, out.path()).unwrap();
+        let clone = clone_repo_bundle(&unpack(&built), p, out.path());
+        assert_eq!(git_out(&clone, &["rev-parse", "origin/feat/y"]), c.head);
+        assert_eq!(git_out(&clone, &["rev-list", "--count", "HEAD"]), "2");
+    }
+
+    #[test]
+    fn a_detached_head_is_bundled_without_a_branch() {
+        let dir = repo();
+        run(dir.path(), &["checkout", "-q", "--detach"]);
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let built = build(&c, None, out.path()).unwrap();
+        let entries = unpack(&built);
+        assert_eq!(manifest(&entries)["git"]["branch"], serde_json::Value::Null);
+        let clone = clone_repo_bundle(&entries, dir.path(), out.path());
+        assert_eq!(git_out(&clone, &["rev-parse", "HEAD"]), c.head);
+    }
+
+    #[test]
+    fn a_bundle_without_a_transcript_has_no_claude_part() {
+        let dir = repo();
+        let p = dir.path();
+        fs::write(p.join("a.txt"), "changed\n").unwrap();
+        fs::write(p.join("new.txt"), "new").unwrap();
+        let c = capture(p).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let built = build(&c, None, out.path()).unwrap();
+        let entries = unpack(&built);
+        assert_eq!(
+            names(&entries),
+            [
+                "manifest.json",
+                "git/repo.bundle",
+                "git/worktree.patch",
+                "git/untracked.tar"
+            ]
+        );
+        let m = manifest(&entries);
+        let keys: Vec<&str> = m.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["version", "created_at_unix", "created_by", "git"]);
+        assert_eq!(m["git"]["head_commit"], c.head);
+        assert_eq!(m["git"]["has_patch"], true);
+        assert_eq!(m["git"]["has_untracked"], true);
+    }
+
+    #[test]
+    fn side_folder_goes_under_the_session_id() {
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let mut t = transcript(out.path(), b"{}\n");
+        let side = out.path().join("sess-1");
+        fs::create_dir_all(side.join("subagents")).unwrap();
+        fs::create_dir_all(side.join("tool-results")).unwrap();
+        fs::write(side.join("subagents/x.jsonl"), "{}\n{\"still writ").unwrap();
+        fs::write(side.join("tool-results/out.txt"), "no newline").unwrap();
+        t.side_dir = Some(side);
+        let built = build(&c, with(&t, dir.path()), out.path()).unwrap();
+        let entries = unpack(&built);
+        // A subagent still writing its transcript: only the complete lines go.
+        assert_eq!(get(&entries, "claude/sess-1/subagents/x.jsonl"), b"{}\n");
+        assert_eq!(
+            get(&entries, "claude/sess-1/tool-results/out.txt"),
+            b"no newline"
+        );
+        let dirs: Vec<&str> = entries
+            .iter()
+            .filter(|e| e.1 == tar::EntryType::Directory)
+            .map(|e| e.0.as_str())
+            .collect();
+        assert_eq!(
+            dirs,
+            [
+                "claude/sess-1",
+                "claude/sess-1/subagents",
+                "claude/sess-1/tool-results"
+            ]
+        );
+    }
+
+    #[test]
+    fn untracked_files_are_packed_with_their_content() {
+        let dir = repo();
+        fs::write(dir.path().join("notes.txt"), "line one\nline two").unwrap();
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("untracked.tar");
+        untracked_tar(&c, &file, 0, MAX_BUNDLE_BYTES).unwrap();
+        let inner = fs::read(&file).unwrap();
+        let mut archive = tar::Archive::new(inner.as_slice());
+        let mut entry = archive.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(entry.header().size().unwrap(), 17);
+        let mut data = String::new();
+        entry.read_to_string(&mut data).unwrap();
+        assert_eq!(data, "line one\nline two");
+    }
+
+    #[test]
+    fn a_repository_bundle_over_the_limit_is_refused_before_it_is_read() {
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        match repo_bundle(&c, out.path(), 10) {
+            Err(BuildError::RepoOverLimit(size)) => assert!(size > 10),
+            other => panic!("{other:?}"),
+        }
+        assert!(!out.path().join("repo.bundle.tmp").exists());
+        assert!(repo_bundle(&c, out.path(), MAX_BUNDLE_BYTES).is_ok());
+        match build_within(&c, None, out.path(), 10) {
+            Err(BuildError::RepoOverLimit(size)) => assert!(size > 10),
+            other => panic!("{other:?}"),
+        }
+        assert!(!out.path().join("handoff.tar.gz").exists());
+    }
+
+    #[test]
+    fn a_bundle_over_the_limit_is_refused_and_removed() {
+        let dir = repo();
+        // Bytes gzip cannot shrink, well over the limit the repository fits in.
+        let mut noise = Vec::with_capacity(64 * 1024);
+        let mut x: u32 = 0x9e37_79b9;
+        for _ in 0..64 * 1024 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            noise.push(x as u8);
+        }
+        fs::write(dir.path().join("noise.bin"), &noise).unwrap();
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        match build_within(&c, None, out.path(), 16 * 1024) {
+            Err(BuildError::OverLimit(size)) => assert!(size > 16 * 1024),
+            other => panic!("{other:?}"),
+        }
+        assert!(!out.path().join("handoff.tar.gz").exists());
+    }
+
+    #[test]
+    fn a_commit_made_after_the_capture_is_refused() {
+        let dir = repo();
+        let p = dir.path();
+        run(p, &["checkout", "-q", "-b", "feat/x"]);
+        let c = capture(p).unwrap();
+        fs::write(p.join("c.txt"), "c\n").unwrap();
+        run(p, &["add", "c.txt"]);
+        run(p, &["commit", "-q", "-m", "later"]);
+        let out = tempfile::tempdir().unwrap();
+        assert_eq!(
+            build(&c, None, out.path()).unwrap_err(),
+            BuildError::Failed(MOVED.to_string())
+        );
+        assert!(!out.path().join("handoff.tar.gz").exists());
+    }
+
+    #[test]
+    fn a_branch_switched_after_the_capture_is_refused() {
+        let dir = repo();
+        let p = dir.path();
+        run(p, &["checkout", "-q", "-b", "other"]);
+        fs::write(p.join("c.txt"), "c\n").unwrap();
+        run(p, &["add", "c.txt"]);
+        run(p, &["commit", "-q", "-m", "other"]);
+        run(p, &["checkout", "-q", "main"]);
+        let c = capture(p).unwrap();
+        run(p, &["checkout", "-q", "other"]);
+        let out = tempfile::tempdir().unwrap();
+        assert_eq!(
+            build(&c, None, out.path()).unwrap_err(),
+            BuildError::Failed(MOVED.to_string())
+        );
+    }
+
+    fn refused_as_moved(c: &Checkout) {
+        let out = tempfile::tempdir().unwrap();
+        assert_eq!(
+            build(c, None, out.path()).unwrap_err(),
+            BuildError::Failed(MOVED.to_string())
+        );
+        assert!(!out.path().join("handoff.tar.gz").exists());
+    }
+
+    #[test]
+    fn a_tracked_file_edited_after_the_capture_is_refused() {
+        // A file clean when read: it shows up as changed.
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        fs::write(dir.path().join("a.txt"), "edited\n").unwrap();
+        refused_as_moved(&c);
+        // A file already changed when read, changed again: git lists it the
+        // same way, the file itself is what differs.
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+        let c = capture(dir.path()).unwrap();
+        fs::write(dir.path().join("a.txt"), "changed again\n").unwrap();
+        refused_as_moved(&c);
+    }
+
+    #[test]
+    fn an_untracked_file_edited_added_or_removed_after_the_capture_is_refused() {
+        let dir = repo();
+        fs::write(dir.path().join("notes.txt"), "one").unwrap();
+        let c = capture(dir.path()).unwrap();
+        fs::write(dir.path().join("notes.txt"), "one and two").unwrap();
+        refused_as_moved(&c);
+
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        fs::write(dir.path().join("new.txt"), "new").unwrap();
+        refused_as_moved(&c);
+
+        // Listed when read, gone when packed: the same refusal, not an error
+        // about the file.
+        let dir = repo();
+        fs::write(dir.path().join("notes.txt"), "one").unwrap();
+        let c = capture(dir.path()).unwrap();
+        fs::remove_file(dir.path().join("notes.txt")).unwrap();
+        refused_as_moved(&c);
+    }
+
+    #[test]
+    fn a_bundle_over_the_limit_is_told_as_that_though_the_checkout_changed() {
+        // Running it again would not help: the size is what to tell.
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        fs::write(dir.path().join("a.txt"), "edited\n").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        match build_within(&c, None, out.path(), 10) {
+            Err(BuildError::RepoOverLimit(size)) => assert!(size > 10),
+            other => panic!("{other:?}"),
+        }
+        assert!(!out.path().join("handoff.tar.gz").exists());
+
+        let dir = repo();
+        fs::write(dir.path().join("big.bin"), noise(1024 * 1024)).unwrap();
+        let c = capture(dir.path()).unwrap();
+        fs::write(dir.path().join("a.txt"), "edited\n").unwrap();
+        match build_within(&c, None, out.path(), 16 * 1024) {
+            Err(BuildError::OverLimit(size)) => assert!(size > 16 * 1024),
+            other => panic!("{other:?}"),
+        }
+        assert!(!out.path().join("handoff.tar.gz").exists());
+    }
+
+    #[test]
+    fn an_unchanged_checkout_builds_as_it_was_read() {
+        let dir = repo();
+        let p = dir.path();
+        fs::write(p.join("a.txt"), "changed\n").unwrap();
+        fs::write(p.join("notes.txt"), "one").unwrap();
+        let c = capture(p).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let entries = unpack(&build(&c, None, out.path()).unwrap());
+        assert_eq!(
+            names(&entries),
+            [
+                "manifest.json",
+                "git/repo.bundle",
+                "git/worktree.patch",
+                "git/untracked.tar"
+            ]
+        );
+        assert_eq!(
+            get(&entries, "git/worktree.patch"),
+            c.patch.clone().unwrap()
+        );
+        // Built again from the same capture: still the same checkout.
+        assert!(build(&c, None, out.path()).is_ok());
+    }
+
+    fn noise(len: usize) -> Vec<u8> {
+        let mut noise = Vec::with_capacity(len);
+        let mut x: u32 = 0x9e37_79b9;
+        for _ in 0..len {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            noise.push(x as u8);
+        }
+        noise
+    }
+
+    #[test]
+    fn an_untracked_file_over_the_limit_stops_the_build_when_the_limit_is_passed() {
+        let dir = repo();
+        fs::write(dir.path().join("big.bin"), noise(1024 * 1024)).unwrap();
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        match build_within(&c, None, out.path(), 16 * 1024) {
+            // Stopped soon after the limit, not once the whole file was packed.
+            Err(BuildError::OverLimit(size)) => {
+                assert!(size > 16 * 1024 && size < 256 * 1024, "{size}")
+            }
+            other => panic!("{other:?}"),
+        }
+        let left: Vec<_> = fs::read_dir(out.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_relative_out_dir_is_the_process_folder_not_the_repository() {
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        // Relative to the tests' folder; a folder of the same name in the
+        // repository is where git alone would put it.
+        let out = tempfile::Builder::new()
+            .prefix(".handoff-out-")
+            .tempdir_in(".")
+            .unwrap();
+        let name = PathBuf::from(out.path().file_name().unwrap());
+        fs::create_dir(dir.path().join(&name)).unwrap();
+        let built = build(&c, None, &name).unwrap();
+        assert!(built.is_absolute(), "{}", built.display());
+        assert_eq!(
+            built.canonicalize().unwrap(),
+            out.path().join("handoff.tar.gz").canonicalize().unwrap()
+        );
+        assert_eq!(
+            names(&unpack(&built))[..2],
+            ["manifest.json", "git/repo.bundle"]
+        );
+        let in_repo: Vec<_> = fs::read_dir(dir.path().join(&name)).unwrap().collect();
+        assert!(in_repo.is_empty(), "{in_repo:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_file_over_the_limit_is_not_copied_whole_to_the_scratch_folder() {
+        let dir = repo();
+        fs::write(dir.path().join("big.bin"), noise(2 * 1024 * 1024)).unwrap();
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        // The scratch tar's name leads to a file that stays once the build
+        // removes the name, to see how much was written to it.
+        let spy = tempfile::tempdir().unwrap();
+        let written = spy.path().join("untracked.tar");
+        std::os::unix::fs::symlink(&written, out.path().join("untracked.tar.tmp")).unwrap();
+        match build_within(&c, None, out.path(), 16 * 1024) {
+            Err(BuildError::OverLimit(size)) => assert!(size > 16 * 1024, "{size}"),
+            other => panic!("{other:?}"),
+        }
+        let copied = fs::metadata(&written).map_or(0, |m| m.len());
+        assert!(copied < 256 * 1024, "{copied} bytes copied");
+    }
+
+    #[test]
+    fn a_transcript_is_cut_at_its_last_newline_however_far_back_it_is() {
+        let out = tempfile::tempdir().unwrap();
+        let path = out.path().join("t.jsonl");
+        let long_tail = [b"{}\n".as_slice(), &[b'x'; 200 * 1024]].concat();
+        for (body, want) in [
+            (b"a\nb\nc".to_vec(), 4),
+            (b"a\n".to_vec(), 2),
+            (b"abc".to_vec(), 0),
+            (Vec::new(), 0),
+            (long_tail, 3),
+        ] {
+            fs::write(&path, &body).unwrap();
+            let mut file = fs::File::open(&path).unwrap();
+            assert_eq!(complete_len(&mut file, body.len() as u64).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn errors_say_what_is_over_the_limit() {
+        assert_eq!(
+            BuildError::OverLimit(30).to_string(),
+            format!("the bundle is 30 bytes compressed, over the {MAX_BUNDLE_BYTES} byte limit")
+        );
+        assert_eq!(
+            BuildError::RepoOverLimit(30).to_string(),
+            format!(
+                "the repository's git bundle alone is 30 bytes, over the {MAX_BUNDLE_BYTES} byte limit"
+            )
+        );
+    }
+}
