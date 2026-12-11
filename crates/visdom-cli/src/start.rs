@@ -17,7 +17,7 @@ use std::path::Path;
 use crate::doctor::Environment;
 use crate::handoff::checkout;
 use crate::orchestrator;
-use crate::push::{self, Local, PushOptions, Pushed, Terminal, Workdir};
+use crate::push::{self, Prepared, PushOptions, Pushed, Terminal, Workdir};
 use crate::remote::RemoteError;
 
 /// The workspace part of the folder. Control Plane has one workspace and no
@@ -127,14 +127,16 @@ pub fn start(
     let project = orchestrator::project_setting(env, options.project.as_deref())?;
     let mut orchestrator = orchestrator::connect(env, runtime)?;
     let names = names(orchestrator.token(), &checkout.root)?;
-    let local = Local {
+    let prepared = Prepared {
         cwd: env.cwd.clone(),
-        checkout,
+        repo: checkout::Repo {
+            root: checkout.root,
+        },
         workdir: Workdir::Named(names),
         transcript: None,
         project,
     };
-    push::deliver(runtime, &mut orchestrator, &local, options, consent, ask)
+    push::deliver(runtime, &mut orchestrator, &prepared, options, consent, ask)
 }
 
 #[cfg(test)]
