@@ -357,14 +357,13 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
         .as_ref()
         .and_then(|_| git_text(&root, &["rev-list", "--count", "@{u}..HEAD"]))
         .and_then(|n| n.parse().ok());
-    let remote = branch
+    // The branch's remote, else `origin`: a branch tracking a local one
+    // (`.`) or a remote since removed has no URL of its own.
+    let remote_url = branch
         .as_ref()
         .and_then(|b| git_text(&root, &["config", &format!("branch.{b}.remote")]))
-        .or_else(|| {
-            git_text(&root, &["remote", "get-url", "origin"]).map(|_| "origin".to_string())
-        });
-    let remote_url = remote
         .and_then(|r| git_text(&root, &["remote", "get-url", &r]))
+        .or_else(|| git_text(&root, &["remote", "get-url", "origin"]))
         .map(|u| strip_userinfo(&u));
     // Fixed prefixes, normal context and no color/external/textconv, so user
     // config cannot change what `git apply` must read. Against the commit
@@ -536,6 +535,24 @@ pub(super) mod tests {
             capture(dir.path()).unwrap().remote_url.as_deref(),
             Some("https://github.com/o/r.git")
         );
+    }
+
+    #[test]
+    fn a_branch_whose_remote_has_no_url_falls_back_to_origin() {
+        // Tracking a local branch (stacked branches), or a removed remote.
+        for remote in [".", "gone"] {
+            let dir = repo();
+            let p = dir.path();
+            run(p, &["remote", "add", "origin", "git@github.com:o/r.git"]);
+            run(p, &["checkout", "-q", "-b", "feat/x"]);
+            run(p, &["config", "branch.feat/x.remote", remote]);
+            run(p, &["config", "branch.feat/x.merge", "refs/heads/main"]);
+            assert_eq!(
+                capture(p).unwrap().remote_url.as_deref(),
+                Some("git@github.com:o/r.git"),
+                "branch remote {remote:?}"
+            );
+        }
     }
 
     #[test]
