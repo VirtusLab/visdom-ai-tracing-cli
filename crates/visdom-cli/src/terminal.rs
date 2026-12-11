@@ -780,7 +780,16 @@ pub fn relay(
         }
         // What was typed, once what was sent before has gone.
         let mut more_typed = false;
-        if !unsent {
+        // Whether all that was typed has been read.
+        let mut all_read = false;
+        if unsent {
+            // Nothing typed is read meanwhile, so the rest of a held
+            // sequence may be waiting in the queue: its wait starts once
+            // the keyboard is read again.
+            if held_since.is_some() {
+                held_since = Some(Instant::now());
+            }
+        } else {
             keys.drain_wake();
             let mut typed = 0;
             loop {
@@ -801,7 +810,10 @@ pub fn relay(
                         }
                         held_since = scanner.holding().then(Instant::now);
                     }
-                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Empty) => {
+                        all_read = true;
+                        break;
+                    }
                     // Standard input ended: nothing more can be typed, so
                     // leave the session running.
                     Err(TryRecvError::Disconnected) => {
@@ -813,7 +825,7 @@ pub fn relay(
             }
         }
         // The rest of an escape sequence did not come: it is what was typed.
-        if held_since.is_some_and(|since| since.elapsed() >= ESCAPE_WAIT) {
+        if all_read && held_since.is_some_and(|since| since.elapsed() >= ESCAPE_WAIT) {
             held_since = None;
             if let Err(e) = send_keys(&mut socket, scanner.take_held()) {
                 return closed(e);
@@ -846,7 +858,7 @@ pub fn relay(
         }
         // Until there is something to do.
         let mut wait = SIZE_POLL.saturating_sub(last_size_check.elapsed());
-        if let Some(since) = held_since {
+        if let Some(since) = held_since.filter(|_| !unsent) {
             wait = wait.min(ESCAPE_WAIT.saturating_sub(since.elapsed()));
         }
         if unsent {
@@ -2481,6 +2493,72 @@ mod tests {
         );
         let seen = rig.server.join().unwrap();
         assert_eq!(seen.concat_bytes(), b"x".to_vec(), "{seen:?}");
+    }
+
+    #[test]
+    fn a_detach_sequence_held_through_backpressure_still_detaches() {
+        // The start of a detach sequence ends a paste the connection cannot
+        // take at once; its rest comes long after ESCAPE_WAIT, while the
+        // paste still waits to be sent.
+        const PASTED: usize = 8 << 20;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // A small window, so that the paste is more than the connection
+        // holds (the client's send buffer is at most 4 MiB on macOS and
+        // Linux).
+        let window: libc::c_int = 16 * 1024;
+        // SAFETY: sets an option of a socket we own from a value we own.
+        let set = unsafe {
+            libc::setsockopt(
+                listener.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&window as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0, "SO_RCVBUF");
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let config = tungstenite::protocol::WebSocketConfig::default()
+                .max_frame_size(None)
+                .max_message_size(None);
+            let mut ws = tungstenite::accept_with_config(stream, Some(config)).unwrap();
+            // Takes nothing until told.
+            let _ = held.recv_timeout(Duration::from_secs(20));
+            ws.get_mut()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut typed = Vec::new();
+            while let Ok(m) = ws.read() {
+                match m {
+                    Message::Binary(b) => typed.extend_from_slice(&b),
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            typed
+        });
+        let (keys, input) = keys();
+        let ended = client(&base, input, Sink::default());
+        let mut paste = vec![b'a'; PASTED];
+        paste.extend_from_slice(b"\x1b[92");
+        keys.send(paste).unwrap();
+        std::thread::sleep(ESCAPE_WAIT * 40);
+        keys.send(b";5u".to_vec()).unwrap();
+        std::thread::sleep(ESCAPE_WAIT * 4);
+        release.send(()).unwrap();
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(20)),
+            Ok(Ended::Detached)
+        );
+        let typed = server.join().unwrap();
+        assert_eq!(typed.len(), PASTED);
+        assert!(
+            !typed.contains(&0x1b),
+            "the held start of the sequence was sent"
+        );
     }
 
     #[test]
