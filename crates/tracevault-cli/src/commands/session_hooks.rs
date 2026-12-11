@@ -143,10 +143,20 @@ pub(crate) fn read_hook_event_or_allow() -> Option<HookEvent> {
 
 /// Fetch rendered policies and build the injection output; `None` on ANY
 /// error (best-effort — a fetch failure degrades to allow, never blocks the
-/// hook). Factored out of `resolve_and_inject` so the network step can be
+/// hook) and when it does not finish by `deadline`; a spent deadline does not
+/// start it. Factored out of `resolve_and_inject` so the network step can be
 /// exercised in a unit test without touching creds/env/git.
-async fn fetch_context(client: &ApiClient, event: &str, repo_id: uuid::Uuid) -> Option<HookOutput> {
-    let resp = client.get_agent_instructions(&repo_id).await.ok()?;
+async fn fetch_context(
+    client: &ApiClient,
+    event: &str,
+    repo_id: uuid::Uuid,
+    deadline: std::time::Instant,
+) -> Option<HookOutput> {
+    let fetch = client.get_agent_instructions(&repo_id);
+    let resp = crate::auto_bind::within(deadline, HOOK_BUDGET, fetch)
+        .await
+        .ok()?
+        .ok()?;
     Some(HookOutput::with_context(event, cap_context(resp.content)))
 }
 
@@ -309,12 +319,7 @@ pub async fn resolve_and_inject_with(
     };
     let client = ApiClient::with_credential(&server_url, credential);
 
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let fetched = tokio::time::timeout(remaining, fetch_context(&client, event, repo_uuid))
-        .await
-        .ok()
-        .flatten();
-    match fetched {
+    match fetch_context(&client, event, repo_uuid, deadline).await {
         Some(mut output) => {
             output.system_message = notice;
             if let Some(specific) = &mut output.hook_specific_output {
@@ -526,7 +531,25 @@ mod tests {
     async fn fetch_context_returns_none_on_network_failure() {
         let client = ApiClient::new("http://127.0.0.1:1", None);
         let repo_id = uuid::Uuid::new_v4();
-        let result = fetch_context(&client, "SessionStart", repo_id).await;
+        let deadline = std::time::Instant::now() + HOOK_BUDGET;
+        let result = fetch_context(&client, "SessionStart", repo_id, deadline).await;
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_context_with_a_spent_deadline_does_not_even_connect() {
+        // A server that never answers: had the fetch started, its connection
+        // would wait here, whatever the timing of the call.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = ApiClient::new(&base, Some("tok"));
+        let spent = std::time::Instant::now() - std::time::Duration::from_millis(1);
+
+        let result = fetch_context(&client, "SessionStart", uuid::Uuid::new_v4(), spent).await;
+
+        assert!(result.is_none());
+        let connected = listener.accept().is_ok();
+        assert!(!connected, "a spent deadline must not even connect");
     }
 }
