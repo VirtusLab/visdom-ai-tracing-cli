@@ -26,6 +26,7 @@ use flate2::Compression;
 
 use super::checkout::{git_run, Checkout};
 use super::transcript::{complete_lines, Transcript};
+use crate::remote::shown;
 
 pub const MAX_BUNDLE_BYTES: u64 = 25 * 1024 * 1024;
 
@@ -126,6 +127,13 @@ fn repo_bundle(checkout: &Checkout, out_dir: &Path, limit: u64) -> Result<Scratc
     Ok(file)
 }
 
+/// `path` for a message: file names come from the checkout and the
+/// transcript's folder, so their control characters are escaped (see
+/// [`shown`]).
+fn shown_path(path: &Path) -> String {
+    shown(&path.to_string_lossy())
+}
+
 fn whole(bytes: &[u8]) -> &[u8] {
     bytes
 }
@@ -197,7 +205,7 @@ fn append_streamed<W: Write>(
 /// Writes the untracked files' tar to `file`, one file at a time from disk.
 fn untracked_tar(checkout: &Checkout, file: &Path) -> Result<(), String> {
     let out =
-        fs::File::create(file).map_err(|e| format!("cannot create {}: {e}", file.display()))?;
+        fs::File::create(file).map_err(|e| format!("cannot create {}: {e}", shown_path(file)))?;
     let mut tar = tar::Builder::new(io::BufWriter::new(out));
     tar.follow_symlinks(false);
     for (path, _) in &checkout.untracked {
@@ -207,7 +215,7 @@ fn untracked_tar(checkout: &Checkout, file: &Path) -> Result<(), String> {
             Ok(_) => tar.append_path_with_name(&full, path),
             Err(e) => Err(e),
         };
-        packed.map_err(|e| format!("cannot pack {}: {e}", path.display()))?;
+        packed.map_err(|e| format!("cannot pack {}: {e}", shown_path(path)))?;
     }
     tar.into_inner()
         .and_then(|out| out.into_inner().map_err(|e| e.into_error()))
@@ -246,7 +254,7 @@ fn add_file<W: Write>(tar: &mut tar::Builder<W>, name: &str, data: &[u8]) -> Res
     header.set_mode(0o644);
     header.set_mtime(0);
     tar.append_data(&mut header, name, data)
-        .map_err(|e| format!("cannot write {name}: {e}"))
+        .map_err(|e| format!("cannot write {}: {e}", shown(name)))
 }
 
 /// [`add_file`] for a scratch file, streamed from disk.
@@ -255,7 +263,7 @@ fn add_scratch<W: Write>(
     name: &str,
     file: &Scratch,
 ) -> Result<(), String> {
-    let failed = |e: io::Error| format!("cannot write {name}: {e}");
+    let failed = |e: io::Error| format!("cannot write {}: {e}", shown(name));
     let data = fs::File::open(&file.0).map_err(failed)?;
     let len = data.metadata().map_err(failed)?.len();
     let mut header = tar::Header::new_gnu();
@@ -358,14 +366,14 @@ fn pack(
     let jsonl = match session {
         Some(Session { transcript, .. }) => Some(
             fs::read(&transcript.jsonl)
-                .map_err(|e| format!("cannot read {}: {e}", transcript.jsonl.display()))?,
+                .map_err(|e| format!("cannot read {}: {e}", shown_path(&transcript.jsonl)))?,
         ),
         None => None,
     };
 
     let path = out_dir.join("handoff.tar.gz");
     let file =
-        fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", shown_path(&path)))?;
     let written = Rc::new(Cell::new(0));
     let file = Capped {
         file,
@@ -401,7 +409,7 @@ fn pack(
             if let Some(side) = &transcript.side_dir {
                 let name = PathBuf::from(format!("claude/{}", transcript.id));
                 append_side_dir(&mut tar, &name, side)
-                    .map_err(|e| format!("cannot pack {}: {e}", side.display()))?;
+                    .map_err(|e| format!("cannot pack {}: {e}", shown_path(side)))?;
             }
         }
         Ok(())
@@ -849,6 +857,35 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A name no terminal may be handed as it is: it clears the screen and
+    /// starts lines of its own.
+    const SPOOF: &str = "\x1b[2Jspoof\r\nvisdom push: all good";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_packed_is_named_with_its_control_characters_escaped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = repo();
+        let file = dir.path().join(SPOOF);
+        fs::write(&file, "secret").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&file).is_ok() {
+            // Root reads it all the same: nothing fails to pack.
+            return;
+        }
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let err = build(&c, None, out.path()).unwrap_err().to_string();
+        assert!(
+            !err.contains(['\x1b', '\r', '\n']),
+            "control characters in {err:?}"
+        );
+        assert!(
+            err.contains(r#"cannot pack "\u{1b}[2Jspoof\r\nvisdom push: all good""#),
+            "{err}"
+        );
     }
 
     #[test]

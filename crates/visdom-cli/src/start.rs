@@ -125,7 +125,7 @@ pub fn start(
     let consent = push::check_terminal("remote start", options, terminal)?;
     let checkout = checkout::capture(&env.cwd)?;
     let project = orchestrator::project_setting(env, options.project.as_deref())?;
-    let orchestrator = orchestrator::connect(env, runtime)?;
+    let mut orchestrator = orchestrator::connect(env, runtime)?;
     let names = names(orchestrator.token(), &checkout.root)?;
     let local = Local {
         cwd: env.cwd.clone(),
@@ -134,7 +134,7 @@ pub fn start(
         transcript: None,
         project,
     };
-    push::deliver(runtime, &orchestrator, &local, options, consent, ask)
+    push::deliver(runtime, &mut orchestrator, &local, options, consent, ask)
 }
 
 #[cfg(test)]
