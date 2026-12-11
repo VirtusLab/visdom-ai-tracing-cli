@@ -103,7 +103,7 @@ fn repo_bundle(checkout: &Checkout, out_dir: &Path, limit: u64) -> Result<Scratc
         args.push(format!("refs/heads/{branch}").into());
     }
     git_run(&checkout.root, &args)?;
-    let size = fs::metadata(&file.0).map(|m| m.len()).unwrap_or(0);
+    let size = file_size(&file.0)?;
     if size > limit {
         return Err(BuildError::RepoOverLimit(size));
     }
@@ -125,6 +125,14 @@ fn repo_bundle(checkout: &Checkout, out_dir: &Path, limit: u64) -> Result<Scratc
         return Err(BuildError::Failed(MOVED.to_string()));
     }
     Ok(file)
+}
+
+/// The size of a file the build wrote: one it cannot find is an error, not
+/// an empty file that passes the size limit.
+fn file_size(path: &Path) -> Result<u64, String> {
+    fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
 fn whole(bytes: &[u8]) -> &[u8] {
@@ -317,7 +325,11 @@ fn build_within(
     out_dir: &Path,
     limit: u64,
 ) -> Result<PathBuf, BuildError> {
-    let packed = pack(checkout, session, out_dir, limit);
+    // Git writes the repository's bundle from the repository's root: a
+    // relative folder would be taken from there, and the rest from here.
+    let out_dir = std::path::absolute(out_dir)
+        .map_err(|e| format!("cannot use {}: {e}", out_dir.display()))?;
+    let packed = pack(checkout, session, &out_dir, limit);
     // Taken again once everything is read: a work tree edited meanwhile
     // (a file the patch was made from, or one packed as untracked) would
     // send a mix of two states. It is checked when packing failed too: an
@@ -335,7 +347,9 @@ fn build_within(
         });
     }
     let path = packed?;
-    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let size = file_size(&path).inspect_err(|_| {
+        let _ = fs::remove_file(&path);
+    })?;
     if size > limit {
         let _ = fs::remove_file(&path);
         return Err(BuildError::OverLimit(size));
@@ -940,6 +954,32 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_relative_out_dir_is_the_process_folder_not_the_repository() {
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        // Relative to the tests' folder; a folder of the same name in the
+        // repository is where git alone would put it.
+        let out = tempfile::Builder::new()
+            .prefix(".handoff-out-")
+            .tempdir_in(".")
+            .unwrap();
+        let name = PathBuf::from(out.path().file_name().unwrap());
+        fs::create_dir(dir.path().join(&name)).unwrap();
+        let built = build(&c, None, &name).unwrap();
+        assert!(built.is_absolute(), "{}", built.display());
+        assert_eq!(
+            built.canonicalize().unwrap(),
+            out.path().join("handoff.tar.gz").canonicalize().unwrap()
+        );
+        assert_eq!(
+            names(&unpack(&built))[..2],
+            ["manifest.json", "git/repo.bundle"]
+        );
+        let in_repo: Vec<_> = fs::read_dir(dir.path().join(&name)).unwrap().collect();
+        assert!(in_repo.is_empty(), "{in_repo:?}");
     }
 
     #[test]
