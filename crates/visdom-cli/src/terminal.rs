@@ -522,18 +522,31 @@ struct Head {
 }
 
 impl Head {
-    fn header(&self, name: &str) -> Option<&str> {
+    /// The values of every header `name` (lower case), in order.
+    fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> + 'a {
         self.headers
             .iter()
-            .find(|(n, _)| n == name)
-            .and_then(|(_, v)| std::str::from_utf8(v).ok())
-            .map(str::trim)
+            .filter(move |(n, _)| n == name)
+            .map(|(_, v)| v.trim_ascii())
     }
 
-    /// Whether header `name` lists `token`, in any case.
+    /// The first header `name`, as text.
+    fn header<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        self.values(name)
+            .next()
+            .and_then(|v| std::str::from_utf8(v).ok())
+    }
+
+    /// Whether there is a header `name`, whatever its value.
+    fn has(&self, name: &str) -> bool {
+        self.values(name).next().is_some()
+    }
+
+    /// Whether any header `name` lists `token`, in any case.
     fn lists(&self, name: &str, token: &str) -> bool {
-        self.header(name)
-            .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+        self.values(name)
+            .filter_map(|v| std::str::from_utf8(v).ok())
+            .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
     }
 }
 
@@ -675,12 +688,14 @@ fn accepts(head: &Head, accept: &str) -> Result<(), WsError> {
             ProtocolError::MissingConnectionUpgradeHeader,
         ));
     }
-    if head.header("sec-websocket-accept") != Some(accept) {
+    // One answer, or the same one repeated: never a second that differs.
+    let mut answers = head.values("sec-websocket-accept").peekable();
+    if answers.peek().is_none() || !answers.all(|a| a == accept.as_bytes()) {
         return Err(WsError::Protocol(
             ProtocolError::SecWebSocketAcceptKeyMismatch,
         ));
     }
-    if head.header("sec-websocket-protocol").is_some() {
+    if head.has("sec-websocket-protocol") {
         return Err(WsError::Protocol(
             ProtocolError::SecWebSocketSubProtocolError(
                 SubProtocolError::ServerSentSubProtocolNoneRequested,
@@ -2134,6 +2149,201 @@ mod tests {
             err,
             format!("remote session {ID} is not running: there is nothing to attach to")
         );
+    }
+
+    /// A server that answers the upgrade request with what `answer` makes
+    /// of the `Sec-WebSocket-Accept` the request asks for, then holds the
+    /// connection a moment.
+    fn upgrading(answer: impl FnOnce(&str) -> Vec<u8> + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            let mut b = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap_or(0) == 1 {
+                request.push(b[0]);
+            }
+            let text = String::from_utf8_lossy(&request).into_owned();
+            let key = text
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| value.trim().to_owned())
+                })
+                .expect("the request has a key");
+            let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+            let _ = s.write_all(&answer(&accept));
+            let _ = s.flush();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        base
+    }
+
+    /// A 101 answer with these header lines (each ending in CRLF).
+    fn switching(lines: &str) -> Vec<u8> {
+        format!("HTTP/1.1 101 Switching Protocols\r\n{lines}\r\n").into_bytes()
+    }
+
+    fn upgrade_error(answer: impl FnOnce(&str) -> Vec<u8> + Send + 'static) -> String {
+        let base = upgrading(answer);
+        match connect(&base, "tok", ID) {
+            Err(e) => {
+                let start =
+                    format!("could not open the terminal of remote session {ID} at {base}: ");
+                assert!(e.starts_with(&start), "{e}");
+                e[start.len()..].to_owned()
+            }
+            Ok(_) => panic!("the upgrade should be refused"),
+        }
+    }
+
+    #[test]
+    fn an_upgrade_is_accepted_with_its_headers_on_several_lines() {
+        // `Connection` twice, the token on the second line.
+        let base = upgrading(|accept| {
+            switching(&format!(
+                "Upgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n"
+            ))
+        });
+        assert!(connect(&base, "tok", ID).is_ok());
+        // The same accept twice is still the one asked for.
+        let base = upgrading(|accept| {
+            switching(&format!(
+                "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n"
+            ))
+        });
+        assert!(connect(&base, "tok", ID).is_ok());
+    }
+
+    #[test]
+    fn an_upgrade_with_a_conflicting_second_accept_is_refused() {
+        for twice in [
+            "Sec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Accept: AAAA\r\n",
+            "Sec-WebSocket-Accept: AAAA\r\nSec-WebSocket-Accept: {accept}\r\n",
+        ] {
+            let e = upgrade_error(move |accept| {
+                switching(&format!(
+                    "Upgrade: websocket\r\nConnection: Upgrade\r\n{}",
+                    twice.replace("{accept}", accept)
+                ))
+            });
+            assert!(e.contains("Sec-WebSocket-Accept"), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_upgrade_with_a_wrong_accept_is_refused() {
+        let e = upgrade_error(|_| {
+            switching(
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n",
+            )
+        });
+        assert!(
+            e.contains("Key mismatch in \"Sec-WebSocket-Accept\""),
+            "{e}"
+        );
+        let e = upgrade_error(|_| switching("Upgrade: websocket\r\nConnection: Upgrade\r\n"));
+        assert!(
+            e.contains("Key mismatch in \"Sec-WebSocket-Accept\""),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn an_upgrade_without_upgrade_or_connection_is_refused() {
+        let e = upgrade_error(|accept| {
+            switching(&format!(
+                "Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n"
+            ))
+        });
+        assert!(e.contains("No \"Upgrade: websocket\" header"), "{e}");
+        let e = upgrade_error(|accept| {
+            switching(&format!(
+                "Upgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n"
+            ))
+        });
+        assert!(e.contains("No \"Connection: upgrade\" header"), "{e}");
+        let e = upgrade_error(|accept| {
+            switching(&format!(
+                "Upgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Accept: {accept}\r\n"
+            ))
+        });
+        assert!(e.contains("No \"Connection: upgrade\" header"), "{e}");
+    }
+
+    #[test]
+    fn an_upgrade_with_a_subprotocol_nobody_asked_for_is_refused() {
+        for protocol in [&b"chat"[..], b"", b"\xff\xfe"] {
+            let protocol = protocol.to_vec();
+            let e = upgrade_error(move |accept| {
+                [
+                    format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                         Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\
+                         Sec-WebSocket-Protocol: "
+                    )
+                    .into_bytes(),
+                    protocol,
+                    b"\r\n\r\n".to_vec(),
+                ]
+                .concat()
+            });
+            assert!(
+                e.contains("Server sent a subprotocol but none was requested"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_not_http_is_refused() {
+        let e = upgrade_error(|_| b"SSH-2.0-OpenSSH_9.6\r\n\r\n".to_vec());
+        assert!(e.contains("the answer to the upgrade is not HTTP"), "{e}");
+    }
+
+    #[test]
+    fn an_answer_with_headers_over_the_cap_is_refused() {
+        // One header that never ends, past MAX_HEAD.
+        let e = upgrade_error(|_| {
+            let mut answer = b"HTTP/1.1 101 Switching Protocols\r\nX-Filler: ".to_vec();
+            answer.resize(answer.len() + MAX_HEAD + 8192, b'a');
+            answer
+        });
+        assert!(
+            e.contains("the answer to the upgrade has headers too long"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_chunked_refusal_named_on_a_second_line_is_read_whole() {
+        let problem = r#"{"detail":"status=Completed"}"#;
+        let half = problem.len() / 2;
+        let base = answering(
+            vec![
+                b"HTTP/1.1 409 Conflict\r\nTransfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    .to_vec(),
+                format!("{half:x}\r\n{}\r\n", &problem[..half]).into_bytes(),
+                format!("{:x}\r\n{}\r\n0\r\n\r\n", problem.len() - half, &problem[half..])
+                    .into_bytes(),
+            ],
+            Duration::ZERO,
+        );
+        match connect(&base, "tok", ID) {
+            Err(e) => assert_eq!(
+                e,
+                format!(
+                    "remote session {ID} is not running (Completed): there is nothing to attach to"
+                )
+            ),
+            Ok(_) => panic!("the handshake should fail"),
+        }
     }
 
     #[test]
