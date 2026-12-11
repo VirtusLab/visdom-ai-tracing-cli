@@ -146,8 +146,17 @@ pub struct Orchestrator {
     base: String,
     token: String,
     http: reqwest::Client,
-    /// Where the login was read ([`connect`]), to read it again.
-    login_from: Option<std::path::PathBuf>,
+    /// Where the login was read ([`connect`]) and the instance it was for,
+    /// to read it again.
+    login_from: Option<LoginSource>,
+}
+
+/// Where [`connect`] read the login, and the Visdom instance (its
+/// `server_url`) that login was for.
+#[derive(Clone)]
+struct LoginSource {
+    cwd: std::path::PathBuf,
+    server_url: String,
 }
 
 /// A call that did not succeed: the message, and the status and the
@@ -239,13 +248,19 @@ impl Orchestrator {
     /// [`connect`] reads it (refreshed when it is about to expire): for a
     /// call made long after connecting, when the token it began with may
     /// have expired. One not made by [`connect`] keeps its token.
+    ///
+    /// A login made meanwhile to another Visdom instance is refused, and
+    /// nothing is sent with it: its token is not this Orchestrator's to see.
     pub async fn logged_in_again(&self) -> Result<Orchestrator, String> {
-        let Some(cwd) = &self.login_from else {
+        let Some(from) = &self.login_from else {
             return Ok(Orchestrator::new(&self.base, &self.token));
         };
-        let login = checked_login(cwd).await?;
+        let login = checked_login(&from.cwd).await?;
+        if !tracevault_cli::credentials::same_server(&login.server_url, &from.server_url) {
+            return Err(changed_instance(&from.server_url, &login.server_url));
+        }
         Ok(Orchestrator {
-            login_from: Some(cwd.clone()),
+            login_from: Some(from.clone()),
             ..Orchestrator::new(&self.base, &login.token)
         })
     }
@@ -562,6 +577,16 @@ pub async fn checked_login(cwd: &Path) -> Result<TokenOutput, String> {
     Ok(login)
 }
 
+/// What a developer whose login moved to another Visdom instance (`now`)
+/// while a command for `began` ran is told.
+fn changed_instance(began: &str, now: &str) -> String {
+    format!(
+        "your Visdom login changed to another Visdom instance ({now}) since this command began \
+         with {began}, and its token is not sent to this Orchestrator: log back in with `visdom \
+         login --server-url {began}`"
+    )
+}
+
 /// The Orchestrator, at its address and with the developer's checked login.
 /// The login is read once: when the suite has to be asked where the
 /// Orchestrator is, it is asked at the address that login is for.
@@ -581,7 +606,10 @@ pub fn connect(
         None => runtime.block_on(checked_login(&env.cwd))?,
     };
     Ok(Orchestrator {
-        login_from: Some(env.cwd.clone()),
+        login_from: Some(LoginSource {
+            cwd: env.cwd.clone(),
+            server_url: login.server_url.clone(),
+        }),
         ..Orchestrator::new(&url, &login.token)
     })
 }
