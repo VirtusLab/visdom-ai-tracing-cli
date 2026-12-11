@@ -44,9 +44,17 @@ pub struct Fingerprint {
     stamps: Vec<Option<(u64, Option<SystemTime>)>>,
 }
 
-/// What `git status` lists of the work tree at `root`: the fingerprint and
-/// the untracked files with their sizes, from one listing.
-fn work_tree(root: &Path) -> Result<(Fingerprint, Vec<(PathBuf, u64)>), String> {
+/// What `git status` lists of a work tree, from one listing.
+struct WorkTree {
+    fingerprint: Fingerprint,
+    /// Untracked files with their sizes.
+    untracked: Vec<(PathBuf, u64)>,
+    /// Whether a path has a conflict not resolved yet.
+    unmerged: bool,
+}
+
+/// What `git status` lists of the work tree at `root`.
+fn work_tree(root: &Path) -> Result<WorkTree, String> {
     // Porcelain: the same whatever the user's config. No ahead/behind
     // counts, so that a fetch meanwhile changes nothing.
     let status = git_run(
@@ -60,41 +68,57 @@ fn work_tree(root: &Path) -> Result<(Fingerprint, Vec<(PathBuf, u64)>), String> 
             "--untracked-files=all",
         ],
     )?;
-    let (mut stamps, mut untracked) = (Vec::new(), Vec::new());
-    for (path, is_untracked) in status_paths(&status) {
+    let (mut stamps, mut untracked, mut unmerged) = (Vec::new(), Vec::new(), false);
+    for (path, listed) in status_paths(&status) {
         let stamp = std::fs::symlink_metadata(root.join(&path))
             .ok()
             .map(|m| (m.len(), m.modified().ok()));
-        if is_untracked {
-            untracked.push((path, stamp.map_or(0, |(size, _)| size)));
+        match listed {
+            Listed::Untracked => untracked.push((path, stamp.map_or(0, |(size, _)| size))),
+            Listed::Unmerged => unmerged = true,
+            Listed::Tracked => {}
         }
         stamps.push(stamp);
     }
-    Ok((Fingerprint { status, stamps }, untracked))
+    Ok(WorkTree {
+        fingerprint: Fingerprint { status, stamps },
+        untracked,
+        unmerged,
+    })
 }
 
 /// The work tree's fingerprint now; see [`Fingerprint`].
 pub(super) fn fingerprint(root: &Path) -> Result<Fingerprint, String> {
-    work_tree(root).map(|(fingerprint, _)| fingerprint)
+    work_tree(root).map(|tree| tree.fingerprint)
 }
 
-/// The paths in `git status --porcelain=v2 -z` output, each with whether it
-/// is untracked, byte for byte: a name that is not UTF-8 is still the file's
+/// How `git status` lists a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listed {
+    /// Tracked, and differs from HEAD.
+    Tracked,
+    /// With a conflict not resolved yet.
+    Unmerged,
+    Untracked,
+}
+
+/// The paths in `git status --porcelain=v2 -z` output, each with how it is
+/// listed, byte for byte: a name that is not UTF-8 is still the file's
 /// name. A rename's original path is skipped: it is not in the work tree.
-fn status_paths(status: &[u8]) -> Vec<(PathBuf, bool)> {
+fn status_paths(status: &[u8]) -> Vec<(PathBuf, Listed)> {
     let mut paths = Vec::new();
     let mut records = status.split(|b| *b == 0).filter(|r| !r.is_empty());
     while let Some(record) = records.next() {
         // Fields before the path, which may hold spaces.
-        let fields = match record[0] {
-            b'1' => 8,
-            b'2' => 9,
-            b'u' => 10,
-            b'?' => 1,
+        let (fields, listed) = match record[0] {
+            b'1' => (8, Listed::Tracked),
+            b'2' => (9, Listed::Tracked),
+            b'u' => (10, Listed::Unmerged),
+            b'?' => (1, Listed::Untracked),
             _ => continue,
         };
         if let Some(path) = record.splitn(fields + 1, |b| *b == b' ').nth(fields) {
-            paths.push((path_from_bytes(path), record[0] == b'?'));
+            paths.push((path_from_bytes(path), listed));
         }
         if record[0] == b'2' {
             records.next();
@@ -228,8 +252,33 @@ pub fn strip_userinfo(url: &str) -> String {
     }
 }
 
+/// Why a checkout with conflicts not resolved yet is refused: what is left
+/// to finish, by the operation git is in the middle of.
+fn unresolved(root: &Path) -> String {
+    let ongoing = [
+        ("rebase-merge", "the rebase"),
+        ("rebase-apply", "the rebase"),
+        ("CHERRY_PICK_HEAD", "the cherry-pick"),
+        ("REVERT_HEAD", "the revert"),
+        ("MERGE_HEAD", "the merge"),
+    ]
+    .into_iter()
+    .find(|(name, _)| {
+        git_text(root, &["rev-parse", "--git-path", name])
+            .is_some_and(|path| root.join(path).exists())
+    });
+    match ongoing {
+        Some((_, what)) => {
+            format!("this checkout has unresolved conflicts; finish or abort {what} first")
+        }
+        None => "this checkout has unresolved conflicts; resolve them first".to_string(),
+    }
+}
+
 /// Reads the checkout `cwd` is in. Refuses a repository with no commits, with
-/// submodules or with Git LFS: a remote session could not rebuild them.
+/// submodules or with Git LFS: a remote session could not rebuild them. Also
+/// refuses a checkout with conflicts not resolved yet: the state git keeps
+/// of them does not travel.
 pub fn capture(cwd: &Path) -> Result<Checkout, String> {
     let root =
         git_text(cwd, &["rev-parse", "--show-toplevel"]).ok_or("not inside a git repository")?;
@@ -248,7 +297,14 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
     }
     // Before anything else is read: a change from here on shows when it is
     // taken again once the checkout is packed.
-    let (fingerprint, untracked) = work_tree(&root)?;
+    let WorkTree {
+        fingerprint,
+        untracked,
+        unmerged,
+    } = work_tree(&root)?;
+    if unmerged {
+        return Err(unresolved(&root));
+    }
     let branch = git_text(&root, &["symbolic-ref", "--short", "-q", "HEAD"]);
     let upstream = git_text(
         &root,
@@ -468,6 +524,66 @@ pub(super) mod tests {
         );
     }
 
+    /// A repository whose `main` and branch `other` both changed `a.txt`.
+    fn diverged() -> tempfile::TempDir {
+        let dir = repo();
+        let p = dir.path();
+        run(p, &["checkout", "-q", "-b", "other"]);
+        fs::write(p.join("a.txt"), "other\n").unwrap();
+        run(p, &["commit", "-q", "-am", "other"]);
+        run(p, &["checkout", "-q", "main"]);
+        fs::write(p.join("a.txt"), "main\n").unwrap();
+        run(p, &["commit", "-q", "-am", "main"]);
+        dir
+    }
+
+    /// Runs git expecting it to stop on a conflict.
+    fn conflicts(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "git {args:?} did not conflict");
+    }
+
+    #[test]
+    fn refuses_a_merge_with_conflicts() {
+        let dir = diverged();
+        conflicts(dir.path(), &["merge", "-q", "other"]);
+        assert_eq!(
+            capture(dir.path()).unwrap_err(),
+            "this checkout has unresolved conflicts; finish or abort the merge first"
+        );
+    }
+
+    #[test]
+    fn refuses_a_rebase_or_cherry_pick_with_conflicts() {
+        let dir = diverged();
+        conflicts(dir.path(), &["rebase", "-q", "other"]);
+        assert_eq!(
+            capture(dir.path()).unwrap_err(),
+            "this checkout has unresolved conflicts; finish or abort the rebase first"
+        );
+        let dir = diverged();
+        conflicts(dir.path(), &["cherry-pick", "other"]);
+        assert_eq!(
+            capture(dir.path()).unwrap_err(),
+            "this checkout has unresolved conflicts; finish or abort the cherry-pick first"
+        );
+    }
+
+    #[test]
+    fn a_merge_with_its_conflicts_resolved_is_read() {
+        let dir = diverged();
+        conflicts(dir.path(), &["merge", "-q", "other"]);
+        fs::write(dir.path().join("a.txt"), "both\n").unwrap();
+        run(dir.path(), &["add", "a.txt"]);
+        assert!(capture(dir.path()).is_ok());
+    }
+
     const LFS_REFUSAL: &str =
         "this repository uses Git LFS, which visdom cannot carry to a remote session";
 
@@ -545,7 +661,7 @@ pub(super) mod tests {
         let names = status_paths(b"? bad\xff.txt\0? ok.txt\0");
         assert_eq!(names.len(), 2);
         assert_eq!(names[0].0.as_os_str().as_bytes(), raw);
-        assert_eq!(names[1], (PathBuf::from("ok.txt"), true));
+        assert_eq!(names[1], (PathBuf::from("ok.txt"), Listed::Untracked));
     }
 
     #[test]
@@ -559,10 +675,10 @@ pub(super) mod tests {
         assert_eq!(
             status_paths(status.as_bytes()),
             [
-                (PathBuf::from("a b.txt"), false),
-                (PathBuf::from("new name.txt"), false),
-                (PathBuf::from("c.txt"), false),
-                (PathBuf::from("d e.txt"), true),
+                (PathBuf::from("a b.txt"), Listed::Tracked),
+                (PathBuf::from("new name.txt"), Listed::Tracked),
+                (PathBuf::from("c.txt"), Listed::Unmerged),
+                (PathBuf::from("d e.txt"), Listed::Untracked),
             ]
         );
     }
