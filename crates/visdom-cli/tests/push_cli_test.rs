@@ -361,6 +361,45 @@ fn push_attach_without_a_terminal_is_a_usage_error_before_anything_is_sent() {
     assert!(server.routes().is_empty(), "{:?}", server.routes());
 }
 
+#[cfg(unix)]
+#[test]
+fn push_attach_with_its_output_redirected_is_a_usage_error_before_anything_is_sent() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let sb = Sandbox::new();
+    let repo = checkout();
+    let root = repo.path().canonicalize().unwrap();
+    transcript(&sb, &root, SESSION, "Fix the parser");
+    let server = orchestrator(&created());
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty fills the two descriptors; no name, default settings.
+    let ok = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(ok, 0, "openpty");
+    // SAFETY: both were just opened and belong to nobody else.
+    let (_master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+
+    // Standard input is a terminal; standard output is not.
+    let output = push(&sb, &server, &root, &["--yes", "--attach"])
+        .stdin(std::process::Stdio::from(slave))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.starts_with("visdom push: ") && err.contains("standard input and output"),
+        "{err}"
+    );
+    assert!(server.routes().is_empty(), "{:?}", server.routes());
+    assert_eq!(stdout(&output), "");
+}
+
 #[test]
 fn a_pod_that_did_not_start_is_an_error_naming_the_reason() {
     let sb = Sandbox::new();

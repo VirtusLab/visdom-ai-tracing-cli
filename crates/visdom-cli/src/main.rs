@@ -1457,7 +1457,7 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
                 &env,
                 runtime,
                 id.as_deref().unwrap_or_default(),
-                std::io::IsTerminal::is_terminal(&std::io::stdin()),
+                stdin_is_tty() && std::io::stdout().is_terminal(),
             )
             .map(|()| 0),
             RemoteCommand::Start { args } => start::start(
