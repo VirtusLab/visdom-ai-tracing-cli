@@ -256,3 +256,25 @@ fn a_login_for_another_server_does_not_hide_the_one_named() {
     assert!(stdout(&output).contains("ai-gateway     https://gw.example.com\n"));
     assert!(server.requests().iter().all(|r| r.authorization.is_none()));
 }
+
+#[test]
+fn the_help_names_every_endpoint_the_command_prints() {
+    let sb = Sandbox::new();
+    let output = sb
+        .visdom(sb.repo.path())
+        .args(["endpoints", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let help = stdout(&output);
+    for name in [
+        "tracing_url",
+        "control_plane_url",
+        "ai_gateway_url",
+        "bazaar_mcp_url",
+        "orchestrator_url",
+        "Orchestrator",
+    ] {
+        assert!(help.contains(name), "{name} in {help}");
+    }
+}

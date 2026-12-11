@@ -210,6 +210,14 @@ fn human(bytes: u64) -> String {
     }
 }
 
+/// `n` files: "1 file", "3 files".
+fn files(n: usize) -> String {
+    match n {
+        1 => "1 file".to_string(),
+        n => format!("{n} files"),
+    }
+}
+
 /// The first `n` characters of `s`.
 fn short(s: &str, n: usize) -> &str {
     match s.char_indices().nth(n) {
@@ -282,11 +290,13 @@ pub fn summary(
                 None => "(no title)".to_string(),
             };
             let side = match t.side_dir.as_deref().map(files_in) {
-                Some((files @ 1.., bytes)) => format!(
-                    ", plus {files} file{}, {} in its folder",
-                    if files == 1 { "" } else { "s" },
-                    human(bytes)
-                ),
+                Some((n @ 1.., bytes)) => {
+                    format!(
+                        ", plus {}, {} in its folder",
+                        files(n as usize),
+                        human(bytes)
+                    )
+                }
                 _ => String::new(),
             };
             (
@@ -322,8 +332,8 @@ pub fn summary(
     };
     format!(
         "{heading} {}, project {}, agent {} v{}\n  repository  {} ({branch}), remote \
-         {}\n  commits     {commits}\n  changes     {} files changed, not \
-         committed{changed_list}\n  untracked   {} files, {}{untracked_list}{transcript}\n  \
+         {}\n  commits     {commits}\n  changes     {} changed, not \
+         committed{changed_list}\n  untracked   {}, {}{untracked_list}{transcript}\n  \
          folder      {} (in the remote session)\n  bundle      {bundle}",
         shown(url),
         shown(project),
@@ -334,8 +344,8 @@ pub fn summary(
             .as_deref()
             .map(shown)
             .unwrap_or_else(|| "none".to_string()),
-        c.changed.len(),
-        c.untracked.len(),
+        files(c.changed.len()),
+        files(c.untracked.len()),
         human(untracked),
         shown(workdir),
     )
@@ -663,6 +673,19 @@ mod tests {
         local.checkout.branch = None;
         let text = summary("http://o", "alpha", &coder(), &local, "/r", Some(2048));
         assert!(text.contains("(detached at abcdef1)"), "{text}");
+    }
+
+    #[test]
+    fn one_file_is_counted_as_one_file() {
+        let mut local = sample();
+        local.checkout.changed = vec!["src/a.rs".into()];
+        local.checkout.untracked = vec![("notes.txt".into(), 2048)];
+        let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
+        assert!(
+            text.contains("  changes     1 file changed, not committed\n"),
+            "{text}"
+        );
+        assert!(text.contains("  untracked   1 file, 2 KB\n"), "{text}");
     }
 
     #[test]
