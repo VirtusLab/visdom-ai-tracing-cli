@@ -59,7 +59,7 @@ pub fn find(claude_dir: &Path, cwd: &Path, wanted: Option<&str>) -> Result<Trans
         else {
             continue;
         };
-        if meta.is_file() {
+        if is_session_id(id) && meta.is_file() {
             found.push((
                 id.to_string(),
                 meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
@@ -142,6 +142,18 @@ impl Transcript {
             self.id.clone(),
         )
     }
+}
+
+/// Whether a transcript's file stem is a session id Claude Code writes (a
+/// UUID): ASCII letters, digits, `-` and `_` only. Anything else (`.` from
+/// `..jsonl`, `..` from `...jsonl`, a dotfile, a separator) is not a
+/// session: its side folder could be the sessions folder itself, or one
+/// above it.
+fn is_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// The last `ai-title` line's title. Only lines that mention `"ai-title"` are
@@ -288,6 +300,27 @@ mod tests {
         assert_eq!(again.side_dir, Some(jsonl.with_extension("")));
         fs::remove_file(&jsonl).unwrap();
         assert!(found.read_again().unwrap_err().contains("cannot read"));
+    }
+
+    #[test]
+    fn a_file_name_that_is_not_a_session_id_is_not_a_transcript() {
+        // Each newer than the real one. `..jsonl` has the stem `.` and
+        // `...jsonl` the stem `..`: either would make the whole sessions
+        // folder, or its parent, the side folder.
+        for name in [".", "..", ".hidden", "a b", "a.b"] {
+            let d = tempfile::tempdir().unwrap();
+            let cwd = Path::new("/w/repo");
+            let real = session(d.path(), cwd, "9b341804-aaaa", "{}\n", 100);
+            fs::create_dir(real.with_extension("")).unwrap();
+            session(d.path(), cwd, name, "{}\n", 10);
+            let found = find(d.path(), cwd, None).unwrap();
+            assert_eq!(found.id, "9b341804-aaaa", "{name:?}");
+            assert_eq!(found.jsonl, real, "{name:?}");
+            assert_eq!(found.side_dir, Some(real.with_extension("")), "{name:?}");
+            if let Ok(picked) = find(d.path(), cwd, Some(name)) {
+                assert_eq!(picked.id, "9b341804-aaaa", "{name:?}");
+            }
+        }
     }
 
     #[test]

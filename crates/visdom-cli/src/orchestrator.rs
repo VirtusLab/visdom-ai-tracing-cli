@@ -15,6 +15,7 @@ use serde::Deserialize;
 use tracevault_cli::commands::auth::TokenOutput;
 
 use crate::config::{RepoConfig, UserConfig};
+use crate::desktop::percent_encode;
 use crate::doctor::Environment;
 use crate::gateway::{parse, pick_named, NamedProject};
 
@@ -461,9 +462,12 @@ impl Orchestrator {
     /// chat (or does not show it to this developer).
     pub async fn chat_session(&self, id: &str) -> Result<Option<ChatStatus>, String> {
         let step = "looking up the remote session";
+        let Ok(segment) = id_segment(id) else {
+            return Ok(None);
+        };
         let request = self
             .http
-            .get(self.url(&format!("/api/v1/chat_sessions/{id}")));
+            .get(self.url(&format!("/api/v1/chat_sessions/{segment}")));
         match self.send(step, API_TIMEOUT, request).await {
             Ok(body) => parse(step, &body).map(Some),
             Err(Failure {
@@ -476,9 +480,10 @@ impl Orchestrator {
     /// Completes a chat: its pod is stopped and the session ends.
     pub async fn complete_chat(&self, id: &str) -> Result<(), String> {
         let step = "completing the remote session";
+        let segment = id_segment(id).map_err(|e| format!("{step}: {e}"))?;
         let request = self
             .http
-            .post(self.url(&format!("/api/v1/chat_sessions/{id}/complete")))
+            .post(self.url(&format!("/api/v1/chat_sessions/{segment}/complete")))
             .json(&serde_json::json!({}));
         self.send(step, API_TIMEOUT, request)
             .await
@@ -487,11 +492,25 @@ impl Orchestrator {
     }
 }
 
+/// A session's `id` (from the Orchestrator, or from the command line) as one
+/// segment of a URL's path: everything but RFC 3986's unreserved characters
+/// is percent-encoded, so that a `/`, `?`, `#` or space in it can neither
+/// reach another path nor add a query or fragment. An empty id, `.` and `..`
+/// are refused: a URL reads those as steps within its path however they are
+/// written.
+pub fn id_segment(id: &str) -> Result<String, String> {
+    if matches!(id, "" | "." | "..") {
+        return Err(format!("{id:?} is not a remote session id"));
+    }
+    Ok(percent_encode(id))
+}
+
 /// The chat's page in the Orchestrator's console.
 pub fn chat_url(base: &str, id: &str) -> String {
     format!(
-        "{}/orchestrator/operate/chats/{id}",
-        base.trim_end_matches('/')
+        "{}/orchestrator/operate/chats/{}",
+        base.trim_end_matches('/'),
+        percent_encode(id)
     )
 }
 
@@ -1278,6 +1297,47 @@ mod tests {
             err.starts_with("completing the remote session: the Orchestrator answered 404"),
             "{err}"
         );
+    }
+
+    /// An id with characters that would end or leave its path segment.
+    const ODD_ID: &str = "a/b?c#d e";
+    const ODD_SEGMENT: &str = "a%2Fb%3Fc%23d%20e";
+
+    #[tokio::test]
+    async fn a_session_id_is_one_path_segment() {
+        let read = format!("GET /api/v1/chat_sessions/{ODD_SEGMENT}");
+        let complete = format!("POST /api/v1/chat_sessions/{ODD_SEGMENT}/complete");
+        let server = MockServer::start(&[
+            (
+                read.as_str(),
+                200,
+                r#"{"id":"x","status":"Running","title":"t","interactive":true}"#,
+            ),
+            (complete.as_str(), 200, ""),
+        ]);
+        let o = orchestrator(&server);
+        assert!(o.chat_session(ODD_ID).await.unwrap().is_some());
+        o.complete_chat(ODD_ID).await.unwrap();
+        assert_eq!(server.routes(), vec![read, complete]);
+        assert_eq!(
+            chat_url("https://orch.example.com", ODD_ID),
+            format!("https://orch.example.com/orchestrator/operate/chats/{ODD_SEGMENT}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dot_id_is_no_session_and_nothing_is_sent() {
+        let server = MockServer::start(&[]);
+        let o = orchestrator(&server);
+        for id in ["", ".", ".."] {
+            assert_eq!(o.chat_session(id).await.unwrap(), None, "{id:?}");
+            let err = o.complete_chat(id).await.unwrap_err();
+            assert_eq!(
+                err,
+                format!("completing the remote session: {id:?} is not a remote session id")
+            );
+        }
+        assert!(server.routes().is_empty(), "{:?}", server.routes());
     }
 
     #[test]
