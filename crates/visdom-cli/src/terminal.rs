@@ -40,6 +40,7 @@ use tungstenite::protocol::Role;
 use tungstenite::Message;
 
 use crate::orchestrator::{Problem, LOG_IN_AGAIN};
+use crate::remote::shown;
 
 /// The key that detaches: Ctrl-\.
 pub const DETACH_KEY: u8 = 0x1c;
@@ -87,7 +88,7 @@ const OUTPUT_BUDGET: usize = 64 * 1024;
 const QUEUE_RETRY: Duration = Duration::from_millis(10);
 
 /// How an attached session came to an end.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ended {
     /// The developer pressed the detach key (or standard input ended); the
     /// session keeps running in its pod.
@@ -102,15 +103,14 @@ pub enum Ended {
     LocalOutput(String),
 }
 
-/// The relay's address: `http` becomes `ws`, `https` becomes `wss`.
+/// The relay's address: `http` becomes `ws`, `https` becomes `wss`, in
+/// any case. Any other scheme is left as it is, for [`connect`] to refuse.
 pub fn terminal_url(base: &str, id: &str) -> String {
     let base = base.trim_end_matches('/');
-    let base = if let Some(rest) = base.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        base.to_owned()
+    let base = match base.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => format!("wss://{rest}"),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => format!("ws://{rest}"),
+        _ => base.to_owned(),
     };
     format!("{base}/api/v1/chat_sessions/{id}/terminal")
 }
@@ -142,8 +142,10 @@ fn status_in(problem: &Problem, body: &[u8]) -> Option<String> {
 /// creator (`ChatError::Forbidden`).
 const NOT_THE_CREATOR: &str = "chat.creator_only";
 
-/// What a refused handshake means, in the developer's words.
+/// What a refused handshake means, in the developer's words. What the
+/// server named (and the id, which may come from it) is escaped.
 pub fn refusal(id: &str, status: u16, body: &[u8]) -> String {
+    let id = shown(id);
     let problem = Problem::from_body(body);
     match status {
         401 => format!("the Orchestrator did not accept your Visdom login (401): {LOG_IN_AGAIN}"),
@@ -159,9 +161,10 @@ pub fn refusal(id: &str, status: u16, body: &[u8]) -> String {
         ),
         404 => format!("the Orchestrator has no remote session {id} of yours"),
         409 => match status_in(&problem, body) {
-            Some(s) => {
-                format!("remote session {id} is not running ({s}): there is nothing to attach to")
-            }
+            Some(s) => format!(
+                "remote session {id} is not running ({}): there is nothing to attach to",
+                shown(&s)
+            ),
             None => format!("remote session {id} is not running: there is nothing to attach to"),
         },
         422 => format!(
@@ -244,11 +247,23 @@ impl Read for Tls {
                     return Err(e);
                 }
             }
-            // At the end of the stream the reader above says how it ended.
-            self.conn.read_tls(&mut self.tcp)?;
+            let got = self.conn.read_tls(&mut self.tcp)?;
             self.conn
                 .process_new_packets()
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            if got == 0 {
+                // The end of the stream, and nothing more to wait for: what
+                // was decrypted before it, then the end itself, clean after
+                // a close_notify and cut short without one. Never a
+                // `WouldBlock`, which would have the caller wait for good.
+                return match self.conn.reader().read(buf) {
+                    Err(e) if would_block(&e) => Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "the connection closed without a TLS close_notify",
+                    )),
+                    done => done,
+                };
+            }
         }
     }
 }
@@ -370,13 +385,24 @@ fn open(
             .map_err(|_| "your Visdom login's token cannot be sent".to_string())?,
     );
     let uri = request.uri().clone();
+    // Never plain TCP for an address that did not ask for it: the token
+    // would go in the clear.
+    let secure = match uri.scheme_str() {
+        Some(s) if s.eq_ignore_ascii_case("wss") => true,
+        Some(s) if s.eq_ignore_ascii_case("ws") => false,
+        _ => {
+            return Err(format!(
+                "the Orchestrator's address {base} cannot be used: it is not an http or https \
+                 address"
+            ))
+        }
+    };
     let host = uri
         .host()
         .ok_or_else(|| format!("the Orchestrator's address {base} names no host"))?
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_owned();
-    let secure = uri.scheme_str() == Some("wss");
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
     let unreachable = |e: std::io::Error| format!("cannot reach the Orchestrator at {base} ({e})");
     // Each address in turn, as long as none answers.
@@ -414,7 +440,10 @@ fn open(
         )
     };
     let failed = |e: &dyn std::fmt::Display| {
-        format!("could not open the terminal of remote session {id} at {base}: {e}")
+        format!(
+            "could not open the terminal of remote session {} at {base}: {e}",
+            shown(id)
+        )
     };
     let broke = |e: std::io::Error| {
         if is_timeout(&e) {
@@ -500,18 +529,31 @@ struct Head {
 }
 
 impl Head {
-    fn header(&self, name: &str) -> Option<&str> {
+    /// The values of every header `name` (lower case), in order.
+    fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> + 'a {
         self.headers
             .iter()
-            .find(|(n, _)| n == name)
-            .and_then(|(_, v)| std::str::from_utf8(v).ok())
-            .map(str::trim)
+            .filter(move |(n, _)| n == name)
+            .map(|(_, v)| v.trim_ascii())
     }
 
-    /// Whether header `name` lists `token`, in any case.
+    /// The first header `name`, as text.
+    fn header<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        self.values(name)
+            .next()
+            .and_then(|v| std::str::from_utf8(v).ok())
+    }
+
+    /// Whether there is a header `name`, whatever its value.
+    fn has(&self, name: &str) -> bool {
+        self.values(name).next().is_some()
+    }
+
+    /// Whether any header `name` lists `token`, in any case.
     fn lists(&self, name: &str, token: &str) -> bool {
-        self.header(name)
-            .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+        self.values(name)
+            .filter_map(|v| std::str::from_utf8(v).ok())
+            .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
     }
 }
 
@@ -653,12 +695,14 @@ fn accepts(head: &Head, accept: &str) -> Result<(), WsError> {
             ProtocolError::MissingConnectionUpgradeHeader,
         ));
     }
-    if head.header("sec-websocket-accept") != Some(accept) {
+    // One answer, or the same one repeated: never a second that differs.
+    let mut answers = head.values("sec-websocket-accept").peekable();
+    if answers.peek().is_none() || !answers.all(|a| a == accept.as_bytes()) {
         return Err(WsError::Protocol(
             ProtocolError::SecWebSocketAcceptKeyMismatch,
         ));
     }
-    if head.header("sec-websocket-protocol").is_some() {
+    if head.has("sec-websocket-protocol") {
         return Err(WsError::Protocol(
             ProtocolError::SecWebSocketSubProtocolError(
                 SubProtocolError::ServerSentSubProtocolNoneRequested,
@@ -743,7 +787,9 @@ pub fn relay(
                         .map(|f| f.reason.to_string())
                         .filter(|r| !r.trim().is_empty());
                     return Ended::Closed(match why {
-                        Some(why) => format!("the Orchestrator closed the connection: {why}"),
+                        Some(why) => {
+                            format!("the Orchestrator closed the connection: {}", shown(&why))
+                        }
                         None => "the Orchestrator closed the connection".into(),
                     });
                 }
@@ -758,7 +804,16 @@ pub fn relay(
         }
         // What was typed, once what was sent before has gone.
         let mut more_typed = false;
-        if !unsent {
+        // Whether all that was typed has been read.
+        let mut all_read = false;
+        if unsent {
+            // Nothing typed is read meanwhile, so the rest of a held
+            // sequence may be waiting in the queue: its wait starts once
+            // the keyboard is read again.
+            if held_since.is_some() {
+                held_since = Some(Instant::now());
+            }
+        } else {
             keys.drain_wake();
             let mut typed = 0;
             loop {
@@ -779,7 +834,10 @@ pub fn relay(
                         }
                         held_since = scanner.holding().then(Instant::now);
                     }
-                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Empty) => {
+                        all_read = true;
+                        break;
+                    }
                     // Standard input ended: nothing more can be typed, so
                     // leave the session running.
                     Err(TryRecvError::Disconnected) => {
@@ -791,7 +849,7 @@ pub fn relay(
             }
         }
         // The rest of an escape sequence did not come: it is what was typed.
-        if held_since.is_some_and(|since| since.elapsed() >= ESCAPE_WAIT) {
+        if all_read && held_since.is_some_and(|since| since.elapsed() >= ESCAPE_WAIT) {
             held_since = None;
             if let Err(e) = send_keys(&mut socket, scanner.take_held()) {
                 return closed(e);
@@ -824,7 +882,7 @@ pub fn relay(
         }
         // Until there is something to do.
         let mut wait = SIZE_POLL.saturating_sub(last_size_check.elapsed());
-        if let Some(since) = held_since {
+        if let Some(since) = held_since.filter(|_| !unsent) {
             wait = wait.min(ESCAPE_WAIT.saturating_sub(since.elapsed()));
         }
         if unsent {
@@ -1362,6 +1420,83 @@ mod tests {
             terminal_url("https://o.example/", "X"),
             "wss://o.example/api/v1/chat_sessions/X/terminal"
         );
+        // A scheme is the same in any case.
+        assert_eq!(
+            terminal_url("HTTPS://o.example", "X"),
+            "wss://o.example/api/v1/chat_sessions/X/terminal"
+        );
+        assert_eq!(
+            terminal_url("Https://o.example:8443/", "X"),
+            "wss://o.example:8443/api/v1/chat_sessions/X/terminal"
+        );
+        assert_eq!(
+            terminal_url("HTTP://h:8071", "X"),
+            "ws://h:8071/api/v1/chat_sessions/X/terminal"
+        );
+    }
+
+    /// A server that takes one connection and reports what came on it
+    /// within a moment; its address with `scheme`.
+    fn listening(scheme: &str) -> (String, Receiver<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("{scheme}://{}", listener.local_addr().unwrap());
+        let (tx, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let mut seen = Vec::new();
+            let mut b = [0u8; 4096];
+            while let Ok(n @ 1..) = s.read(&mut b) {
+                seen.extend_from_slice(&b[..n]);
+            }
+            let _ = tx.send(seen);
+        });
+        (base, got)
+    }
+
+    #[test]
+    fn an_https_address_in_any_case_is_spoken_to_over_tls() {
+        for scheme in ["HTTPS", "Https"] {
+            let (base, got) = listening(scheme);
+            let opened = open(&base, "tok", ID, HANDSHAKE_TIMEOUT, Some(test_tls()));
+            assert!(opened.is_err(), "{base}");
+            let seen = got.recv_timeout(Duration::from_secs(10)).unwrap();
+            // A TLS handshake record, and no token in the clear.
+            assert_eq!(seen.first(), Some(&0x16), "{base}: {seen:?}");
+            assert!(
+                !String::from_utf8_lossy(&seen).contains("Bearer"),
+                "{base}: the token was sent in the clear"
+            );
+        }
+    }
+
+    #[test]
+    fn an_http_address_in_any_case_is_spoken_to() {
+        let rig = rig(|mut ws| {
+            finish(&mut ws);
+            vec![]
+        });
+        let base = rig.base.replacen("http", "HTTP", 1);
+        assert!(connect(&base, "tok", ID).is_ok(), "{base}");
+    }
+
+    #[test]
+    fn an_address_of_another_scheme_is_refused_before_anything_is_sent() {
+        for scheme in ["ftp", "gopher"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("{scheme}://{}", listener.local_addr().unwrap());
+            let err = match connect(&base, "tok", ID) {
+                Err(e) => e,
+                Ok(_) => panic!("{base} is not an Orchestrator's address"),
+            };
+            assert!(
+                err.starts_with(&format!("the Orchestrator's address {base} cannot be used")),
+                "{err}"
+            );
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err(), "{base}: a connection was made");
+        }
     }
 
     #[test]
@@ -1971,6 +2106,62 @@ mod tests {
         );
     }
 
+    /// Whether `text` has no control character that could steer a terminal.
+    fn plain(text: &str) -> bool {
+        !text.chars().any(char::is_control)
+    }
+
+    #[test]
+    fn what_a_refusal_names_is_escaped() {
+        let bodies: [(u16, &[u8]); 4] = [
+            (409, br#"{"detail":"status=Completed\u001b[31m\r\nfake"}"#),
+            (409, br#"{"status":"Failed\u001b]0;title\u0007"}"#),
+            (
+                503,
+                br#"{"code":"runs\u001b[2J","detail":"no room\r\nfake line"}"#,
+            ),
+            (403, br#"{"code":"other","detail":"\u001b[1Ano"}"#),
+        ];
+        for (status, body) in bodies {
+            let said = refusal(ID, status, body);
+            assert!(plain(&said), "{status}: {said:?}");
+        }
+        // Plain text is left as it is.
+        assert_eq!(
+            refusal(ID, 409, br#"{"detail":"status=Completed"}"#),
+            format!(
+                "remote session {ID} is not running (Completed): there is nothing to attach to"
+            )
+        );
+        // The id may come from the server too.
+        for status in [401, 403, 404, 409, 422, 500, 504] {
+            let said = refusal("x\x1b[2J\r\nfake", status, b"");
+            assert!(plain(&said), "{status}: {said:?}");
+        }
+    }
+
+    #[test]
+    fn a_close_reason_is_escaped() {
+        let rig = rig(|mut ws| {
+            let _ = ws.close(Some(tungstenite::protocol::CloseFrame {
+                code: tungstenite::protocol::frame::coding::CloseCode::Normal,
+                reason: "bye\x1b[2J\r\nfake line".into(),
+            }));
+            let _ = ws.flush();
+            while ws.read().is_ok() {}
+            vec![]
+        });
+        let (_keys, input) = keys();
+        let ended = client(&rig.base, input, Sink::default());
+        match ended.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Ended::Closed(why) => assert!(
+                plain(&why) && why.starts_with("the Orchestrator closed the connection: "),
+                "{why:?}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn a_refusals_body_is_read_up_to_a_cap() {
         // A body that never ends: only its start is read, and at once.
@@ -2023,6 +2214,201 @@ mod tests {
             err,
             format!("remote session {ID} is not running: there is nothing to attach to")
         );
+    }
+
+    /// A server that answers the upgrade request with what `answer` makes
+    /// of the `Sec-WebSocket-Accept` the request asks for, then holds the
+    /// connection a moment.
+    fn upgrading(answer: impl FnOnce(&str) -> Vec<u8> + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            let mut b = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap_or(0) == 1 {
+                request.push(b[0]);
+            }
+            let text = String::from_utf8_lossy(&request).into_owned();
+            let key = text
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| value.trim().to_owned())
+                })
+                .expect("the request has a key");
+            let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+            let _ = s.write_all(&answer(&accept));
+            let _ = s.flush();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        base
+    }
+
+    /// A 101 answer with these header lines (each ending in CRLF).
+    fn switching(lines: &str) -> Vec<u8> {
+        format!("HTTP/1.1 101 Switching Protocols\r\n{lines}\r\n").into_bytes()
+    }
+
+    fn upgrade_error(answer: impl FnOnce(&str) -> Vec<u8> + Send + 'static) -> String {
+        let base = upgrading(answer);
+        match connect(&base, "tok", ID) {
+            Err(e) => {
+                let start =
+                    format!("could not open the terminal of remote session {ID} at {base}: ");
+                assert!(e.starts_with(&start), "{e}");
+                e[start.len()..].to_owned()
+            }
+            Ok(_) => panic!("the upgrade should be refused"),
+        }
+    }
+
+    #[test]
+    fn an_upgrade_is_accepted_with_its_headers_on_several_lines() {
+        // `Connection` twice, the token on the second line.
+        let base = upgrading(|accept| {
+            switching(&format!(
+                "Upgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n"
+            ))
+        });
+        assert!(connect(&base, "tok", ID).is_ok());
+        // The same accept twice is still the one asked for.
+        let base = upgrading(|accept| {
+            switching(&format!(
+                "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n"
+            ))
+        });
+        assert!(connect(&base, "tok", ID).is_ok());
+    }
+
+    #[test]
+    fn an_upgrade_with_a_conflicting_second_accept_is_refused() {
+        for twice in [
+            "Sec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Accept: AAAA\r\n",
+            "Sec-WebSocket-Accept: AAAA\r\nSec-WebSocket-Accept: {accept}\r\n",
+        ] {
+            let e = upgrade_error(move |accept| {
+                switching(&format!(
+                    "Upgrade: websocket\r\nConnection: Upgrade\r\n{}",
+                    twice.replace("{accept}", accept)
+                ))
+            });
+            assert!(e.contains("Sec-WebSocket-Accept"), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_upgrade_with_a_wrong_accept_is_refused() {
+        let e = upgrade_error(|_| {
+            switching(
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n",
+            )
+        });
+        assert!(
+            e.contains("Key mismatch in \"Sec-WebSocket-Accept\""),
+            "{e}"
+        );
+        let e = upgrade_error(|_| switching("Upgrade: websocket\r\nConnection: Upgrade\r\n"));
+        assert!(
+            e.contains("Key mismatch in \"Sec-WebSocket-Accept\""),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn an_upgrade_without_upgrade_or_connection_is_refused() {
+        let e = upgrade_error(|accept| {
+            switching(&format!(
+                "Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n"
+            ))
+        });
+        assert!(e.contains("No \"Upgrade: websocket\" header"), "{e}");
+        let e = upgrade_error(|accept| {
+            switching(&format!(
+                "Upgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n"
+            ))
+        });
+        assert!(e.contains("No \"Connection: upgrade\" header"), "{e}");
+        let e = upgrade_error(|accept| {
+            switching(&format!(
+                "Upgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Accept: {accept}\r\n"
+            ))
+        });
+        assert!(e.contains("No \"Connection: upgrade\" header"), "{e}");
+    }
+
+    #[test]
+    fn an_upgrade_with_a_subprotocol_nobody_asked_for_is_refused() {
+        for protocol in [&b"chat"[..], b"", b"\xff\xfe"] {
+            let protocol = protocol.to_vec();
+            let e = upgrade_error(move |accept| {
+                [
+                    format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                         Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\
+                         Sec-WebSocket-Protocol: "
+                    )
+                    .into_bytes(),
+                    protocol,
+                    b"\r\n\r\n".to_vec(),
+                ]
+                .concat()
+            });
+            assert!(
+                e.contains("Server sent a subprotocol but none was requested"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_not_http_is_refused() {
+        let e = upgrade_error(|_| b"SSH-2.0-OpenSSH_9.6\r\n\r\n".to_vec());
+        assert!(e.contains("the answer to the upgrade is not HTTP"), "{e}");
+    }
+
+    #[test]
+    fn an_answer_with_headers_over_the_cap_is_refused() {
+        // One header that never ends, past MAX_HEAD.
+        let e = upgrade_error(|_| {
+            let mut answer = b"HTTP/1.1 101 Switching Protocols\r\nX-Filler: ".to_vec();
+            answer.resize(answer.len() + MAX_HEAD + 8192, b'a');
+            answer
+        });
+        assert!(
+            e.contains("the answer to the upgrade has headers too long"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_chunked_refusal_named_on_a_second_line_is_read_whole() {
+        let problem = r#"{"detail":"status=Completed"}"#;
+        let half = problem.len() / 2;
+        let base = answering(
+            vec![
+                b"HTTP/1.1 409 Conflict\r\nTransfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    .to_vec(),
+                format!("{half:x}\r\n{}\r\n", &problem[..half]).into_bytes(),
+                format!("{:x}\r\n{}\r\n0\r\n\r\n", problem.len() - half, &problem[half..])
+                    .into_bytes(),
+            ],
+            Duration::ZERO,
+        );
+        match connect(&base, "tok", ID) {
+            Err(e) => assert_eq!(
+                e,
+                format!(
+                    "remote session {ID} is not running (Completed): there is nothing to attach to"
+                )
+            ),
+            Ok(_) => panic!("the handshake should fail"),
+        }
     }
 
     #[test]
@@ -2184,6 +2570,68 @@ mod tests {
     }
 
     #[test]
+    fn a_tls_connection_dropped_without_close_notify_ends_the_relay() {
+        // The server's TCP goes away mid-relay, with no TLS close_notify.
+        let base = tls_server(|stream| {
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let _ = ws.read();
+            drop(ws);
+        });
+        let connection = open(&base, "tok", ID, HANDSHAKE_TIMEOUT, Some(test_tls())).unwrap();
+        let (_keys, input) = keys();
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(relay(connection, input, &mut Sink::default(), &mut || {
+                Some((40, 120))
+            }));
+        });
+        match ended.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ended::Closed(why)) => assert!(why.starts_with("the connection broke"), "{why}"),
+            other => panic!("the relay should end on the dropped connection: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refusal_over_tls_without_a_length_ends_where_the_connection_drops() {
+        // No Content-Length: the body is what comes until the connection
+        // ends, here without a TLS close_notify.
+        let base = tls_server(|mut stream| {
+            let mut request = Vec::new();
+            let mut b = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut b).unwrap_or(0) == 1 {
+                request.push(b[0]);
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 409 Conflict\r\nContent-Type: application/problem+json\r\n\r\n",
+            );
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = stream.write_all(br#"{"status":"Failed"}"#);
+            let _ = stream.flush();
+            drop(stream);
+        });
+        let (tx, refused) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(open(&base, "tok", ID, HANDSHAKE_TIMEOUT, Some(test_tls())).err());
+        });
+        let err = refused
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the refusal was never read to its end");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            err,
+            Some(format!(
+                "remote session {ID} is not running (Failed): there is nothing to attach to"
+            ))
+        );
+    }
+
+    #[test]
     fn a_handshake_that_is_never_answered_times_out() {
         // The server takes the upgrade request and says nothing.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2320,6 +2768,72 @@ mod tests {
         );
         let seen = rig.server.join().unwrap();
         assert_eq!(seen.concat_bytes(), b"x".to_vec(), "{seen:?}");
+    }
+
+    #[test]
+    fn a_detach_sequence_held_through_backpressure_still_detaches() {
+        // The start of a detach sequence ends a paste the connection cannot
+        // take at once; its rest comes long after ESCAPE_WAIT, while the
+        // paste still waits to be sent.
+        const PASTED: usize = 8 << 20;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // A small window, so that the paste is more than the connection
+        // holds (the client's send buffer is at most 4 MiB on macOS and
+        // Linux).
+        let window: libc::c_int = 16 * 1024;
+        // SAFETY: sets an option of a socket we own from a value we own.
+        let set = unsafe {
+            libc::setsockopt(
+                listener.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&window as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0, "SO_RCVBUF");
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let config = tungstenite::protocol::WebSocketConfig::default()
+                .max_frame_size(None)
+                .max_message_size(None);
+            let mut ws = tungstenite::accept_with_config(stream, Some(config)).unwrap();
+            // Takes nothing until told.
+            let _ = held.recv_timeout(Duration::from_secs(20));
+            ws.get_mut()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut typed = Vec::new();
+            while let Ok(m) = ws.read() {
+                match m {
+                    Message::Binary(b) => typed.extend_from_slice(&b),
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            typed
+        });
+        let (keys, input) = keys();
+        let ended = client(&base, input, Sink::default());
+        let mut paste = vec![b'a'; PASTED];
+        paste.extend_from_slice(b"\x1b[92");
+        keys.send(paste).unwrap();
+        std::thread::sleep(ESCAPE_WAIT * 40);
+        keys.send(b";5u".to_vec()).unwrap();
+        std::thread::sleep(ESCAPE_WAIT * 4);
+        release.send(()).unwrap();
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(20)),
+            Ok(Ended::Detached)
+        );
+        let typed = server.join().unwrap();
+        assert_eq!(typed.len(), PASTED);
+        assert!(
+            !typed.contains(&0x1b),
+            "the held start of the sequence was sent"
+        );
     }
 
     #[test]
