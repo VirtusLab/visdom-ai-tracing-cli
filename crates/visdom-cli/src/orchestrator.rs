@@ -146,6 +146,8 @@ pub struct Orchestrator {
     base: String,
     token: String,
     http: reqwest::Client,
+    /// Where the login was read ([`connect`]), to read it again.
+    login_from: Option<std::path::PathBuf>,
 }
 
 /// A call that did not succeed: the message, and the status and the
@@ -229,7 +231,23 @@ impl Orchestrator {
             base: base.trim_end_matches('/').to_string(),
             token: token.to_string(),
             http,
+            login_from: None,
         }
+    }
+
+    /// This Orchestrator with the developer's login read again, as
+    /// [`connect`] reads it (refreshed when it is about to expire): for a
+    /// call made long after connecting, when the token it began with may
+    /// have expired. One not made by [`connect`] keeps its token.
+    pub async fn logged_in_again(&self) -> Result<Orchestrator, String> {
+        let Some(cwd) = &self.login_from else {
+            return Ok(Orchestrator::new(&self.base, &self.token));
+        };
+        let login = checked_login(cwd).await?;
+        Ok(Orchestrator {
+            login_from: Some(cwd.clone()),
+            ..Orchestrator::new(&self.base, &login.token)
+        })
     }
 
     fn url(&self, path: &str) -> String {
@@ -564,7 +582,10 @@ pub fn connect(
         Some(login) => login,
         None => runtime.block_on(checked_login(&env.cwd))?,
     };
-    Ok(Orchestrator::new(&url, &login.token))
+    Ok(Orchestrator {
+        login_from: Some(env.cwd.clone()),
+        ..Orchestrator::new(&url, &login.token)
+    })
 }
 
 /// The project somebody chose: `--project`, then `project` under
