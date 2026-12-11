@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Checkout {
@@ -22,7 +23,84 @@ pub struct Checkout {
     /// `git diff --binary HEAD`, when not empty.
     pub patch: Option<Vec<u8>>,
     /// Untracked, non-ignored files: path relative to `root`, size in bytes.
+    /// From the listing the fingerprint is taken from: what is packed is
+    /// what it covers.
     pub untracked: Vec<(PathBuf, u64)>,
+    /// The state of the work tree before any of it was read, to tell
+    /// whether it changed while it was being read and packed.
+    pub fingerprint: Fingerprint,
+}
+
+/// What tells two states of a work tree apart without reading the files
+/// again: git's status of it (HEAD, the branch, the index and every file
+/// that differs from HEAD or is untracked, listed by `git status`), and the
+/// size and modification time of each file it lists. An edit to a file that
+/// already differed from HEAD leaves the status as it was; its time does
+/// not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fingerprint {
+    status: Vec<u8>,
+    /// Per path the status lists, in its order; `None`: not there.
+    stamps: Vec<Option<(u64, Option<SystemTime>)>>,
+}
+
+/// What `git status` lists of the work tree at `root`: the fingerprint and
+/// the untracked files with their sizes, from one listing.
+fn work_tree(root: &Path) -> Result<(Fingerprint, Vec<(PathBuf, u64)>), String> {
+    // Porcelain: the same whatever the user's config. No ahead/behind
+    // counts, so that a fetch meanwhile changes nothing.
+    let status = git_run(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--no-ahead-behind",
+            "--untracked-files=all",
+        ],
+    )?;
+    let (mut stamps, mut untracked) = (Vec::new(), Vec::new());
+    for (path, is_untracked) in status_paths(&status) {
+        let stamp = std::fs::symlink_metadata(root.join(&path))
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        if is_untracked {
+            untracked.push((path, stamp.map_or(0, |(size, _)| size)));
+        }
+        stamps.push(stamp);
+    }
+    Ok((Fingerprint { status, stamps }, untracked))
+}
+
+/// The work tree's fingerprint now; see [`Fingerprint`].
+pub(super) fn fingerprint(root: &Path) -> Result<Fingerprint, String> {
+    work_tree(root).map(|(fingerprint, _)| fingerprint)
+}
+
+/// The paths in `git status --porcelain=v2 -z` output, each with whether it
+/// is untracked, byte for byte: a name that is not UTF-8 is still the file's
+/// name. A rename's original path is skipped: it is not in the work tree.
+fn status_paths(status: &[u8]) -> Vec<(PathBuf, bool)> {
+    let mut paths = Vec::new();
+    let mut records = status.split(|b| *b == 0).filter(|r| !r.is_empty());
+    while let Some(record) = records.next() {
+        // Fields before the path, which may hold spaces.
+        let fields = match record[0] {
+            b'1' => 8,
+            b'2' => 9,
+            b'u' => 10,
+            b'?' => 1,
+            _ => continue,
+        };
+        if let Some(path) = record.splitn(fields + 1, |b| *b == b' ').nth(fields) {
+            paths.push((path_from_bytes(path), record[0] == b'?'));
+        }
+        if record[0] == b'2' {
+            records.next();
+        }
+    }
+    paths
 }
 
 /// Runs git in `dir` without refreshing the index; `Err` when it cannot run or
@@ -98,16 +176,6 @@ fn split_z(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// The paths in NUL-separated git output, byte for byte: a name that is not
-/// UTF-8 is still the file's name.
-fn paths_z(bytes: &[u8]) -> Vec<PathBuf> {
-    bytes
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
-        .map(path_from_bytes)
-        .collect()
-}
-
 #[cfg(unix)]
 fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
@@ -160,14 +228,23 @@ pub fn strip_userinfo(url: &str) -> String {
     }
 }
 
-/// Reads the checkout `cwd` is in. Refuses a repository with no commits, with
+/// The repository a checkout is read from, checked to be one a remote
+/// session can rebuild; what its work tree holds is not read yet (see
+/// [`Repo::capture`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Repo {
+    pub root: PathBuf,
+}
+
+const NO_COMMITS: &str = "this repository has no commits yet";
+
+/// The repository `cwd` is in. Refuses a repository with no commits, with
 /// submodules or with Git LFS: a remote session could not rebuild them.
-pub fn capture(cwd: &Path) -> Result<Checkout, String> {
+pub fn open(cwd: &Path) -> Result<Repo, String> {
     let root =
         git_text(cwd, &["rev-parse", "--show-toplevel"]).ok_or("not inside a git repository")?;
     let root = PathBuf::from(root);
-    let head = git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"])
-        .ok_or("this repository has no commits yet")?;
+    git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"]).ok_or(NO_COMMITS)?;
     if root.join(".gitmodules").exists() {
         return Err(
             "this repository uses submodules, which visdom cannot carry to a remote session".into(),
@@ -178,65 +255,72 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
             "this repository uses Git LFS, which visdom cannot carry to a remote session".into(),
         );
     }
-    let branch = git_text(&root, &["symbolic-ref", "--short", "-q", "HEAD"]);
-    let upstream = git_text(
-        &root,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-    );
-    let ahead = upstream
-        .as_ref()
-        .and_then(|_| git_text(&root, &["rev-list", "--count", "@{u}..HEAD"]))
-        .and_then(|n| n.parse().ok());
-    let remote = branch
-        .as_ref()
-        .and_then(|b| git_text(&root, &["config", &format!("branch.{b}.remote")]))
-        .or_else(|| {
-            git_text(&root, &["remote", "get-url", "origin"]).map(|_| "origin".to_string())
-        });
-    let remote_url = remote
-        .and_then(|r| git_text(&root, &["remote", "get-url", &r]))
-        .map(|u| strip_userinfo(&u));
-    // Fixed prefixes, normal context and no color/external/textconv, so user
-    // config cannot change what `git apply` must read. Against the commit
-    // read above, not HEAD, which may have moved since.
-    let diff = [
-        "diff",
-        "--unified=3",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-    ];
-    let patch = git_run(&root, &[&diff[..], &["--binary", &head]].concat())?;
-    let patch = (!patch.is_empty()).then_some(patch);
-    let changed = split_z(&git_run(
-        &root,
-        &[&diff[..], &["--name-only", "-z", &head]].concat(),
-    )?);
-    let untracked = paths_z(&git_run(
-        &root,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )?)
-    .into_iter()
-    .map(|name| {
-        let size = std::fs::symlink_metadata(root.join(&name))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        (name, size)
-    })
-    .collect();
-    Ok(Checkout {
-        root,
-        branch,
-        head,
-        remote_url,
-        upstream,
-        ahead,
-        changed,
-        patch,
-        untracked,
-    })
+    Ok(Repo { root })
+}
+
+/// Reads the checkout `cwd` is in: [`open`], then [`Repo::capture`].
+pub fn capture(cwd: &Path) -> Result<Checkout, String> {
+    open(cwd)?.capture()
+}
+
+impl Repo {
+    /// Reads the checkout: HEAD, the branch and its upstream, the changes
+    /// not committed and the untracked files.
+    pub fn capture(&self) -> Result<Checkout, String> {
+        let root = self.root.clone();
+        // Before anything else is read: a change from here on shows when it
+        // is taken again once the checkout is packed.
+        let (fingerprint, untracked) = work_tree(&root)?;
+        let head = git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"]).ok_or(NO_COMMITS)?;
+        let branch = git_text(&root, &["symbolic-ref", "--short", "-q", "HEAD"]);
+        let upstream = git_text(
+            &root,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        );
+        let ahead = upstream
+            .as_ref()
+            .and_then(|_| git_text(&root, &["rev-list", "--count", "@{u}..HEAD"]))
+            .and_then(|n| n.parse().ok());
+        let remote = branch
+            .as_ref()
+            .and_then(|b| git_text(&root, &["config", &format!("branch.{b}.remote")]))
+            .or_else(|| {
+                git_text(&root, &["remote", "get-url", "origin"]).map(|_| "origin".to_string())
+            });
+        let remote_url = remote
+            .and_then(|r| git_text(&root, &["remote", "get-url", &r]))
+            .map(|u| strip_userinfo(&u));
+        // Fixed prefixes, normal context and no color/external/textconv, so user
+        // config cannot change what `git apply` must read. Against the commit
+        // read above, not HEAD, which may have moved since.
+        let diff = [
+            "diff",
+            "--unified=3",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+        ];
+        let patch = git_run(&root, &[&diff[..], &["--binary", &head]].concat())?;
+        let patch = (!patch.is_empty()).then_some(patch);
+        let changed = split_z(&git_run(
+            &root,
+            &[&diff[..], &["--name-only", "-z", &head]].concat(),
+        )?);
+        Ok(Checkout {
+            root,
+            branch,
+            head,
+            remote_url,
+            upstream,
+            ahead,
+            changed,
+            patch,
+            untracked,
+            fingerprint,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -482,10 +566,29 @@ pub(crate) mod tests {
     fn a_name_git_lists_keeps_its_bytes() {
         use std::os::unix::ffi::OsStrExt;
         let raw: &[u8] = b"bad\xff.txt";
-        let names = paths_z(b"bad\xff.txt\0ok.txt\0");
+        let names = status_paths(b"? bad\xff.txt\0? ok.txt\0");
         assert_eq!(names.len(), 2);
-        assert_eq!(names[0].as_os_str().as_bytes(), raw);
-        assert_eq!(names[1], PathBuf::from("ok.txt"));
+        assert_eq!(names[0].0.as_os_str().as_bytes(), raw);
+        assert_eq!(names[1], (PathBuf::from("ok.txt"), true));
+    }
+
+    #[test]
+    fn every_kind_of_status_entry_gives_its_path() {
+        let z = |s: &str| s.replace('|', "\0");
+        let status = z("# branch.oid abc|# branch.head main|\
+            1 .M N... 100644 100644 100644 h1 h1 a b.txt|\
+            2 R. N... 100644 100644 100644 h1 h1 R100 new name.txt|old name.txt|\
+            u UU N... 100644 100644 100644 100644 h1 h2 h3 c.txt|\
+            ? d e.txt|");
+        assert_eq!(
+            status_paths(status.as_bytes()),
+            [
+                (PathBuf::from("a b.txt"), false),
+                (PathBuf::from("new name.txt"), false),
+                (PathBuf::from("c.txt"), false),
+                (PathBuf::from("d e.txt"), true),
+            ]
+        );
     }
 
     /// Where the file system takes a name that is not UTF-8 (Linux; not

@@ -9,9 +9,13 @@
 //!
 //! The steps run in an order that sends nothing when anything local is
 //! wrong: whether it may ask or attach ([`check_terminal`]), then the
-//! checkout, the folder and the transcript ([`prepare`]), then the login,
+//! repository, the folder and the transcript ([`prepare`]), then the login,
 //! and only then the Orchestrator, which is asked for the project and the
 //! agent before the summary is shown and the question asked ([`send`]).
+//! The checkout and the transcript are read once those answers are in,
+//! right before they are packed ([`Prepared::read`]): what is sent is the
+//! work tree as it is then, not as it was before the Orchestrator was
+//! asked, and the bundle refuses a work tree that changes while it is read.
 //! `visdom remote start` takes the same way with a bundle that holds no
 //! transcript.
 
@@ -88,7 +92,44 @@ impl Workdir {
     }
 }
 
-/// What was read on this machine before the Orchestrator is asked anything.
+/// What is checked on this machine before the Orchestrator is asked
+/// anything: the repository, the session's folder, which transcript goes
+/// and the project setting. What the checkout and the transcript hold is
+/// read afterwards ([`Prepared::read`]).
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    /// The folder the command was run in, which the transcript belongs to.
+    pub cwd: PathBuf,
+    pub repo: checkout::Repo,
+    /// The session's folder in the pod.
+    pub workdir: Workdir,
+    /// The Claude Code session handed over by `visdom push`, as it was
+    /// found; read again by [`Prepared::read`]. `None` for `visdom remote
+    /// start`, whose session starts a new conversation.
+    pub transcript: Option<Transcript>,
+    /// The project chosen by flag or config, if any.
+    pub project: Option<String>,
+}
+
+impl Prepared {
+    /// Reads the checkout and the transcript as they are now.
+    pub fn read(&self) -> Result<Local, RemoteError> {
+        Ok(Local {
+            cwd: self.cwd.clone(),
+            checkout: self.repo.capture()?,
+            workdir: self.workdir.clone(),
+            transcript: self
+                .transcript
+                .as_ref()
+                .map(Transcript::read_again)
+                .transpose()?,
+            project: self.project.clone(),
+        })
+    }
+}
+
+/// What is packed and sent: the checkout and the transcript as read once
+/// the Orchestrator has answered which project and agent.
 #[derive(Debug, Clone)]
 pub struct Local {
     /// The folder the command was run in, which the transcript belongs to.
@@ -139,22 +180,22 @@ fn refused_folder(workdir: &str, why: &str) -> String {
     )
 }
 
-/// Reads the checkout `env.cwd` is in, checks its path as the session's
-/// folder and finds the transcript in `claude_dir`, in that order; nothing
-/// is sent.
+/// Checks the repository `env.cwd` is in, its path as the session's folder
+/// and finds the transcript in `claude_dir`, in that order; nothing is sent,
+/// and what the work tree holds is not read yet.
 pub fn prepare(
     env: &Environment,
     options: &PushOptions,
     claude_dir: &Path,
-) -> Result<Local, RemoteError> {
-    let checkout = checkout::capture(&env.cwd)?;
-    let workdir = checkout.root.to_string_lossy().into_owned();
+) -> Result<Prepared, RemoteError> {
+    let repo = checkout::open(&env.cwd)?;
+    let workdir = repo.root.to_string_lossy().into_owned();
     orchestrator::validate_workdir(&workdir).map_err(|why| refused_folder(&workdir, &why))?;
     let transcript = transcript::find(claude_dir, &env.cwd, options.session.as_deref())?;
     let project = orchestrator::project_setting(env, options.project.as_deref())?;
-    Ok(Local {
+    Ok(Prepared {
         cwd: env.cwd.clone(),
-        checkout,
+        repo,
         workdir: Workdir::Path(workdir),
         transcript: Some(transcript),
         project,
@@ -389,9 +430,10 @@ fn built_in(
 }
 
 /// Chooses the project and the agent, names and checks the session's
-/// folder, builds the bundle, shows on `show` what will be sent and, unless
-/// consent was given, `ask`s; then uploads the bundle and creates the chat
-/// from it. Nothing is uploaded when the folder is refused, the bundle
+/// folder, reads the checkout and the transcript ([`Prepared::read`]) and
+/// builds the bundle from them, shows on `show` what will be sent and,
+/// unless consent was given, `ask`s; then uploads the bundle and creates the
+/// chat from it. Nothing is uploaded when the folder is refused, the bundle
 /// cannot be built or the answer is no.
 ///
 /// The answer may come long after the login was read, its token expired
@@ -401,7 +443,7 @@ fn built_in(
 pub fn send(
     runtime: &tokio::runtime::Runtime,
     orchestrator: &mut Orchestrator,
-    local: &Local,
+    prepared: &Prepared,
     options: &PushOptions,
     consent: Consent,
     show: &mut dyn Write,
@@ -409,14 +451,17 @@ pub fn send(
 ) -> Result<Pushed, RemoteError> {
     let project = runtime.block_on(orchestrator::choose_project(
         orchestrator,
-        local.project.as_deref(),
+        prepared.project.as_deref(),
     ))?;
     let agent = runtime.block_on(orchestrator::choose_agent(
         orchestrator,
         &project,
         options.agent.as_deref(),
     ))?;
-    let workdir = local.workdir.for_project(&project.slug)?;
+    let workdir = prepared.workdir.for_project(&project.slug)?;
+    // Read only now, after the round-trips, and packed right away: the
+    // shortest time for the work tree to change in while it is read.
+    let local = &prepared.read()?;
     let session = local.transcript.as_ref().map(|transcript| Session {
         transcript,
         cwd: &local.cwd,
@@ -493,9 +538,9 @@ pub fn push(
 ) -> Result<Pushed, RemoteError> {
     let consent = check_terminal("push", options, terminal)?;
     let claude_dir = transcript::claude_dir(std::env::var_os("CLAUDE_CONFIG_DIR"), &env.home);
-    let local = prepare(env, options, &claude_dir)?;
+    let prepared = prepare(env, options, &claude_dir)?;
     let mut orchestrator = orchestrator::connect(env, runtime)?;
-    deliver(runtime, &mut orchestrator, &local, options, consent, ask)
+    deliver(runtime, &mut orchestrator, &prepared, options, consent, ask)
 }
 
 /// [`send`], the summary on stderr; then the session created on stdout, an
@@ -506,7 +551,7 @@ pub fn push(
 pub fn deliver(
     runtime: &tokio::runtime::Runtime,
     orchestrator: &mut Orchestrator,
-    local: &Local,
+    prepared: &Prepared,
     options: &PushOptions,
     consent: Consent,
     ask: impl FnOnce() -> bool,
@@ -514,7 +559,7 @@ pub fn deliver(
     let chat = match send(
         runtime,
         orchestrator,
-        local,
+        prepared,
         options,
         consent,
         &mut std::io::stderr(),
@@ -542,6 +587,7 @@ pub fn deliver(
 mod tests {
     use super::*;
     use crate::handoff::checkout::tests::{repo, run};
+    use crate::handoff::checkout::Fingerprint;
     use crate::test_http::MockServer;
     use std::fs;
 
@@ -568,6 +614,7 @@ mod tests {
                 untracked: (1..=7u64)
                     .map(|i| (format!("f{i}.bin").into(), i * 1000))
                     .collect(),
+                fingerprint: Fingerprint::default(),
             },
             workdir: Workdir::Path("/r".into()),
             transcript: Some(Transcript {
@@ -1055,36 +1102,115 @@ mod tests {
     const UPLOAD: &str = "POST /api/v1/projects/P1/attachments";
     const CREATE: &str = "POST /api/v1/projects/P1/chat_sessions";
 
+    const ROUTES: [(&str, u16, &str); 4] = [
+        (
+            PROJECTS,
+            200,
+            r#"[{"id":"P1","slug":"alpha","name":"Alpha"}]"#,
+        ),
+        (
+            AGENTS,
+            200,
+            r#"[{"id":"A1","name":"coder","version":3,"driver":"claude-code"}]"#,
+        ),
+        (UPLOAD, 200, r#"{"storage_ref":"ATT1"}"#),
+        (CREATE, 201, r#"{"id":"C1"}"#),
+    ];
+
     fn orchestrator_server() -> MockServer {
-        MockServer::start(&[
-            (
-                PROJECTS,
-                200,
-                r#"[{"id":"P1","slug":"alpha","name":"Alpha"}]"#,
-            ),
-            (
-                AGENTS,
-                200,
-                r#"[{"id":"A1","name":"coder","version":3,"driver":"claude-code"}]"#,
-            ),
-            (UPLOAD, 200, r#"{"storage_ref":"ATT1"}"#),
-            (CREATE, 201, r#"{"id":"C1"}"#),
-        ])
+        MockServer::start(&ROUTES)
     }
 
-    /// A [`Local`] read from a fresh repository with a transcript, without
-    /// the folder check (a system temp dir may be one the Orchestrator
-    /// refuses).
-    fn local_in(repo: &Path, claude: &Path) -> Local {
+    /// The entries of the gzip archive in a multipart upload, with their
+    /// contents.
+    fn uploaded(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
+        use std::io::Read;
+        let start = raw
+            .windows(2)
+            .position(|w| w == [0x1f, 0x8b])
+            .expect("a gzip stream in the upload");
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&raw[start..]));
+        archive
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let mut e = e.unwrap();
+                let name = e.path().unwrap().to_string_lossy().into_owned();
+                let mut data = Vec::new();
+                e.read_to_end(&mut data).unwrap();
+                (name, data)
+            })
+            .collect()
+    }
+
+    fn entry(entries: &[(String, Vec<u8>)], name: &str) -> Vec<u8> {
+        entries
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+            .1
+            .clone()
+    }
+
+    #[test]
+    fn what_is_edited_while_the_orchestrator_is_asked_is_what_is_sent() {
+        let repo = repo();
+        let root = repo.path().canonicalize().unwrap();
+        fs::write(root.join("a.txt"), "changed\n").unwrap();
+        fs::write(root.join("notes.txt"), "one\n").unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let prepared = prepared_in(&root, claude.path());
+        // Claude Code, still at work, edits a tracked and an untracked file
+        // while the project is being looked up.
+        let edited = root.clone();
+        let server = MockServer::start_with(&ROUTES, move |route| {
+            if route == PROJECTS {
+                fs::write(edited.join("a.txt"), "changed again\n").unwrap();
+                fs::write(edited.join("notes.txt"), "one and two\n").unwrap();
+            }
+        });
+        let mut o = Orchestrator::new(&server.url, "tok");
+        let pushed = send(
+            &runtime(),
+            &mut o,
+            &prepared,
+            &options(true, false),
+            Consent::Given,
+            &mut Vec::new(),
+            || true,
+        );
+        assert!(matches!(pushed, Ok(Pushed::Created(_))), "{pushed:?}");
+        assert_eq!(server.routes(), [PROJECTS, AGENTS, UPLOAD, CREATE]);
+        let entries = uploaded(&server.requests()[2].raw_body);
+        // Both as they are after the edits: one state of the checkout.
+        let patch = String::from_utf8(entry(&entries, "git/worktree.patch")).unwrap();
+        assert!(patch.contains("+changed again\n"), "{patch}");
+        let untracked = entry(&entries, "git/untracked.tar");
+        let mut inner = tar::Archive::new(untracked.as_slice());
+        let mut notes = inner.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(notes.path().unwrap().to_string_lossy(), "notes.txt");
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut notes, &mut text).unwrap();
+        assert_eq!(text, "one and two\n");
+    }
+
+    /// A [`Prepared`] for a fresh repository with a transcript, without the
+    /// folder check (a system temp dir may be one the Orchestrator refuses).
+    fn prepared_in(repo: &Path, claude: &Path) -> Prepared {
         let root = repo.canonicalize().unwrap();
         write_transcript(claude, &root, "abc-1");
-        Local {
+        Prepared {
             cwd: root.clone(),
-            checkout: checkout::capture(&root).unwrap(),
+            repo: checkout::open(&root).unwrap(),
             workdir: Workdir::Path("/Users/me/repo".into()),
             transcript: Some(transcript::find(claude, &root, None).unwrap()),
             project: None,
         }
+    }
+
+    /// [`prepared_in`], read.
+    fn local_in(repo: &Path, claude: &Path) -> Local {
+        prepared_in(repo, claude).read().unwrap()
     }
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -1098,7 +1224,7 @@ mod tests {
     fn nothing_is_sent_when_the_answer_is_no() {
         let repo = repo();
         let claude = tempfile::tempdir().unwrap();
-        let local = local_in(repo.path(), claude.path());
+        let prepared = prepared_in(repo.path(), claude.path());
         let server = orchestrator_server();
         let mut o = Orchestrator::new(&server.url, "tok");
         let mut shown = Vec::new();
@@ -1106,7 +1232,7 @@ mod tests {
         let pushed = send(
             &runtime(),
             &mut o,
-            &local,
+            &prepared,
             &PushOptions::default(),
             Consent::Ask,
             &mut shown,
@@ -1134,13 +1260,13 @@ mod tests {
     fn a_yes_sends_the_bundle_and_creates_the_chat_in_the_folder() {
         let repo = repo();
         let claude = tempfile::tempdir().unwrap();
-        let local = local_in(repo.path(), claude.path());
+        let prepared = prepared_in(repo.path(), claude.path());
         let server = orchestrator_server();
         let mut o = Orchestrator::new(&server.url, "tok");
         let pushed = send(
             &runtime(),
             &mut o,
-            &local,
+            &prepared,
             &PushOptions::default(),
             Consent::Ask,
             &mut Vec::new(),
@@ -1163,12 +1289,12 @@ mod tests {
         assert_eq!(body["title"], "Fix it");
     }
 
-    /// [`local_in`] as `visdom remote start` reads it.
-    fn fresh_in(repo: &Path, user: &str) -> Local {
+    /// [`prepared_in`] as `visdom remote start` prepares it.
+    fn fresh_in(repo: &Path, user: &str) -> Prepared {
         let root = repo.canonicalize().unwrap();
-        Local {
+        Prepared {
             cwd: root.clone(),
-            checkout: checkout::capture(&root).unwrap(),
+            repo: checkout::open(&root).unwrap(),
             workdir: Workdir::Named(start::Names {
                 user: user.into(),
                 repo: "r".into(),
@@ -1201,14 +1327,14 @@ mod tests {
     #[test]
     fn without_a_transcript_the_bundle_has_no_claude_part_and_the_chat_the_named_folder() {
         let repo = repo();
-        let local = fresh_in(repo.path(), "jan");
+        let prepared = fresh_in(repo.path(), "jan");
         let server = orchestrator_server();
         let mut o = Orchestrator::new(&server.url, "tok");
         let mut shown = Vec::new();
         let pushed = send(
             &runtime(),
             &mut o,
-            &local,
+            &prepared,
             &options(true, false),
             Consent::Given,
             &mut shown,
@@ -1240,14 +1366,14 @@ mod tests {
     #[test]
     fn a_named_folder_the_orchestrator_refuses_stops_it_before_anything_is_sent() {
         let repo = repo();
-        let local = fresh_in(repo.path(), "tmp");
+        let prepared = fresh_in(repo.path(), "tmp");
         let server = orchestrator_server();
         let mut o = Orchestrator::new(&server.url, "tok");
         let mut shown = Vec::new();
         let err = send(
             &runtime(),
             &mut o,
-            &local,
+            &prepared,
             &options(true, false),
             Consent::Given,
             &mut shown,
@@ -1267,13 +1393,13 @@ mod tests {
     fn with_yes_it_does_not_ask() {
         let repo = repo();
         let claude = tempfile::tempdir().unwrap();
-        let local = local_in(repo.path(), claude.path());
+        let prepared = prepared_in(repo.path(), claude.path());
         let server = orchestrator_server();
         let mut o = Orchestrator::new(&server.url, "tok");
         let pushed = send(
             &runtime(),
             &mut o,
-            &local,
+            &prepared,
             &options(true, false),
             Consent::Given,
             &mut Vec::new(),
@@ -1287,7 +1413,7 @@ mod tests {
     fn an_agent_that_is_not_there_stops_it_before_the_bundle_is_sent() {
         let repo = repo();
         let claude = tempfile::tempdir().unwrap();
-        let local = local_in(repo.path(), claude.path());
+        let prepared = prepared_in(repo.path(), claude.path());
         let server = orchestrator_server();
         let mut o = Orchestrator::new(&server.url, "tok");
         let wanted = PushOptions {
@@ -1297,7 +1423,7 @@ mod tests {
         let err = send(
             &runtime(),
             &mut o,
-            &local,
+            &prepared,
             &wanted,
             Consent::Given,
             &mut Vec::new(),
