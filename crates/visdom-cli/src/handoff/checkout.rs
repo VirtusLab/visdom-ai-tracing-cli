@@ -51,6 +51,9 @@ struct WorkTree {
     untracked: Vec<(PathBuf, u64)>,
     /// Whether a path has a conflict not resolved yet.
     unmerged: bool,
+    /// Untracked folders: git lists a repository inside the work tree as
+    /// one entry, without its files.
+    nested: Vec<PathBuf>,
 }
 
 /// What `git status` lists of the work tree at `root`.
@@ -69,11 +72,12 @@ fn work_tree(root: &Path) -> Result<WorkTree, String> {
         ],
     )?;
     let (mut stamps, mut untracked, mut unmerged) = (Vec::new(), Vec::new(), false);
+    let mut nested = Vec::new();
     for (path, listed) in status_paths(&status) {
-        let stamp = std::fs::symlink_metadata(root.join(&path))
-            .ok()
-            .map(|m| (m.len(), m.modified().ok()));
+        let meta = std::fs::symlink_metadata(root.join(&path)).ok();
+        let stamp = meta.as_ref().map(|m| (m.len(), m.modified().ok()));
         match listed {
+            Listed::Untracked if meta.is_some_and(|m| m.is_dir()) => nested.push(path),
             Listed::Untracked => untracked.push((path, stamp.map_or(0, |(size, _)| size))),
             Listed::Unmerged => unmerged = true,
             Listed::Tracked => {}
@@ -84,6 +88,7 @@ fn work_tree(root: &Path) -> Result<WorkTree, String> {
         fingerprint: Fingerprint { status, stamps },
         untracked,
         unmerged,
+        nested,
     })
 }
 
@@ -200,6 +205,17 @@ fn split_z(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// `path` for a message: control characters in a file name are escaped, so
+/// that a name cannot write to the terminal.
+pub(super) fn shown_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if text.chars().any(char::is_control) {
+        format!("{text:?}")
+    } else {
+        text.into_owned()
+    }
+}
+
 #[cfg(unix)]
 fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
@@ -277,8 +293,9 @@ fn unresolved(root: &Path) -> String {
 
 /// Reads the checkout `cwd` is in. Refuses a repository with no commits, with
 /// submodules or with Git LFS: a remote session could not rebuild them. Also
-/// refuses a checkout with conflicts not resolved yet: the state git keeps
-/// of them does not travel.
+/// refuses a checkout with conflicts not resolved yet (the state git keeps
+/// of them does not travel) and one with an untracked repository inside it
+/// (packed, it would be an empty folder).
 pub fn capture(cwd: &Path) -> Result<Checkout, String> {
     let root =
         git_text(cwd, &["rev-parse", "--show-toplevel"]).ok_or("not inside a git repository")?;
@@ -301,9 +318,17 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
         fingerprint,
         untracked,
         unmerged,
+        nested,
     } = work_tree(&root)?;
     if unmerged {
         return Err(unresolved(&root));
+    }
+    if let Some(nested) = nested.first() {
+        return Err(format!(
+            "{} is a git repository inside this one, which visdom cannot carry to a remote \
+             session; ignore it or move it out",
+            shown_path(nested)
+        ));
     }
     let branch = git_text(&root, &["symbolic-ref", "--short", "-q", "HEAD"]);
     let upstream = git_text(
@@ -582,6 +607,33 @@ pub(super) mod tests {
         fs::write(dir.path().join("a.txt"), "both\n").unwrap();
         run(dir.path(), &["add", "a.txt"]);
         assert!(capture(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn refuses_an_untracked_repository_inside_the_checkout() {
+        let dir = repo();
+        let nested = dir.path().join("vendor/lib");
+        fs::create_dir_all(&nested).unwrap();
+        run(&nested, &["init", "-q"]);
+        fs::write(nested.join("lib.rs"), "code").unwrap();
+        assert_eq!(
+            capture(dir.path()).unwrap_err(),
+            "vendor/lib/ is a git repository inside this one, which visdom cannot carry \
+             to a remote session; ignore it or move it out"
+        );
+    }
+
+    #[test]
+    fn an_untracked_repository_is_named_with_its_control_characters_escaped() {
+        let dir = repo();
+        let nested = dir.path().join("x\x1b[2J\r\ny");
+        fs::create_dir(&nested).unwrap();
+        run(&nested, &["init", "-q"]);
+        let err = capture(dir.path()).unwrap_err();
+        assert!(
+            err.starts_with(r#""x\u{1b}[2J\r\ny/" is a git repository"#),
+            "{err}"
+        );
     }
 
     const LFS_REFUSAL: &str =
