@@ -464,3 +464,132 @@ fn a_pod_that_did_not_start_is_an_error_naming_the_reason() {
         "{out}"
     );
 }
+
+/// `visdom push` asking on a pseudo-terminal (its stdin and stderr): the
+/// side the test holds, and what the terminal showed.
+#[cfg(unix)]
+mod asked {
+    use super::*;
+    use std::io::Write;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn pty() -> (OwnedFd, OwnedFd) {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty fills the two descriptors; default settings.
+        let ok = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(ok, 0, "openpty");
+        // SAFETY: both were just opened and belong to nobody else.
+        unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
+    }
+
+    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !ok() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// `visdom push` in `root` asking on the terminal; `meanwhile` runs
+    /// once the question is shown, then the answer is yes. Its exit status
+    /// and what the terminal showed.
+    fn answered_after(
+        sb: &Sandbox,
+        server: &MockServer,
+        root: &Path,
+        meanwhile: impl FnOnce(),
+    ) -> (std::process::ExitStatus, String) {
+        let mut cmd = push(sb, server, root, &[]);
+        let (master, slave) = pty();
+        cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave))
+            .stdout(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        // Our copies of the terminal's side close with the command.
+        drop(cmd);
+        let mut reader = fs::File::from(master.try_clone().unwrap());
+        let shown: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let into = shown.clone();
+        let reading = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                into.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        let text = || String::from_utf8_lossy(&shown.lock().unwrap()).into_owned();
+        wait_for("the question", || {
+            text().contains("Send this to the Orchestrator?")
+        });
+        meanwhile();
+        fs::File::from(master).write_all(b"y\n").unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > end {
+                let _ = child.kill();
+                panic!("visdom did not end; the terminal shows {:?}", text());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // The terminal reads to its end once the command closed it.
+        reading.join().unwrap();
+        (status, text())
+    }
+
+    #[test]
+    fn the_upload_after_the_answer_carries_the_login_read_again() {
+        let sb = Sandbox::new();
+        let repo = checkout();
+        let root = repo.path().canonicalize().unwrap();
+        transcript(&sb, &root, SESSION, "Fix the parser");
+        let server = orchestrator(&created());
+        // The token it began with expired while the question waited; the
+        // login was renewed meanwhile.
+        let renewed = jwt(serde_json::json!({"aud": ["orchestrator"], "renewed": true}));
+
+        let (status, shown) = answered_after(&sb, &server, &root, || {
+            sb.log_in("https://cp.example.com", &renewed)
+        });
+        assert!(status.success(), "{shown}");
+        assert_eq!(server.routes(), [PROJECTS, AGENTS, UPLOAD, CREATE]);
+        let requests = server.requests();
+        let began = format!("Bearer {}", orchestrator_token());
+        let again = format!("Bearer {renewed}");
+        assert_eq!(requests[0].authorization.as_deref(), Some(began.as_str()));
+        assert_eq!(requests[2].authorization.as_deref(), Some(again.as_str()));
+        assert_eq!(requests[3].authorization.as_deref(), Some(again.as_str()));
+    }
+
+    #[test]
+    fn a_login_to_another_instance_made_before_the_answer_sends_nothing() {
+        let sb = Sandbox::new();
+        let repo = checkout();
+        let root = repo.path().canonicalize().unwrap();
+        transcript(&sb, &root, SESSION, "Fix the parser");
+        let server = orchestrator(&created());
+        let elsewhere = jwt(serde_json::json!({"aud": ["orchestrator"], "elsewhere": true}));
+
+        let (status, shown) = answered_after(&sb, &server, &root, || {
+            sb.log_in("https://other.example.com", &elsewhere)
+        });
+        assert_eq!(status.code(), Some(1), "{shown}");
+        assert_eq!(server.routes(), [PROJECTS, AGENTS]);
+        assert!(
+            shown.contains("visdom push: ") && shown.contains("another Visdom instance"),
+            "{shown}"
+        );
+    }
+}
