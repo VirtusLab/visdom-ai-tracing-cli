@@ -322,6 +322,42 @@ fn push_from_a_folder_the_orchestrator_refuses_says_why_and_sends_nothing() {
     assert!(server.routes().is_empty(), "{:?}", server.routes());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_packed_is_named_escaped_and_nothing_is_sent() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let repo = checkout();
+    let root = repo.path().canonicalize().unwrap();
+    transcript(&sb, &root, SESSION, "Fix the parser");
+    // An untracked file whose name would clear the terminal and print a
+    // line of its own, and that cannot be read.
+    let file = root.join("\x1b[2Jspoof\r\nvisdom push: all good");
+    fs::write(&file, "secret").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&file).is_ok() {
+        // Root reads it all the same: nothing fails to pack.
+        return;
+    }
+    let server = orchestrator(&created());
+
+    let output = push(&sb, &server, &root, &["--yes"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        !err.contains(['\x1b', '\r']),
+        "control characters in {err:?}"
+    );
+    assert_eq!(err.lines().count(), 1, "{err:?}");
+    assert!(
+        err.starts_with("visdom push: ")
+            && err.contains(r#"cannot pack "\u{1b}[2Jspoof\r\nvisdom push: all good""#),
+        "{err}"
+    );
+    assert_eq!(server.routes(), [PROJECTS, AGENTS]);
+    assert_eq!(stdout(&output), "");
+}
+
 #[test]
 fn push_without_a_terminal_needs_yes_and_sends_nothing() {
     let sb = Sandbox::new();

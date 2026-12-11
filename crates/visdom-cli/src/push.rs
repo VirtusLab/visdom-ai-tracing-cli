@@ -329,7 +329,8 @@ fn built_in(
     let scratch = tempfile::tempdir_in(parent)
         .map_err(|e| format!("cannot make a scratch folder for the bundle: {e}"))?;
     let path = bundle::build(checkout, session, scratch.path())?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("cannot read {}: {e}", shown(&path.to_string_lossy())))?;
     drop(scratch);
     Ok(bytes)
 }
