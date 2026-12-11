@@ -110,19 +110,20 @@ pub fn find(claude_dir: &Path, cwd: &Path, wanted: Option<&str>) -> Result<Trans
 }
 
 /// The transcript `id` in `folder` as it is now: its size, title and side
-/// folder.
+/// folder, from one read of it. One that cannot be read is an error here,
+/// before anything is asked of the Orchestrator.
 fn read(folder: &Path, id: String) -> Result<Transcript, String> {
     let jsonl = folder.join(format!("{id}.jsonl"));
-    let size = fs::metadata(&jsonl)
-        .map_err(|e| {
-            format!(
-                "cannot read {}: {e}",
-                crate::remote::shown(&jsonl.to_string_lossy())
-            )
-        })?
-        .len();
+    let bytes = fs::read(&jsonl).map_err(|e| {
+        format!(
+            "cannot read {}: {}",
+            crate::remote::shown(&jsonl.to_string_lossy()),
+            crate::remote::shown(&e.to_string())
+        )
+    })?;
+    let size = bytes.len() as u64;
     let side = folder.join(&id);
-    let title = fs::read(&jsonl).ok().and_then(|bytes| last_title(&bytes));
+    let title = last_title(&bytes);
     Ok(Transcript {
         side_dir: side.is_dir().then_some(side),
         id,
