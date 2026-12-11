@@ -73,7 +73,7 @@ pub fn find(claude_dir: &Path, cwd: &Path, wanted: Option<&str>) -> Result<Trans
             folder.display()
         ));
     }
-    let (id, _, size) = match wanted {
+    let (id, _, _) = match wanted {
         None => found
             .into_iter()
             .max_by_key(|(_, modified, _)| *modified)
@@ -93,7 +93,11 @@ pub fn find(claude_dir: &Path, cwd: &Path, wanted: Option<&str>) -> Result<Trans
                 1 => matches.remove(0),
                 _ => {
                     matches.sort();
-                    let ids: Vec<&str> = matches.iter().map(|(id, _, _)| id.as_str()).collect();
+                    // Names of files in the folder: shown escaped.
+                    let ids: Vec<String> = matches
+                        .iter()
+                        .map(|(id, _, _)| crate::remote::shown(id))
+                        .collect();
                     return Err(format!(
                         "{wanted:?} matches more than one session: {}",
                         ids.join(", ")
@@ -102,9 +106,24 @@ pub fn find(claude_dir: &Path, cwd: &Path, wanted: Option<&str>) -> Result<Trans
             }
         }
     };
+    read(&folder, id)
+}
+
+/// The transcript `id` in `folder` as it is now: its size, title and side
+/// folder, from one read of it. One that cannot be read is an error here,
+/// before anything is asked of the Orchestrator.
+fn read(folder: &Path, id: String) -> Result<Transcript, String> {
     let jsonl = folder.join(format!("{id}.jsonl"));
+    let bytes = fs::read(&jsonl).map_err(|e| {
+        format!(
+            "cannot read {}: {}",
+            crate::remote::shown(&jsonl.to_string_lossy()),
+            crate::remote::shown(&e.to_string())
+        )
+    })?;
+    let size = bytes.len() as u64;
     let side = folder.join(&id);
-    let title = fs::read(&jsonl).ok().and_then(|bytes| last_title(&bytes));
+    let title = last_title(&bytes);
     Ok(Transcript {
         side_dir: side.is_dir().then_some(side),
         id,
@@ -112,6 +131,17 @@ pub fn find(claude_dir: &Path, cwd: &Path, wanted: Option<&str>) -> Result<Trans
         title,
         size,
     })
+}
+
+impl Transcript {
+    /// The same session's transcript read again: what [`find`] read of it
+    /// may be out of date by the time it is packed.
+    pub fn read_again(&self) -> Result<Transcript, String> {
+        read(
+            self.jsonl.parent().unwrap_or(Path::new("")),
+            self.id.clone(),
+        )
+    }
 }
 
 /// Whether a transcript's file stem is a session id Claude Code writes (a
@@ -249,6 +279,27 @@ mod tests {
             find(d.path(), cwd, None).unwrap().side_dir,
             Some(jsonl.with_extension(""))
         );
+    }
+
+    #[test]
+    fn read_again_gives_the_same_session_as_it_is_now() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/w/repo");
+        let jsonl = session(d.path(), cwd, "abc", "{}\n", 10);
+        let found = find(d.path(), cwd, None).unwrap();
+        // A newer session meanwhile, and this one written to.
+        session(d.path(), cwd, "abd", "{}\n", 0);
+        let body = "{}\n{\"type\":\"ai-title\",\"aiTitle\":\"Later\"}\n";
+        fs::write(&jsonl, body).unwrap();
+        fs::create_dir(jsonl.with_extension("")).unwrap();
+        let again = found.read_again().unwrap();
+        assert_eq!(again.id, "abc");
+        assert_eq!(again.jsonl, jsonl);
+        assert_eq!(again.title.as_deref(), Some("Later"));
+        assert_eq!(again.size, body.len() as u64);
+        assert_eq!(again.side_dir, Some(jsonl.with_extension("")));
+        fs::remove_file(&jsonl).unwrap();
+        assert!(found.read_again().unwrap_err().contains("cannot read"));
     }
 
     #[test]

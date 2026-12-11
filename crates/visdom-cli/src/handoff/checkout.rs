@@ -149,7 +149,7 @@ pub(super) fn git_run<A: AsRef<OsStr>>(dir: &Path, args: &[A]) -> Result<Vec<u8>
             "git {} failed: {}",
             args.first()
                 .map_or("".into(), |a| a.as_ref().to_string_lossy()),
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::remote::shown(String::from_utf8_lossy(&out.stderr).trim())
         ))
     }
 }
@@ -179,7 +179,7 @@ fn git_run_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>
         return Err(format!(
             "git {} failed: {}",
             args.first().copied().unwrap_or_default(),
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::remote::shown(String::from_utf8_lossy(&out.stderr).trim())
         ));
     }
     written.map_err(|e| format!("cannot run git: {e}"))?;
@@ -208,12 +208,7 @@ fn split_z(bytes: &[u8]) -> Vec<String> {
 /// `path` for a message: control characters in a file name are escaped, so
 /// that a name cannot write to the terminal.
 pub(super) fn shown_path(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    if text.chars().any(char::is_control) {
-        format!("{text:?}")
-    } else {
-        text.into_owned()
-    }
+    crate::remote::shown(&path.to_string_lossy())
 }
 
 #[cfg(unix)]
@@ -327,18 +322,24 @@ fn unresolved(root: &Path) -> String {
     }
 }
 
-/// Reads the checkout `cwd` is in. Refuses a repository with no commits, a
-/// shallow or partial clone, and one with submodules or with Git LFS: a
-/// remote session could not rebuild them. Also refuses a checkout with
-/// conflicts not resolved yet (the state git keeps of them does not travel)
-/// and one with an untracked repository inside it (packed, it would be an
-/// empty folder).
-pub fn capture(cwd: &Path) -> Result<Checkout, String> {
+/// The repository a checkout is read from, checked to be one a remote
+/// session can rebuild; what its work tree holds is not read yet (see
+/// [`Repo::capture`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Repo {
+    pub root: PathBuf,
+}
+
+const NO_COMMITS: &str = "this repository has no commits yet";
+
+/// The repository `cwd` is in. Refuses a repository with no commits, with
+/// a shallow or partial clone, with submodules or with Git LFS: a
+/// remote session could not rebuild them.
+pub fn open(cwd: &Path) -> Result<Repo, String> {
     let root =
         git_text(cwd, &["rev-parse", "--show-toplevel"]).ok_or("not inside a git repository")?;
     let root = PathBuf::from(root);
-    let head = git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"])
-        .ok_or("this repository has no commits yet")?;
+    git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"]).ok_or(NO_COMMITS)?;
     // Before anything that reads objects: in a partial clone, reading one it
     // lacks fetches it.
     if git_text(&root, &["rev-parse", "--is-shallow-repository"]).as_deref() == Some("true") {
@@ -366,75 +367,93 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
             "this repository uses Git LFS, which visdom cannot carry to a remote session".into(),
         );
     }
-    // Before anything else is read: a change from here on shows when it is
-    // taken again once the checkout is packed.
-    let WorkTree {
-        fingerprint,
-        untracked,
-        unmerged,
-        nested,
-    } = work_tree(&root)?;
-    if unmerged {
-        return Err(unresolved(&root));
+    Ok(Repo { root })
+}
+
+/// Reads the checkout `cwd` is in: [`open`], then [`Repo::capture`].
+pub fn capture(cwd: &Path) -> Result<Checkout, String> {
+    open(cwd)?.capture()
+}
+
+impl Repo {
+    /// Reads the checkout: HEAD, the branch and its upstream, the changes
+    /// not committed and the untracked files. Refuses a checkout with
+    /// conflicts not resolved yet (the state git keeps of them does not
+    /// travel) and one with an untracked repository inside it (packed, it
+    /// would be an empty folder).
+    pub fn capture(&self) -> Result<Checkout, String> {
+        let root = self.root.clone();
+        // Before anything else is read: a change from here on shows when it
+        // is taken again once the checkout is packed.
+        let WorkTree {
+            fingerprint,
+            untracked,
+            unmerged,
+            nested,
+        } = work_tree(&root)?;
+        if unmerged {
+            return Err(unresolved(&root));
+        }
+        if let Some(nested) = nested.first() {
+            return Err(format!(
+                "{} is a git repository inside this one, which visdom cannot carry to a remote \
+                 session; ignore it or move it out",
+                shown_path(nested)
+            ));
+        }
+        let head = git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"]).ok_or(NO_COMMITS)?;
+        let branch = git_text(&root, &["symbolic-ref", "--short", "-q", "HEAD"]);
+        let upstream = git_text(
+            &root,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        );
+        let ahead = upstream
+            .as_ref()
+            .and_then(|_| git_text(&root, &["rev-list", "--count", "@{u}..HEAD"]))
+            .and_then(|n| n.parse().ok());
+        // The branch's remote, else `origin`: a branch tracking a local one
+        // (`.`) or a remote since removed has no URL of its own.
+        let remote_url = branch
+            .as_ref()
+            .and_then(|b| git_text(&root, &["config", &format!("branch.{b}.remote")]))
+            .and_then(|r| git_text(&root, &["remote", "get-url", &r]))
+            .or_else(|| git_text(&root, &["remote", "get-url", "origin"]))
+            .map(|u| strip_userinfo(&u));
+        // Fixed prefixes, normal context and no color/external/textconv, so user
+        // config cannot change what `git apply` must read. Against the commit
+        // read above, not HEAD, which may have moved since.
+        let diff = [
+            "diff",
+            "--unified=3",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+        ];
+        let patch = git_run(&root, &[&diff[..], &["--binary", &head]].concat())?;
+        let patch = (!patch.is_empty()).then_some(patch);
+        let changed = split_z(&git_run(
+            &root,
+            &[&diff[..], &["--name-only", "-z", &head]].concat(),
+        )?);
+        Ok(Checkout {
+            root,
+            branch,
+            head,
+            remote_url,
+            upstream,
+            ahead,
+            changed,
+            patch,
+            untracked,
+            fingerprint,
+        })
     }
-    if let Some(nested) = nested.first() {
-        return Err(format!(
-            "{} is a git repository inside this one, which visdom cannot carry to a remote \
-             session; ignore it or move it out",
-            shown_path(nested)
-        ));
-    }
-    let branch = git_text(&root, &["symbolic-ref", "--short", "-q", "HEAD"]);
-    let upstream = git_text(
-        &root,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-    );
-    let ahead = upstream
-        .as_ref()
-        .and_then(|_| git_text(&root, &["rev-list", "--count", "@{u}..HEAD"]))
-        .and_then(|n| n.parse().ok());
-    // The branch's remote, else `origin`: a branch tracking a local one
-    // (`.`) or a remote since removed has no URL of its own.
-    let remote_url = branch
-        .as_ref()
-        .and_then(|b| git_text(&root, &["config", &format!("branch.{b}.remote")]))
-        .and_then(|r| git_text(&root, &["remote", "get-url", &r]))
-        .or_else(|| git_text(&root, &["remote", "get-url", "origin"]))
-        .map(|u| strip_userinfo(&u));
-    // Fixed prefixes, normal context and no color/external/textconv, so user
-    // config cannot change what `git apply` must read. Against the commit
-    // read above, not HEAD, which may have moved since.
-    let diff = [
-        "diff",
-        "--unified=3",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-    ];
-    let patch = git_run(&root, &[&diff[..], &["--binary", &head]].concat())?;
-    let patch = (!patch.is_empty()).then_some(patch);
-    let changed = split_z(&git_run(
-        &root,
-        &[&diff[..], &["--name-only", "-z", &head]].concat(),
-    )?);
-    Ok(Checkout {
-        root,
-        branch,
-        head,
-        remote_url,
-        upstream,
-        ahead,
-        changed,
-        patch,
-        untracked,
-        fingerprint,
-    })
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
