@@ -11,6 +11,9 @@ pub struct Recorded {
     pub route: String,
     pub authorization: Option<String>,
     pub body: String,
+    /// The body as sent, for one that is not text (a multipart upload).
+    #[allow(dead_code)]
+    pub raw_body: Vec<u8>,
     /// Every header, its name in lower case, in the order sent.
     pub headers: Vec<(String, String)>,
 }
@@ -120,6 +123,7 @@ fn read_request(stream: &mut std::net::TcpStream) -> Option<Recorded> {
         route,
         authorization,
         body: String::from_utf8_lossy(&body).into_owned(),
+        raw_body: body,
         headers,
     })
 }

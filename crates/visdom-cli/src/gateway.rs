@@ -177,7 +177,8 @@ async fn read(
     }
 }
 
-fn parse<T: for<'de> Deserialize<'de>>(what: &str, body: &str) -> Result<T, String> {
+/// `body` read as a `T`; the error says what was being done (`what`).
+pub(crate) fn parse<T: for<'de> Deserialize<'de>>(what: &str, body: &str) -> Result<T, String> {
     serde_json::from_str(body).map_err(|e| format!("{what}: unreadable answer ({e})"))
 }
 
@@ -410,43 +411,94 @@ pub async fn models(
     Ok(list.data.into_iter().map(|m| m.id).collect())
 }
 
-/// The project to use: the configured one (its slug, id or name), else the
-/// only one there is. Otherwise the choice is the developer's, and the error
-/// names what to choose from.
-pub fn pick_project(configured: Option<&str>, open: &[OpenProject]) -> Result<OpenProject, String> {
-    let names = || {
-        open.iter()
-            .map(|p| p.slug.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
+/// A project a developer can name by its slug, id or name.
+pub(crate) trait NamedProject: Clone {
+    fn slug(&self) -> &str;
+    fn id(&self) -> &str;
+    fn name(&self) -> &str;
+}
+
+impl NamedProject for OpenProject {
+    fn slug(&self) -> &str {
+        &self.slug
+    }
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// The project to use among `projects`: the configured one, else the only
+/// one there is. The configured one is the project with that id, else with
+/// that slug, else the one project with that name. Otherwise an error:
+/// `none` when there is no project, `unknown(wanted, slugs)` when none is the
+/// configured one, `ambiguous(wanted, slugs)` when several have that name,
+/// `several(slugs)` when the developer has to choose.
+pub(crate) fn pick_named<P: NamedProject>(
+    configured: Option<&str>,
+    projects: &[P],
+    none: &str,
+    unknown: impl FnOnce(&str, &str) -> String,
+    ambiguous: impl FnOnce(&str, &str) -> String,
+    several: impl FnOnce(&str) -> String,
+) -> Result<P, String> {
+    let slugs = |of: &[&P]| of.iter().map(|p| p.slug()).collect::<Vec<_>>().join(", ");
+    let all: Vec<&P> = projects.iter().collect();
+    if projects.is_empty() {
+        return Err(none.to_string());
+    }
+    let Some(wanted) = configured.map(str::trim).filter(|c| !c.is_empty()) else {
+        return match projects {
+            [only] => Ok(only.clone()),
+            _ => Err(several(&slugs(&all))),
+        };
     };
-    if open.is_empty() {
-        return Err(
-            "no AI Gateway project lets you issue a personal key: ask a project operator to \
-             switch personal keys on (Budgets) and to grant you access"
-                .to_string(),
-        );
+    if let Some(p) = projects
+        .iter()
+        .find(|p| p.id() == wanted)
+        .or_else(|| projects.iter().find(|p| p.slug() == wanted))
+    {
+        return Ok(p.clone());
     }
-    match configured.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(wanted) => open
-            .iter()
-            .find(|p| p.slug == wanted || p.id == wanted || p.name == wanted)
-            .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "AI Gateway project `{wanted}` does not let you issue a personal key (you \
-                     can for: {})",
-                    names()
-                )
-            }),
-        None if open.len() == 1 => Ok(open[0].clone()),
-        None => Err(format!(
-            "several AI Gateway projects are open to you ({}): set `project` under \
-             `[gateway]` in .visdom/config.toml or in your visdom config, or \
-             VISDOM_GATEWAY_PROJECT (`visdom init` asks and saves it)",
-            names()
-        )),
+    let named: Vec<&P> = projects.iter().filter(|p| p.name() == wanted).collect();
+    match named.as_slice() {
+        [] => Err(unknown(wanted, &slugs(&all))),
+        [only] => Ok((*only).clone()),
+        _ => Err(ambiguous(wanted, &slugs(&named))),
     }
+}
+
+/// The project to use: the configured one (its id, slug or name; see
+/// [`pick_named`]), else the only one there is. Otherwise the choice is the
+/// developer's, and the error names what to choose from.
+pub fn pick_project(configured: Option<&str>, open: &[OpenProject]) -> Result<OpenProject, String> {
+    pick_named(
+        configured,
+        open,
+        "no AI Gateway project lets you issue a personal key: ask a project operator to switch \
+         personal keys on (Budgets) and to grant you access",
+        |wanted, names| {
+            format!(
+                "AI Gateway project `{wanted}` does not let you issue a personal key (you can \
+                 for: {names})"
+            )
+        },
+        |wanted, names| {
+            format!(
+                "several AI Gateway projects you can issue a personal key for are named \
+                 `{wanted}` ({names}): set `project` to the slug or id of one"
+            )
+        },
+        |names| {
+            format!(
+                "several AI Gateway projects are open to you ({names}): set `project` under \
+                 `[gateway]` in .visdom/config.toml or in your visdom config, or \
+                 VISDOM_GATEWAY_PROJECT (`visdom init` asks and saves it)"
+            )
+        },
+    )
 }
 
 /// The model alias an agent should ask for: the configured one, else the
@@ -1085,6 +1137,26 @@ mod tests {
         );
         let err = pick_project(Some("alpha"), &[]).unwrap_err();
         assert!(err.contains("personal keys on"), "{err}");
+    }
+
+    #[test]
+    fn a_gateway_project_is_its_id_then_its_slug_then_its_one_name() {
+        let named = |id: &str, slug: &str, name: &str| OpenProject {
+            name: name.to_string(),
+            ..project(id, slug)
+        };
+        let projects = [
+            named("p-1", "one", "alpha"),
+            named("p-2", "alpha", "Two"),
+            named("p-3", "three", "Team"),
+            named("p-4", "four", "Team"),
+        ];
+        assert_eq!(pick_project(Some("alpha"), &projects).unwrap().id, "p-2");
+        let err = pick_project(Some("Team"), &projects).unwrap_err();
+        assert!(
+            err.contains("`Team`") && err.contains("three, four"),
+            "{err}"
+        );
     }
 
     #[test]
