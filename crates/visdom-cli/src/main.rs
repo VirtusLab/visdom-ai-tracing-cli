@@ -29,7 +29,7 @@ use visdom_cli::subscription;
 use visdom_cli::suite::PolicyState;
 use visdom_cli::surface::{self, Platform, Surface};
 use visdom_cli::update::{self, Gate};
-use visdom_cli::{config, interactive, push, remote};
+use visdom_cli::{config, interactive, push, remote, start};
 use visdom_cli::{doctor as checks, endpoints, env_alias, instructions, launch};
 
 fn main() {
@@ -173,24 +173,9 @@ fn main() {
         }
         Some(VisdomCommand::Endpoints { json }) => print_endpoints(&runtime, json),
         Some(VisdomCommand::Remote { command }) => remote_command(&runtime, command),
-        Some(VisdomCommand::Push {
-            session,
-            agent,
-            project,
-            title,
-            yes,
-            attach,
-        }) => push_command(
-            &runtime,
-            push::PushOptions {
-                session,
-                agent,
-                project,
-                title,
-                yes,
-                attach,
-            },
-        ),
+        Some(VisdomCommand::Push { session, args }) => {
+            push_command(&runtime, args.options(session))
+        }
         Some(VisdomCommand::Instructions { agent, mode }) => {
             let session = gather(
                 &Environment::current(),
@@ -1475,6 +1460,14 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
                 stdin_is_tty() && std::io::stdout().is_terminal(),
             )
             .map(|()| 0),
+            RemoteCommand::Start { args } => start::start(
+                &env,
+                runtime,
+                &args.options(None),
+                push::Terminal::current(),
+                push::ask_send_on_terminal,
+            )
+            .map(sent),
         }
     })
 }

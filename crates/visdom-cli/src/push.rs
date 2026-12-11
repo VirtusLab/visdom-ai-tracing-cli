@@ -29,6 +29,7 @@ use crate::handoff::checkout::{self, Checkout};
 use crate::handoff::transcript::{self, Transcript};
 use crate::orchestrator::{self, Agent, Chat, Handoff, Orchestrator};
 use crate::remote::{self, shown, Consent, RemoteError};
+use crate::start;
 
 /// What `visdom push` was asked for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -70,19 +71,42 @@ pub enum Pushed {
     Declined,
 }
 
+/// Where the session runs in the pod: the chat's `workdir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Workdir {
+    /// `visdom push`: the repository's own path, already checked.
+    Path(String),
+    /// `visdom remote start`: the fixed folder, named once the project is
+    /// chosen.
+    Named(start::Names),
+}
+
+impl Workdir {
+    /// The folder for the Orchestrator project whose slug is `project`,
+    /// checked against the Orchestrator's rules.
+    pub fn for_project(&self, project: &str) -> Result<String, String> {
+        match self {
+            Workdir::Path(path) => Ok(path.clone()),
+            Workdir::Named(names) => names.workdir(project),
+        }
+    }
+}
+
 /// What is checked on this machine before the Orchestrator is asked
 /// anything: the repository, the session's folder, which transcript goes
 /// and the project setting. What the checkout and the transcript hold is
 /// read afterwards ([`Prepared::read`]).
 #[derive(Debug, Clone)]
 pub struct Prepared {
-    /// The folder `visdom push` was run in, which the transcript belongs to.
+    /// The folder the command was run in, which the transcript belongs to.
     pub cwd: PathBuf,
     pub repo: checkout::Repo,
-    /// The session's folder in the pod: the repository's own path.
-    pub workdir: String,
-    /// The transcript as it was found; read again by [`Prepared::read`].
-    pub transcript: Transcript,
+    /// The session's folder in the pod.
+    pub workdir: Workdir,
+    /// The Claude Code session handed over by `visdom push`, as it was
+    /// found; read again by [`Prepared::read`]. `None` for `visdom remote
+    /// start`, whose session starts a new conversation.
+    pub transcript: Option<Transcript>,
     /// The project chosen by flag or config, if any.
     pub project: Option<String>,
 }
@@ -94,7 +118,11 @@ impl Prepared {
             cwd: self.cwd.clone(),
             checkout: self.repo.capture()?,
             workdir: self.workdir.clone(),
-            transcript: self.transcript.read_again()?,
+            transcript: self
+                .transcript
+                .as_ref()
+                .map(Transcript::read_again)
+                .transpose()?,
             project: self.project.clone(),
         })
     }
@@ -104,12 +132,14 @@ impl Prepared {
 /// the Orchestrator has answered which project and agent.
 #[derive(Debug, Clone)]
 pub struct Local {
-    /// The folder `visdom push` was run in, which the transcript belongs to.
+    /// The folder the command was run in, which the transcript belongs to.
     pub cwd: PathBuf,
     pub checkout: Checkout,
-    /// The session's folder in the pod: the repository's own path.
-    pub workdir: String,
-    pub transcript: Transcript,
+    /// The session's folder in the pod.
+    pub workdir: Workdir,
+    /// The Claude Code session handed over by `visdom push`; `None` for
+    /// `visdom remote start`, whose session starts a new conversation.
+    pub transcript: Option<Transcript>,
     /// The project chosen by flag or config, if any.
     pub project: Option<String>,
 }
@@ -119,13 +149,19 @@ const LISTED: usize = 20;
 
 /// Whether it may go ahead: `--yes`, or a terminal to ask on; and with
 /// `--attach`, a terminal to attach. Otherwise a usage error, before
-/// anything is read or sent.
-pub fn check_terminal(options: &PushOptions, terminal: Terminal) -> Result<Consent, RemoteError> {
+/// anything is read or sent. `command` names it: `push`, `remote start`.
+pub fn check_terminal(
+    command: &str,
+    options: &PushOptions,
+    terminal: Terminal,
+) -> Result<Consent, RemoteError> {
     let consent = remote::consent(
         options.yes,
         terminal.can_ask,
-        "`visdom push` shows what it will send and asks first, and there is no terminal to ask \
-         on: pass --yes to send without asking",
+        &format!(
+            "`visdom {command}` shows what it will send and asks first, and there is no \
+             terminal to ask on: pass --yes to send without asking"
+        ),
     )?;
     if options.attach {
         remote::needs_terminal(terminal.can_attach)?;
@@ -160,8 +196,8 @@ pub fn prepare(
     Ok(Prepared {
         cwd: env.cwd.clone(),
         repo,
-        workdir,
-        transcript,
+        workdir: Workdir::Path(workdir),
+        transcript: Some(transcript),
         project,
     })
 }
@@ -225,17 +261,45 @@ fn listing(lines: impl ExactSizeIterator<Item = String>) -> String {
 }
 
 /// What is about to be sent, shown before anything is: where to, every file
-/// that goes (up to [`LISTED`] per list) and the bundle's size. `bundle` is
+/// that goes (up to [`LISTED`] per list), the transcript (`visdom push`
+/// only), the session's folder `workdir` and the bundle's size. `bundle` is
 /// `None` when the bundle is over the limit.
 pub fn summary(
     url: &str,
     project: &str,
     agent: &Agent,
     local: &Local,
+    workdir: &str,
     bundle: Option<u64>,
 ) -> String {
     let c = &local.checkout;
-    let t = &local.transcript;
+    let (heading, transcript) = match &local.transcript {
+        Some(t) => {
+            // Quoted once: by `shown` when it has to, else here.
+            let title = match named(t.title.as_deref()) {
+                Some(title) if shown(title) == title => format!("\"{title}\""),
+                Some(title) => shown(title),
+                None => "(no title)".to_string(),
+            };
+            let side = match t.side_dir.as_deref().map(files_in) {
+                Some((files @ 1.., bytes)) => format!(
+                    ", plus {files} file{}, {} in its folder",
+                    if files == 1 { "" } else { "s" },
+                    human(bytes)
+                ),
+                _ => String::new(),
+            };
+            (
+                "Push to",
+                format!(
+                    "\n  transcript  {} {title}, {}{side}",
+                    shown(short(&t.id, 8)),
+                    human(t.size)
+                ),
+            )
+        }
+        None => ("Start a session on", String::new()),
+    };
     let branch = match &c.branch {
         Some(b) => format!("branch {}", shown(b)),
         None => format!("detached at {}", short(&c.head, 7)),
@@ -256,24 +320,10 @@ pub fn summary(
         Some(size) => format!("{} of {limit}", human(size)),
         None => format!("over {limit}"),
     };
-    // Quoted once: by `shown` when it has to, else here.
-    let title = match named(t.title.as_deref()) {
-        Some(title) if shown(title) == title => format!("\"{title}\""),
-        Some(title) => shown(title),
-        None => "(no title)".to_string(),
-    };
-    let side = match t.side_dir.as_deref().map(files_in) {
-        Some((files @ 1.., bytes)) => format!(
-            ", plus {files} file{}, {} in its folder",
-            if files == 1 { "" } else { "s" },
-            human(bytes)
-        ),
-        _ => String::new(),
-    };
     format!(
-        "Push to {}, project {}, agent {} v{}\n  repository  {} ({branch}), remote {}\n  \
-         commits     {commits}\n  changes     {} files changed, not committed{changed_list}\n  \
-         untracked   {} files, {}{untracked_list}\n  transcript  {} {title}, {}{side}\n  \
+        "{heading} {}, project {}, agent {} v{}\n  repository  {} ({branch}), remote \
+         {}\n  commits     {commits}\n  changes     {} files changed, not \
+         committed{changed_list}\n  untracked   {} files, {}{untracked_list}{transcript}\n  \
          folder      {} (in the remote session)\n  bundle      {bundle}",
         shown(url),
         shown(project),
@@ -287,9 +337,7 @@ pub fn summary(
         c.changed.len(),
         c.untracked.len(),
         human(untracked),
-        shown(short(&t.id, 8)),
-        human(t.size),
-        shown(&local.workdir),
+        shown(workdir),
     )
 }
 
@@ -318,17 +366,28 @@ pub fn refusal(e: &BuildError, c: &Checkout) -> String {
 }
 
 /// The chat's title: `--title`, else the Claude Code session's, else
-/// "Handoff from <branch>" (or the commit, on a detached HEAD).
+/// "Handoff from <branch>" (or the commit, on a detached HEAD). Without a
+/// transcript (`visdom remote start`): `--title`, else "<repo> on <branch>"
+/// (or "<repo> at <commit>"), the repository being its root folder's name.
 pub fn title(given: Option<&str>, local: &Local) -> String {
     let set = |t: Option<&str>| named(t).map(str::to_string);
+    let c = &local.checkout;
     set(given)
-        .or_else(|| set(local.transcript.title.as_deref()))
-        .unwrap_or_else(|| {
-            let c = &local.checkout;
-            format!(
-                "Handoff from {}",
-                c.branch.as_deref().unwrap_or_else(|| short(&c.head, 7))
-            )
+        .or_else(|| set(local.transcript.as_ref()?.title.as_deref()))
+        .unwrap_or_else(|| match (&local.transcript, &c.branch) {
+            (Some(_), Some(branch)) => format!("Handoff from {branch}"),
+            (Some(_), None) => format!("Handoff from {}", short(&c.head, 7)),
+            (None, branch) => {
+                let repo = c
+                    .root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| c.root.to_string_lossy().into_owned());
+                match branch {
+                    Some(branch) => format!("{repo} on {branch}"),
+                    None => format!("{repo} at {}", short(&c.head, 7)),
+                }
+            }
         })
 }
 
@@ -370,11 +429,12 @@ fn built_in(
     Ok(bytes)
 }
 
-/// Chooses the project and the agent, reads the checkout and the
-/// transcript ([`Prepared::read`]) and builds the bundle from them, shows
-/// on `show` what will be sent and, unless consent was given, `ask`s; then
-/// uploads the bundle and creates the chat from it. Nothing is uploaded
-/// when the bundle cannot be built or the answer is no.
+/// Chooses the project and the agent, names and checks the session's
+/// folder, reads the checkout and the transcript ([`Prepared::read`]) and
+/// builds the bundle from them, shows on `show` what will be sent and,
+/// unless consent was given, `ask`s; then uploads the bundle and creates the
+/// chat from it. Nothing is uploaded when the folder is refused, the bundle
+/// cannot be built or the answer is no.
 ///
 /// The answer may come long after the login was read, its token expired
 /// by then: once the developer says yes, `orchestrator` becomes one with
@@ -398,19 +458,24 @@ pub fn send(
         &project,
         options.agent.as_deref(),
     ))?;
+    let workdir = prepared.workdir.for_project(&project.slug)?;
     // Read only now, after the round-trips, and packed right away: the
     // shortest time for the work tree to change in while it is read.
     let local = &prepared.read()?;
-    let session = Session {
-        transcript: &local.transcript,
+    let session = local.transcript.as_ref().map(|transcript| Session {
+        transcript,
         cwd: &local.cwd,
-    };
+    });
     let url = orchestrator.base();
-    let bundle = match built(&local.checkout, Some(session)) {
+    let bundle = match built(&local.checkout, session) {
         Ok(bundle) => bundle,
         Err(e) => {
             if let BuildError::OverLimit(_) | BuildError::RepoOverLimit(_) = e {
-                let _ = writeln!(show, "{}", summary(url, &project.slug, &agent, local, None));
+                let _ = writeln!(
+                    show,
+                    "{}",
+                    summary(url, &project.slug, &agent, local, &workdir, None)
+                );
             }
             return Err(RemoteError::Failed(refusal(&e, &local.checkout)));
         }
@@ -419,7 +484,7 @@ pub fn send(
     let _ = writeln!(
         show,
         "{}",
-        summary(url, &project.slug, &agent, local, Some(size))
+        summary(url, &project.slug, &agent, local, &workdir, Some(size))
     );
     if consent == Consent::Ask {
         if !ask() {
@@ -430,7 +495,7 @@ pub fn send(
     let attachment_id = runtime.block_on(orchestrator.upload(&project.id, bundle))?;
     let handoff = Handoff {
         attachment_id,
-        workdir: local.workdir.clone(),
+        workdir,
     };
     let chat = runtime.block_on(orchestrator.create_chat(
         &project.id,
@@ -470,14 +535,30 @@ pub fn push(
     terminal: Terminal,
     ask: impl FnOnce() -> bool,
 ) -> Result<Pushed, RemoteError> {
-    let consent = check_terminal(options, terminal)?;
+    let consent = check_terminal("push", options, terminal)?;
     let claude_dir = transcript::claude_dir(std::env::var_os("CLAUDE_CONFIG_DIR"), &env.home);
     let prepared = prepare(env, options, &claude_dir)?;
     let mut orchestrator = orchestrator::connect(env, runtime)?;
+    deliver(runtime, &mut orchestrator, &prepared, options, consent, ask)
+}
+
+/// [`send`], the summary on stderr; then the session created on stdout, an
+/// error for a pod that did not start, and with `--attach` this terminal
+/// attached. What `visdom push` and `visdom remote start` end with.
+/// `orchestrator` is the one [`send`] leaves: with the login read again
+/// once the developer said yes.
+pub fn deliver(
+    runtime: &tokio::runtime::Runtime,
+    orchestrator: &mut Orchestrator,
+    prepared: &Prepared,
+    options: &PushOptions,
+    consent: Consent,
+    ask: impl FnOnce() -> bool,
+) -> Result<Pushed, RemoteError> {
     let chat = match send(
         runtime,
-        &mut orchestrator,
-        &prepared,
+        orchestrator,
+        prepared,
         options,
         consent,
         &mut std::io::stderr(),
@@ -496,7 +577,7 @@ pub fn push(
         )));
     }
     if options.attach {
-        remote::attach_session(runtime, &orchestrator, &chat.id)?;
+        remote::attach_session(runtime, orchestrator, &chat.id)?;
     }
     Ok(Pushed::Created(chat))
 }
@@ -534,14 +615,14 @@ mod tests {
                     .collect(),
                 fingerprint: Fingerprint::default(),
             },
-            workdir: "/r".into(),
-            transcript: Transcript {
+            workdir: Workdir::Path("/r".into()),
+            transcript: Some(Transcript {
                 id: "12345678-aaaa".into(),
                 jsonl: "/t".into(),
                 side_dir: None,
                 title: None,
                 size: 10,
-            },
+            }),
             project: None,
         }
     }
@@ -549,7 +630,7 @@ mod tests {
     #[test]
     fn a_transcript_without_a_title_is_shown_without_empty_quotes() {
         // `claude -p` sessions record no AI title.
-        let text = summary("http://o", "alpha", &coder(), &sample(), Some(2048));
+        let text = summary("http://o", "alpha", &coder(), &sample(), "/r", Some(2048));
         assert!(
             text.contains("  transcript  12345678 (no title), 10 B\n"),
             "{text}"
@@ -562,8 +643,8 @@ mod tests {
         local.checkout.remote_url = Some("git@github.com:o/r.git".into());
         local.checkout.upstream = Some("origin/main".into());
         local.checkout.ahead = Some(2);
-        local.transcript.title = Some("Fix the parser".into());
-        let text = summary("http://o", "alpha", &coder(), &local, Some(2048));
+        local.transcript.as_mut().unwrap().title = Some("Fix the parser".into());
+        let text = summary("http://o", "alpha", &coder(), &local, "/r", Some(2048));
         assert!(
             text.starts_with("Push to http://o, project alpha, agent coder v3\n"),
             "{text}"
@@ -580,7 +661,7 @@ mod tests {
         }
         assert!(text.ends_with("\n  bundle      2 KB of 25.0 MB"), "{text}");
         local.checkout.branch = None;
-        let text = summary("http://o", "alpha", &coder(), &local, Some(2048));
+        let text = summary("http://o", "alpha", &coder(), &local, "/r", Some(2048));
         assert!(text.contains("(detached at abcdef1)"), "{text}");
     }
 
@@ -592,7 +673,7 @@ mod tests {
             (".env.local".into(), 2048),
             ("dump.sql".into(), 3 * 1024 * 1024),
         ];
-        let text = summary("http://o", "p", &coder(), &local, Some(10));
+        let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
         let want =
             "  changes     2 files changed, not committed\n              src/a.rs\n              \
                     \"evil\\n  bundle      1 B\"\n  untracked   2 files, 3.0 MB\n                  \
@@ -608,7 +689,7 @@ mod tests {
         local.checkout.untracked = (1..=20u64)
             .map(|i| (format!("u{i:02}").into(), i))
             .collect();
-        let text = summary("http://o", "p", &coder(), &local, Some(10));
+        let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
         assert!(
             text.contains("c20.rs\n              and 3 more\n  untracked"),
             "{text}"
@@ -621,9 +702,8 @@ mod tests {
     #[test]
     fn over_the_limit_the_summary_says_so_and_the_five_largest_files_are_named() {
         let local = sample();
-        assert!(
-            summary("http://o", "p", &coder(), &local, None).ends_with("bundle      over 25.0 MB")
-        );
+        assert!(summary("http://o", "p", &coder(), &local, "/r", None)
+            .ends_with("bundle      over 25.0 MB"));
         let msg = refusal(&BuildError::OverLimit(30_000_000), &local.checkout);
         assert!(
             msg.contains("over the") && msg.contains("f7.bin") && msg.contains("f3.bin"),
@@ -651,14 +731,21 @@ mod tests {
     fn text_from_elsewhere_in_the_summary_cannot_steer_the_terminal() {
         let mut local = sample();
         // A transcript file named with an escape sequence.
-        local.transcript.id = "\x1b[2J\r\nabcdef".into();
+        local.transcript.as_mut().unwrap().id = "\x1b[2J\r\nabcdef".into();
         local.checkout.upstream = Some("origin/\x1b[31mmain".into());
         local.checkout.ahead = Some(1);
         let agent = Agent {
             name: "co\rder".into(),
             ..coder()
         };
-        let text = summary("http://o\x1b]0;x\x07", "al\npha", &agent, &local, Some(10));
+        let text = summary(
+            "http://o\x1b]0;x\x07",
+            "al\npha",
+            &agent,
+            &local,
+            "/r",
+            Some(10),
+        );
         assert!(!text.contains('\x1b') && !text.contains('\r'), "{text:?}");
         // Its eight lines and the seven untracked files: nothing more.
         assert_eq!(text.lines().count(), 15, "{text}");
@@ -680,8 +767,8 @@ mod tests {
         assert_eq!(short("€€€€€€€€€€", 8), "€€€€€€€€");
         assert_eq!(short("abc", 8), "abc");
         let mut local = sample();
-        local.transcript.id = "ééééééééé-1".into();
-        let text = summary("http://o", "p", &coder(), &local, Some(10));
+        local.transcript.as_mut().unwrap().id = "ééééééééé-1".into();
+        let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
         assert!(text.contains("  transcript  éééééééé (no title)"), "{text}");
     }
 
@@ -693,9 +780,9 @@ mod tests {
         fs::write(side.path().join("subagents/b.jsonl"), vec![b'x'; 1024]).unwrap();
         fs::write(side.path().join("subagents/c.txt"), b"abc").unwrap();
         let mut local = sample();
-        local.transcript.size = 12 * 1024;
-        local.transcript.side_dir = Some(side.path().to_path_buf());
-        let text = summary("http://o", "p", &coder(), &local, Some(10));
+        local.transcript.as_mut().unwrap().size = 12 * 1024;
+        local.transcript.as_mut().unwrap().side_dir = Some(side.path().to_path_buf());
+        let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
         assert!(
             text.contains(
                 "  transcript  12345678 (no title), 12 KB, plus 3 files, 3 KB in its folder\n"
@@ -704,33 +791,33 @@ mod tests {
         );
         // One file is one file; an empty folder adds nothing.
         fs::remove_dir_all(side.path().join("subagents")).unwrap();
-        let text = summary("http://o", "p", &coder(), &local, Some(10));
+        let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
         assert!(
             text.contains(", 12 KB, plus 1 file, 2 KB in its folder\n"),
             "{text}"
         );
         fs::remove_file(side.path().join("a.jsonl")).unwrap();
-        let text = summary("http://o", "p", &coder(), &local, Some(10));
+        let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
         assert!(text.contains(" (no title), 12 KB\n"), "{text}");
     }
 
     #[test]
     fn the_summarys_title_follows_the_chats_title_rule_and_is_quoted_once() {
         let mut local = sample();
-        local.transcript.title = Some("   ".into());
-        let text = summary("http://o", "p", &coder(), &local, Some(10));
+        local.transcript.as_mut().unwrap().title = Some("   ".into());
+        let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
         assert!(
             text.contains("  transcript  12345678 (no title), 10 B"),
             "{text}"
         );
-        local.transcript.title = Some("  Fix it  ".into());
-        let text = summary("http://o", "p", &coder(), &local, Some(10));
+        local.transcript.as_mut().unwrap().title = Some("  Fix it  ".into());
+        let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
         assert!(
             text.contains(r#"  transcript  12345678 "Fix it", 10 B"#),
             "{text}"
         );
-        local.transcript.title = Some("Fix\x1b[2J it".into());
-        let text = summary("http://o", "p", &coder(), &local, Some(10));
+        local.transcript.as_mut().unwrap().title = Some("Fix\x1b[2J it".into());
+        let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
         assert!(
             text.contains(r#"  transcript  12345678 "Fix\u{1b}[2J it", 10 B"#),
             "{text}"
@@ -744,7 +831,7 @@ mod tests {
         let local = local_in(repo.path(), claude.path());
         let parent = tempfile::tempdir().unwrap();
         let session = Session {
-            transcript: &local.transcript,
+            transcript: local.transcript.as_ref().unwrap(),
             cwd: &local.cwd,
         };
         let bytes = built_in(&local.checkout, Some(session), parent.path()).unwrap();
@@ -760,13 +847,84 @@ mod tests {
     fn the_title_is_the_flag_then_the_sessions_then_the_branch() {
         let mut local = sample();
         assert_eq!(title(None, &local), "Handoff from main");
-        local.transcript.title = Some("Fix the parser".into());
+        local.transcript.as_mut().unwrap().title = Some("Fix the parser".into());
         assert_eq!(title(None, &local), "Fix the parser");
         assert_eq!(title(Some(" Carry on "), &local), "Carry on");
         assert_eq!(title(Some(" "), &local), "Fix the parser");
-        local.transcript.title = None;
+        local.transcript.as_mut().unwrap().title = None;
         local.checkout.branch = None;
         assert_eq!(title(None, &local), "Handoff from abcdef1");
+    }
+
+    /// [`sample`] as `visdom remote start` reads it: no transcript, the
+    /// folder named once the project is chosen.
+    fn fresh() -> Local {
+        let mut local = sample();
+        local.checkout.root = "/src/My Repo".into();
+        local.transcript = None;
+        local.workdir = Workdir::Named(start::Names {
+            user: "jan".into(),
+            repo: "my-repo".into(),
+        });
+        local
+    }
+
+    #[test]
+    fn without_a_transcript_the_summary_starts_a_session_and_has_no_transcript_line() {
+        let local = fresh();
+        let text = summary(
+            "http://o",
+            "alpha",
+            &coder(),
+            &local,
+            "/jan/default/alpha/my-repo",
+            Some(2048),
+        );
+        assert!(
+            text.starts_with("Start a session on http://o, project alpha, agent coder v3\n"),
+            "{text}"
+        );
+        assert!(!text.contains("transcript"), "{text}");
+        assert!(
+            text.contains(
+                "f7.bin\n  folder      /jan/default/alpha/my-repo (in the remote session)\n  \
+                 bundle      2 KB of 25.0 MB"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("  repository  /src/My Repo (branch main)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn without_a_transcript_the_title_is_the_flag_then_the_repository_and_branch() {
+        let mut local = fresh();
+        assert_eq!(title(None, &local), "My Repo on main");
+        assert_eq!(title(Some(" Explore "), &local), "Explore");
+        assert_eq!(title(Some(" "), &local), "My Repo on main");
+        local.checkout.branch = None;
+        assert_eq!(title(None, &local), "My Repo at abcdef1");
+    }
+
+    #[test]
+    fn a_named_folder_is_the_projects_and_a_path_is_itself() {
+        assert_eq!(
+            fresh().workdir.for_project("alpha").as_deref(),
+            Ok("/jan/default/alpha/my-repo")
+        );
+        assert_eq!(sample().workdir.for_project("alpha").as_deref(), Ok("/r"));
+    }
+
+    #[test]
+    fn the_terminal_check_names_the_command() {
+        let err = check_terminal("remote start", &options(false, false), NO_TERMINAL).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.message().starts_with("`visdom remote start` shows"),
+            "{err:?}"
+        );
     }
 
     fn options(yes: bool, attach: bool) -> PushOptions {
@@ -788,26 +946,26 @@ mod tests {
 
     #[test]
     fn without_a_terminal_or_yes_it_is_refused() {
-        let err = check_terminal(&options(false, false), NO_TERMINAL).unwrap_err();
+        let err = check_terminal("push", &options(false, false), NO_TERMINAL).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         assert!(err.message().contains("--yes"), "{err:?}");
         assert_eq!(
-            check_terminal(&options(true, false), NO_TERMINAL),
+            check_terminal("push", &options(true, false), NO_TERMINAL),
             Ok(Consent::Given)
         );
         assert_eq!(
-            check_terminal(&options(false, false), A_TERMINAL),
+            check_terminal("push", &options(false, false), A_TERMINAL),
             Ok(Consent::Ask)
         );
         assert_eq!(
-            check_terminal(&options(true, true), A_TERMINAL),
+            check_terminal("push", &options(true, true), A_TERMINAL),
             Ok(Consent::Given)
         );
     }
 
     #[test]
     fn attach_needs_a_terminal_even_with_yes() {
-        let err = check_terminal(&options(true, true), NO_TERMINAL).unwrap_err();
+        let err = check_terminal("push", &options(true, true), NO_TERMINAL).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         assert!(err.message().contains("terminal"), "{err:?}");
         // Standard error redirected: it may not ask, but it may attach.
@@ -816,7 +974,7 @@ mod tests {
             can_attach: true,
         };
         assert_eq!(
-            check_terminal(&options(true, true), redirected),
+            check_terminal("push", &options(true, true), redirected),
             Ok(Consent::Given)
         );
     }
@@ -1017,8 +1175,8 @@ mod tests {
         Prepared {
             cwd: root.clone(),
             repo: checkout::open(&root).unwrap(),
-            workdir: "/Users/me/repo".into(),
-            transcript: transcript::find(claude, &root, None).unwrap(),
+            workdir: Workdir::Path("/Users/me/repo".into()),
+            transcript: Some(transcript::find(claude, &root, None).unwrap()),
             project: None,
         }
     }
@@ -1102,6 +1260,106 @@ mod tests {
             serde_json::json!({"attachment_id":"ATT1","workdir":"/Users/me/repo"})
         );
         assert_eq!(body["title"], "Fix it");
+    }
+
+    /// [`prepared_in`] as `visdom remote start` prepares it.
+    fn fresh_in(repo: &Path, user: &str) -> Prepared {
+        let root = repo.canonicalize().unwrap();
+        Prepared {
+            cwd: root.clone(),
+            repo: checkout::open(&root).unwrap(),
+            workdir: Workdir::Named(start::Names {
+                user: user.into(),
+                repo: "r".into(),
+            }),
+            transcript: None,
+            project: None,
+        }
+    }
+
+    /// The entry names and the manifest of an uploaded bundle.
+    fn bundle_of(raw: &[u8]) -> (Vec<String>, serde_json::Value) {
+        use std::io::Read;
+        let start = raw.windows(2).position(|w| w == [0x1f, 0x8b]).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&raw[start..]));
+        let mut names = Vec::new();
+        let mut manifest = serde_json::Value::Null;
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let name = entry.path().unwrap().to_string_lossy().into_owned();
+            if name == "manifest.json" {
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                manifest = serde_json::from_slice(&data).unwrap();
+            }
+            names.push(name);
+        }
+        (names, manifest)
+    }
+
+    #[test]
+    fn without_a_transcript_the_bundle_has_no_claude_part_and_the_chat_the_named_folder() {
+        let repo = repo();
+        let prepared = fresh_in(repo.path(), "jan");
+        let server = orchestrator_server();
+        let mut o = Orchestrator::new(&server.url, "tok");
+        let mut shown = Vec::new();
+        let pushed = send(
+            &runtime(),
+            &mut o,
+            &prepared,
+            &options(true, false),
+            Consent::Given,
+            &mut shown,
+            || panic!("asked despite --yes"),
+        )
+        .unwrap();
+        assert!(matches!(pushed, Pushed::Created(_)));
+        assert_eq!(server.routes(), [PROJECTS, AGENTS, UPLOAD, CREATE]);
+        let requests = server.requests();
+        let (names, manifest) = bundle_of(&requests[2].raw_body);
+        assert!(names.iter().all(|n| !n.starts_with("claude/")), "{names:?}");
+        assert!(manifest.get("claude").is_none(), "{manifest}");
+        assert_eq!(manifest["git"]["branch"], "main");
+        let body: serde_json::Value = serde_json::from_str(&requests[3].body).unwrap();
+        assert_eq!(
+            body["handoff"],
+            serde_json::json!({"attachment_id":"ATT1","workdir":"/jan/default/alpha/r"})
+        );
+        let root = repo.path().canonicalize().unwrap();
+        let name = root.file_name().unwrap().to_string_lossy();
+        assert_eq!(body["title"], format!("{name} on main"));
+        let shown = String::from_utf8(shown).unwrap();
+        assert!(
+            shown.contains("/jan/default/alpha/r (in the remote session)"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_named_folder_the_orchestrator_refuses_stops_it_before_anything_is_sent() {
+        let repo = repo();
+        let prepared = fresh_in(repo.path(), "tmp");
+        let server = orchestrator_server();
+        let mut o = Orchestrator::new(&server.url, "tok");
+        let mut shown = Vec::new();
+        let err = send(
+            &runtime(),
+            &mut o,
+            &prepared,
+            &options(true, false),
+            Consent::Given,
+            &mut shown,
+            || true,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(
+            err.message().contains("/tmp/default/alpha/r") && err.message().contains("reserves"),
+            "{err:?}"
+        );
+        assert_eq!(server.routes(), [PROJECTS, AGENTS]);
+        assert!(shown.is_empty());
     }
 
     #[test]
