@@ -490,6 +490,17 @@ mod attach {
             session: Option<&'static str>,
             serve: impl FnOnce(&mut WebSocket<TcpStream>, &Mutex<Vec<String>>) + Send + 'static,
         ) -> Orchestrator {
+            Orchestrator::start_taking(session, None, serve)
+        }
+
+        /// [`Orchestrator::start`], its session lookup answering only a
+        /// request with this token (a 401 for any other) when there is one.
+        #[allow(clippy::result_large_err)]
+        fn start_taking(
+            session: Option<&'static str>,
+            token: Option<String>,
+            serve: impl FnOnce(&mut WebSocket<TcpStream>, &Mutex<Vec<String>>) + Send + 'static,
+        ) -> Orchestrator {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let seen: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -531,7 +542,14 @@ mod attach {
                         let line = head.lines().next().unwrap_or_default().to_owned();
                         let path = line.split(' ').take(2).collect::<Vec<_>>().join(" ");
                         log.lock().unwrap().push(path);
+                        let taken = token.as_ref().is_none_or(|token| {
+                            head.lines().any(|l| {
+                                l.to_lowercase().starts_with("authorization:")
+                                    && l.ends_with(&format!("Bearer {token}"))
+                            })
+                        });
                         let (status, body) = match session {
+                            _ if !taken => ("401 Unauthorized", r#"{"code":"auth.invalid"}"#),
                             Some(body) => ("200 OK", body),
                             None => ("404 Not Found", r#"{"code":"chat_session.unknown"}"#),
                         };
@@ -791,6 +809,86 @@ mod attach {
                 && err.contains("attach again"),
             "{err}"
         );
+    }
+
+    /// A relay that hears the terminal's size, then waits for `close`
+    /// before it closes.
+    fn closing_on(
+        close: std::sync::mpsc::Receiver<()>,
+    ) -> impl FnOnce(&mut WebSocket<TcpStream>, &Mutex<Vec<String>>) + Send + 'static {
+        move |ws, _| {
+            let _ = ws.read();
+            let _ = close.recv_timeout(Duration::from_secs(20));
+        }
+    }
+
+    #[test]
+    fn the_status_after_a_long_attach_is_asked_with_the_login_read_again() {
+        // The token the attach began with expired while it lasted, and the
+        // login was renewed meanwhile.
+        let renewed = jwt(serde_json::json!({"aud": ["orchestrator"], "renewed": true}));
+        let (close, closing) = std::sync::mpsc::channel();
+        let orchestrator = Orchestrator::start_taking(
+            Some(r#"{"status":"Completed","title":"fix it"}"#),
+            Some(renewed.clone()),
+            closing_on(closing),
+        );
+        let sb = Sandbox::new();
+        let on = attach_to(&sb, &orchestrator, &[FIRST]);
+        wait_for("the relay", || {
+            orchestrator.seen().iter().any(|s| s.starts_with("WS "))
+        });
+        sb.log_in("https://cp.example.com", &renewed);
+        close.send(()).unwrap();
+        let (status, err) = on.finish();
+        assert!(status.success(), "{err}");
+        assert!(
+            err.contains(&format!("Remote session {FIRST} ended (Completed).")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_status_that_cannot_be_looked_up_after_the_relay_closed_says_why() {
+        let (close, closing) = std::sync::mpsc::channel();
+        let orchestrator = Orchestrator::start_taking(
+            Some(r#"{"status":"Completed","title":"fix it"}"#),
+            Some("another".into()),
+            closing_on(closing),
+        );
+        let sb = Sandbox::new();
+        let on = attach_to(&sb, &orchestrator, &[FIRST]);
+        close.send(()).unwrap();
+        let (status, err) = on.finish();
+        assert_eq!(status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("may still be running")
+                && err.contains("its status could not be looked up")
+                && err.contains("answered 401")
+                && err.contains("attach again"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn attach_with_its_output_redirected_is_a_usage_error_before_anything_is_sent() {
+        let server = MockServer::start(&[(LIST, 200, THREE_SESSIONS)]);
+        let sb = Sandbox::new();
+        let (_master, slave) = pty();
+        let output = remote(&sb, &server, &["attach", "0195"])
+            .stdin(Stdio::from(slave))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "", "nothing reaches the file");
+        let err = stderr(&output);
+        assert!(
+            err.starts_with("visdom remote attach: ")
+                && err.contains("needs a terminal")
+                && err.contains("standard input and output"),
+            "{err}"
+        );
+        assert!(server.routes().is_empty(), "{:?}", server.routes());
     }
 
     #[test]
