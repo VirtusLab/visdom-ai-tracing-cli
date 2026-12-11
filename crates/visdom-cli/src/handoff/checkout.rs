@@ -44,9 +44,20 @@ pub struct Fingerprint {
     stamps: Vec<Option<(u64, Option<SystemTime>)>>,
 }
 
-/// What `git status` lists of the work tree at `root`: the fingerprint and
-/// the untracked files with their sizes, from one listing.
-fn work_tree(root: &Path) -> Result<(Fingerprint, Vec<(PathBuf, u64)>), String> {
+/// What `git status` lists of a work tree, from one listing.
+struct WorkTree {
+    fingerprint: Fingerprint,
+    /// Untracked files with their sizes.
+    untracked: Vec<(PathBuf, u64)>,
+    /// Whether a path has a conflict not resolved yet.
+    unmerged: bool,
+    /// Untracked folders: git lists a repository inside the work tree as
+    /// one entry, without its files.
+    nested: Vec<PathBuf>,
+}
+
+/// What `git status` lists of the work tree at `root`.
+fn work_tree(root: &Path) -> Result<WorkTree, String> {
     // Porcelain: the same whatever the user's config. No ahead/behind
     // counts, so that a fetch meanwhile changes nothing.
     let status = git_run(
@@ -60,41 +71,59 @@ fn work_tree(root: &Path) -> Result<(Fingerprint, Vec<(PathBuf, u64)>), String> 
             "--untracked-files=all",
         ],
     )?;
-    let (mut stamps, mut untracked) = (Vec::new(), Vec::new());
-    for (path, is_untracked) in status_paths(&status) {
-        let stamp = std::fs::symlink_metadata(root.join(&path))
-            .ok()
-            .map(|m| (m.len(), m.modified().ok()));
-        if is_untracked {
-            untracked.push((path, stamp.map_or(0, |(size, _)| size)));
+    let (mut stamps, mut untracked, mut unmerged) = (Vec::new(), Vec::new(), false);
+    let mut nested = Vec::new();
+    for (path, listed) in status_paths(&status) {
+        let meta = std::fs::symlink_metadata(root.join(&path)).ok();
+        let stamp = meta.as_ref().map(|m| (m.len(), m.modified().ok()));
+        match listed {
+            Listed::Untracked if meta.is_some_and(|m| m.is_dir()) => nested.push(path),
+            Listed::Untracked => untracked.push((path, stamp.map_or(0, |(size, _)| size))),
+            Listed::Unmerged => unmerged = true,
+            Listed::Tracked => {}
         }
         stamps.push(stamp);
     }
-    Ok((Fingerprint { status, stamps }, untracked))
+    Ok(WorkTree {
+        fingerprint: Fingerprint { status, stamps },
+        untracked,
+        unmerged,
+        nested,
+    })
 }
 
 /// The work tree's fingerprint now; see [`Fingerprint`].
 pub(super) fn fingerprint(root: &Path) -> Result<Fingerprint, String> {
-    work_tree(root).map(|(fingerprint, _)| fingerprint)
+    work_tree(root).map(|tree| tree.fingerprint)
 }
 
-/// The paths in `git status --porcelain=v2 -z` output, each with whether it
-/// is untracked, byte for byte: a name that is not UTF-8 is still the file's
+/// How `git status` lists a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listed {
+    /// Tracked, and differs from HEAD.
+    Tracked,
+    /// With a conflict not resolved yet.
+    Unmerged,
+    Untracked,
+}
+
+/// The paths in `git status --porcelain=v2 -z` output, each with how it is
+/// listed, byte for byte: a name that is not UTF-8 is still the file's
 /// name. A rename's original path is skipped: it is not in the work tree.
-fn status_paths(status: &[u8]) -> Vec<(PathBuf, bool)> {
+fn status_paths(status: &[u8]) -> Vec<(PathBuf, Listed)> {
     let mut paths = Vec::new();
     let mut records = status.split(|b| *b == 0).filter(|r| !r.is_empty());
     while let Some(record) = records.next() {
         // Fields before the path, which may hold spaces.
-        let fields = match record[0] {
-            b'1' => 8,
-            b'2' => 9,
-            b'u' => 10,
-            b'?' => 1,
+        let (fields, listed) = match record[0] {
+            b'1' => (8, Listed::Tracked),
+            b'2' => (9, Listed::Tracked),
+            b'u' => (10, Listed::Unmerged),
+            b'?' => (1, Listed::Untracked),
             _ => continue,
         };
         if let Some(path) = record.splitn(fields + 1, |b| *b == b' ').nth(fields) {
-            paths.push((path_from_bytes(path), record[0] == b'?'));
+            paths.push((path_from_bytes(path), listed));
         }
         if record[0] == b'2' {
             records.next();
@@ -176,6 +205,17 @@ fn split_z(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// `path` for a message: control characters in a file name are escaped, so
+/// that a name cannot write to the terminal.
+pub(super) fn shown_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if text.chars().any(char::is_control) {
+        format!("{text:?}")
+    } else {
+        text.into_owned()
+    }
+}
+
 #[cfg(unix)]
 fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
@@ -187,14 +227,31 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// Whether a tracked file is stored with Git LFS, by any `.gitattributes` in
-/// the tree (or `.git/info/attributes`), as git itself reads them.
-fn uses_lfs(root: &Path) -> Result<bool, String> {
-    let tracked = git_run(root, &["ls-files", "-z"])?;
+/// What the index tracks: its paths, each ended by a NUL as `git check-attr
+/// -z --stdin` reads them, and whether any is a gitlink (mode 160000: a
+/// submodule's commit, `.gitmodules` or not).
+fn index(root: &Path) -> Result<(Vec<u8>, bool), String> {
+    // `<mode> <object> <stage>\t<path>`, per entry.
+    let staged = git_run(root, &["ls-files", "--stage", "-z"])?;
+    let (mut paths, mut gitlink) = (Vec::new(), false);
+    for entry in staged.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        gitlink |= entry.starts_with(b"160000 ");
+        if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
+            paths.extend_from_slice(&entry[tab + 1..]);
+            paths.push(0);
+        }
+    }
+    Ok((paths, gitlink))
+}
+
+/// Whether a tracked file (of `tracked`, as [`index`] gives them) is stored
+/// with Git LFS, by any `.gitattributes` in the tree (or
+/// `.git/info/attributes`), as git itself reads them.
+fn uses_lfs(root: &Path, tracked: &[u8]) -> Result<bool, String> {
     if tracked.is_empty() {
         return Ok(false);
     }
-    let attrs = git_run_with_input(root, &["check-attr", "-z", "--stdin", "filter"], &tracked)?;
+    let attrs = git_run_with_input(root, &["check-attr", "-z", "--stdin", "filter"], tracked)?;
     // `<path> NUL filter NUL <value> NUL`, per path.
     let fields: Vec<&[u8]> = attrs.split(|b| *b == 0).collect();
     Ok(fields.chunks(3).any(|f| f.get(2) == Some(&&b"lfs"[..])))
@@ -228,27 +285,69 @@ pub fn strip_userinfo(url: &str) -> String {
     }
 }
 
+/// Why a checkout with conflicts not resolved yet is refused: what is left
+/// to finish, by the operation git is in the middle of.
+fn unresolved(root: &Path) -> String {
+    let ongoing = [
+        ("rebase-merge", "the rebase"),
+        ("rebase-apply", "the rebase"),
+        ("CHERRY_PICK_HEAD", "the cherry-pick"),
+        ("REVERT_HEAD", "the revert"),
+        ("MERGE_HEAD", "the merge"),
+    ]
+    .into_iter()
+    .find(|(name, _)| {
+        git_text(root, &["rev-parse", "--git-path", name])
+            .is_some_and(|path| root.join(path).exists())
+    });
+    match ongoing {
+        Some((_, what)) => {
+            format!("this checkout has unresolved conflicts; finish or abort {what} first")
+        }
+        None => "this checkout has unresolved conflicts; resolve them first".to_string(),
+    }
+}
+
 /// Reads the checkout `cwd` is in. Refuses a repository with no commits, with
-/// submodules or with Git LFS: a remote session could not rebuild them.
+/// submodules or with Git LFS: a remote session could not rebuild them. Also
+/// refuses a checkout with conflicts not resolved yet (the state git keeps
+/// of them does not travel) and one with an untracked repository inside it
+/// (packed, it would be an empty folder).
 pub fn capture(cwd: &Path) -> Result<Checkout, String> {
     let root =
         git_text(cwd, &["rev-parse", "--show-toplevel"]).ok_or("not inside a git repository")?;
     let root = PathBuf::from(root);
     let head = git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"])
         .ok_or("this repository has no commits yet")?;
-    if root.join(".gitmodules").exists() {
+    let (tracked, gitlink) = index(&root)?;
+    if gitlink || root.join(".gitmodules").exists() {
         return Err(
             "this repository uses submodules, which visdom cannot carry to a remote session".into(),
         );
     }
-    if uses_lfs(&root)? {
+    if uses_lfs(&root, &tracked)? {
         return Err(
             "this repository uses Git LFS, which visdom cannot carry to a remote session".into(),
         );
     }
     // Before anything else is read: a change from here on shows when it is
     // taken again once the checkout is packed.
-    let (fingerprint, untracked) = work_tree(&root)?;
+    let WorkTree {
+        fingerprint,
+        untracked,
+        unmerged,
+        nested,
+    } = work_tree(&root)?;
+    if unmerged {
+        return Err(unresolved(&root));
+    }
+    if let Some(nested) = nested.first() {
+        return Err(format!(
+            "{} is a git repository inside this one, which visdom cannot carry to a remote \
+             session; ignore it or move it out",
+            shown_path(nested)
+        ));
+    }
     let branch = git_text(&root, &["symbolic-ref", "--short", "-q", "HEAD"]);
     let upstream = git_text(
         &root,
@@ -258,14 +357,13 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
         .as_ref()
         .and_then(|_| git_text(&root, &["rev-list", "--count", "@{u}..HEAD"]))
         .and_then(|n| n.parse().ok());
-    let remote = branch
+    // The branch's remote, else `origin`: a branch tracking a local one
+    // (`.`) or a remote since removed has no URL of its own.
+    let remote_url = branch
         .as_ref()
         .and_then(|b| git_text(&root, &["config", &format!("branch.{b}.remote")]))
-        .or_else(|| {
-            git_text(&root, &["remote", "get-url", "origin"]).map(|_| "origin".to_string())
-        });
-    let remote_url = remote
         .and_then(|r| git_text(&root, &["remote", "get-url", &r]))
+        .or_else(|| git_text(&root, &["remote", "get-url", "origin"]))
         .map(|u| strip_userinfo(&u));
     // Fixed prefixes, normal context and no color/external/textconv, so user
     // config cannot change what `git apply` must read. Against the commit
@@ -440,6 +538,24 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_branch_whose_remote_has_no_url_falls_back_to_origin() {
+        // Tracking a local branch (stacked branches), or a removed remote.
+        for remote in [".", "gone"] {
+            let dir = repo();
+            let p = dir.path();
+            run(p, &["remote", "add", "origin", "git@github.com:o/r.git"]);
+            run(p, &["checkout", "-q", "-b", "feat/x"]);
+            run(p, &["config", "branch.feat/x.remote", remote]);
+            run(p, &["config", "branch.feat/x.merge", "refs/heads/main"]);
+            assert_eq!(
+                capture(p).unwrap().remote_url.as_deref(),
+                Some("git@github.com:o/r.git"),
+                "branch remote {remote:?}"
+            );
+        }
+    }
+
+    #[test]
     fn detached_head_has_no_branch() {
         let dir = repo();
         run(dir.path(), &["checkout", "-q", "--detach"]);
@@ -464,6 +580,108 @@ pub(super) mod tests {
         fs::write(dir.path().join(".gitmodules"), "[submodule \"s\"]\n").unwrap();
         assert_eq!(
             capture(dir.path()).unwrap_err(),
+            "this repository uses submodules, which visdom cannot carry to a remote session"
+        );
+    }
+
+    /// A repository whose `main` and branch `other` both changed `a.txt`.
+    fn diverged() -> tempfile::TempDir {
+        let dir = repo();
+        let p = dir.path();
+        run(p, &["checkout", "-q", "-b", "other"]);
+        fs::write(p.join("a.txt"), "other\n").unwrap();
+        run(p, &["commit", "-q", "-am", "other"]);
+        run(p, &["checkout", "-q", "main"]);
+        fs::write(p.join("a.txt"), "main\n").unwrap();
+        run(p, &["commit", "-q", "-am", "main"]);
+        dir
+    }
+
+    /// Runs git expecting it to stop on a conflict.
+    fn conflicts(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "git {args:?} did not conflict");
+    }
+
+    #[test]
+    fn refuses_a_merge_with_conflicts() {
+        let dir = diverged();
+        conflicts(dir.path(), &["merge", "-q", "other"]);
+        assert_eq!(
+            capture(dir.path()).unwrap_err(),
+            "this checkout has unresolved conflicts; finish or abort the merge first"
+        );
+    }
+
+    #[test]
+    fn refuses_a_rebase_or_cherry_pick_with_conflicts() {
+        let dir = diverged();
+        conflicts(dir.path(), &["rebase", "-q", "other"]);
+        assert_eq!(
+            capture(dir.path()).unwrap_err(),
+            "this checkout has unresolved conflicts; finish or abort the rebase first"
+        );
+        let dir = diverged();
+        conflicts(dir.path(), &["cherry-pick", "other"]);
+        assert_eq!(
+            capture(dir.path()).unwrap_err(),
+            "this checkout has unresolved conflicts; finish or abort the cherry-pick first"
+        );
+    }
+
+    #[test]
+    fn a_merge_with_its_conflicts_resolved_is_read() {
+        let dir = diverged();
+        conflicts(dir.path(), &["merge", "-q", "other"]);
+        fs::write(dir.path().join("a.txt"), "both\n").unwrap();
+        run(dir.path(), &["add", "a.txt"]);
+        assert!(capture(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn refuses_an_untracked_repository_inside_the_checkout() {
+        let dir = repo();
+        let nested = dir.path().join("vendor/lib");
+        fs::create_dir_all(&nested).unwrap();
+        run(&nested, &["init", "-q"]);
+        fs::write(nested.join("lib.rs"), "code").unwrap();
+        assert_eq!(
+            capture(dir.path()).unwrap_err(),
+            "vendor/lib/ is a git repository inside this one, which visdom cannot carry \
+             to a remote session; ignore it or move it out"
+        );
+    }
+
+    #[test]
+    fn an_untracked_repository_is_named_with_its_control_characters_escaped() {
+        let dir = repo();
+        let nested = dir.path().join("x\x1b[2J\r\ny");
+        fs::create_dir(&nested).unwrap();
+        run(&nested, &["init", "-q"]);
+        let err = capture(dir.path()).unwrap_err();
+        assert!(
+            err.starts_with(r#""x\u{1b}[2J\r\ny/" is a git repository"#),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn refuses_a_gitlink_without_gitmodules() {
+        let dir = repo();
+        let p = dir.path();
+        let head = String::from_utf8(git(p, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        let cacheinfo = format!("160000,{},vendor/sub", head.trim());
+        run(p, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        run(p, &["commit", "-q", "-m", "gitlink"]);
+        assert!(!p.join(".gitmodules").exists());
+        assert_eq!(
+            capture(p).unwrap_err(),
             "this repository uses submodules, which visdom cannot carry to a remote session"
         );
     }
@@ -545,7 +763,7 @@ pub(super) mod tests {
         let names = status_paths(b"? bad\xff.txt\0? ok.txt\0");
         assert_eq!(names.len(), 2);
         assert_eq!(names[0].0.as_os_str().as_bytes(), raw);
-        assert_eq!(names[1], (PathBuf::from("ok.txt"), true));
+        assert_eq!(names[1], (PathBuf::from("ok.txt"), Listed::Untracked));
     }
 
     #[test]
@@ -559,10 +777,10 @@ pub(super) mod tests {
         assert_eq!(
             status_paths(status.as_bytes()),
             [
-                (PathBuf::from("a b.txt"), false),
-                (PathBuf::from("new name.txt"), false),
-                (PathBuf::from("c.txt"), false),
-                (PathBuf::from("d e.txt"), true),
+                (PathBuf::from("a b.txt"), Listed::Tracked),
+                (PathBuf::from("new name.txt"), Listed::Tracked),
+                (PathBuf::from("c.txt"), Listed::Unmerged),
+                (PathBuf::from("d e.txt"), Listed::Untracked),
             ]
         );
     }
