@@ -849,6 +849,45 @@ mod attach {
     }
 
     #[test]
+    fn a_login_to_another_instance_made_during_an_attach_is_not_sent_to_this_one() {
+        // While attached, the developer logged in to another Visdom
+        // instance in another terminal: its token is not this
+        // Orchestrator's to see.
+        let elsewhere = jwt(serde_json::json!({"aud": ["orchestrator"], "elsewhere": true}));
+        let (close, closing) = std::sync::mpsc::channel();
+        let orchestrator = Orchestrator::start_taking(
+            Some(r#"{"status":"Completed","title":"fix it"}"#),
+            Some(elsewhere.clone()),
+            closing_on(closing),
+        );
+        let sb = Sandbox::new();
+        let on = attach_to(&sb, &orchestrator, &[FIRST]);
+        wait_for("the relay", || {
+            orchestrator.seen().iter().any(|s| s.starts_with("WS "))
+        });
+        sb.log_in("https://other.example.com/", &elsewhere);
+        close.send(()).unwrap();
+        let (status, err) = on.finish();
+        assert_eq!(status.code(), Some(1), "{err}");
+        assert!(
+            !orchestrator
+                .seen()
+                .iter()
+                .any(|s| s.starts_with("GET /api/v1/chat_sessions/")),
+            "{:?}",
+            orchestrator.seen()
+        );
+        assert!(
+            err.contains("may still be running")
+                && err.contains("its status could not be looked up")
+                && err.contains("another Visdom instance")
+                && err.contains("https://other.example.com")
+                && err.contains("attach again"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn a_status_that_cannot_be_looked_up_after_the_relay_closed_says_why() {
         let (close, closing) = std::sync::mpsc::channel();
         let orchestrator = Orchestrator::start_taking(
