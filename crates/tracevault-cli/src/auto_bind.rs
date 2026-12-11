@@ -304,8 +304,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn within_gives_up_on_a_future_that_outlives_the_cap() {
+        // The deadline is 10 s away, so the 20 ms cap is the whole budget and
+        // no scheduling pause before `within` can spend it.
+        let got = within(
+            later(),
+            Duration::from_millis(20),
+            std::future::pending::<()>(),
+        )
+        .await;
+
+        assert_eq!(got, Err(Late::TimedOut));
+    }
+
+    #[tokio::test]
     async fn within_gives_up_on_a_future_that_outlives_the_deadline() {
-        let soon = Instant::now() + Duration::from_millis(20);
+        // Half a second of headroom: only a pause that long between here and
+        // `within` would turn this into `Spent`.
+        let soon = Instant::now() + Duration::from_millis(500);
 
         let got = within(soon, LOOKUP_TIMEOUT, std::future::pending::<()>()).await;
 
