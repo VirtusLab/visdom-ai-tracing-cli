@@ -275,6 +275,42 @@ fn push_takes_the_session_asked_for_and_the_title_given() {
 }
 
 #[test]
+fn the_folder_is_the_repository_root_and_the_transcript_this_folders() {
+    let sb = Sandbox::new();
+    let repo = checkout();
+    let root = repo.path().canonicalize().unwrap();
+    let sub = root.join("src");
+    fs::create_dir_all(&sub).unwrap();
+    // Sessions of the repository's root are not this folder's.
+    transcript(&sb, &root, OTHER_SESSION, "At the root");
+    transcript(&sb, &sub, SESSION, "In src");
+    let server = orchestrator(&created());
+
+    let output = push(&sb, &server, &sub, &["--yes"]).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let requests = server.requests();
+    let entries = uploaded(&requests[2].raw_body);
+    let manifest = &entries
+        .iter()
+        .find(|(n, _)| n == "manifest.json")
+        .unwrap()
+        .1;
+    let manifest: serde_json::Value = serde_json::from_slice(manifest).unwrap();
+    assert_eq!(manifest["claude"]["session_id"], SESSION);
+    assert_eq!(
+        manifest["claude"]["original_cwd"],
+        sub.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        manifest["claude"]["repo_root"],
+        root.to_string_lossy().as_ref()
+    );
+    let body: serde_json::Value = serde_json::from_str(&requests[3].body).unwrap();
+    assert_eq!(body["handoff"]["workdir"], root.to_string_lossy().as_ref());
+    assert_eq!(body["title"], "In src");
+}
+
+#[test]
 fn push_without_a_transcript_for_this_folder_sends_nothing() {
     let sb = Sandbox::new();
     let repo = checkout();
@@ -355,6 +391,36 @@ fn a_file_that_cannot_be_packed_is_named_escaped_and_nothing_is_sent() {
         "{err}"
     );
     assert_eq!(server.routes(), [PROJECTS, AGENTS]);
+    assert_eq!(stdout(&output), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_transcript_is_an_error_before_the_orchestrator_is_asked() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let repo = checkout();
+    let root = repo.path().canonicalize().unwrap();
+    transcript(&sb, &root, SESSION, "Fix the parser");
+    let jsonl = claude_dir(&sb)
+        .join("projects")
+        .join(encode(&root))
+        .join(format!("{SESSION}.jsonl"));
+    fs::set_permissions(&jsonl, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&jsonl).is_ok() {
+        // Root reads it all the same.
+        return;
+    }
+    let server = orchestrator(&created());
+
+    let output = push(&sb, &server, &root, &["--yes"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.starts_with("visdom push: cannot read ") && err.contains(&format!("{SESSION}.jsonl")),
+        "{err}"
+    );
+    assert!(server.routes().is_empty(), "{:?}", server.routes());
     assert_eq!(stdout(&output), "");
 }
 

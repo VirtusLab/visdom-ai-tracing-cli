@@ -187,14 +187,15 @@ impl Problem {
     }
 
     /// `answered {status} ({code}): {detail}`, the code and the detail when
-    /// the body has them.
+    /// the body has them, escaped as [`crate::remote::shown`] does.
     pub(crate) fn answered(&self, status: u16) -> String {
+        use crate::remote::shown;
         let mut message = format!("answered {status}");
         if let Some(code) = &self.code {
-            message.push_str(&format!(" ({code})"));
+            message.push_str(&format!(" ({})", shown(code)));
         }
         if let Some(detail) = &self.detail {
-            message.push_str(&format!(": {detail}"));
+            message.push_str(&format!(": {}", shown(detail)));
         }
         message
     }
@@ -795,6 +796,24 @@ pub async fn choose_agent(
 mod tests {
     use super::*;
     use crate::test_http::MockServer;
+
+    #[test]
+    fn a_problems_code_and_detail_are_escaped_and_plain_text_kept() {
+        let problem = Problem {
+            code: Some("runs.no_capacity".into()),
+            detail: Some("no room for another pod".into()),
+        };
+        assert_eq!(
+            problem.answered(503),
+            "answered 503 (runs.no_capacity): no room for another pod"
+        );
+        let problem = Problem {
+            code: Some("x\x1b[2J".into()),
+            detail: Some("no\r\nfake line".into()),
+        };
+        let said = problem.answered(503);
+        assert!(!said.chars().any(char::is_control), "{said:?}");
+    }
 
     fn orchestrator(server: &MockServer) -> Orchestrator {
         Orchestrator::new(&format!("{}/", server.url), "tok-1")

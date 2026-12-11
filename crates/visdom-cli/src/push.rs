@@ -519,21 +519,20 @@ pub fn send(
 /// What is printed on stdout once the chat exists: its id, its page, and
 /// how to attach to it.
 pub fn created(base: &str, id: &str) -> String {
+    // The page from the id as it is, escaped once as a whole.
+    let page = shown(&orchestrator::chat_url(base, id));
     let id = shown(id);
-    format!(
-        "Remote session {id}: {}\nAttach to it with: visdom remote attach {id}\n",
-        shown(&orchestrator::chat_url(base, &id))
-    )
+    format!("Remote session {id}: {page}\nAttach to it with: visdom remote attach {id}\n")
 }
 
 /// The error for a chat whose pod did not start.
 pub fn pod_not_started(base: &str, id: &str, why: &str) -> String {
+    let page = shown(&orchestrator::chat_url(base, id));
     let id = shown(id);
     format!(
         "remote session {id} was created, but its pod did not start: {}. Retry from its page \
-         ({}) or with `visdom remote attach {id}`, or end it with `visdom remote stop {id}`",
+         ({page}) or with `visdom remote attach {id}`, or end it with `visdom remote stop {id}`",
         shown(why),
-        shown(&orchestrator::chat_url(base, &id))
     )
 }
 
@@ -1094,32 +1093,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_folder_is_the_repository_root_and_the_transcript_this_folders() {
-        let repo = repo();
-        let root = repo.path().canonicalize().unwrap();
-        let sub = root.join("src");
-        fs::create_dir_all(&sub).unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        write_transcript(claude.path(), &sub, "abc-1");
-        let env = env_in(&sub, config.path());
-        // A folder the Orchestrator takes: a system temp dir is under /tmp
-        // on Linux, which it reserves.
-        match prepare(&env, &options(true, false), claude.path()) {
-            Ok(local) => {
-                assert_eq!(
-                    local.workdir,
-                    Workdir::Path(root.to_string_lossy().into_owned())
-                );
-                assert_eq!(local.cwd, sub);
-                assert_eq!(local.transcript.unwrap().id, "abc-1");
-                assert_eq!(local.project, None);
-            }
-            Err(e) => assert!(e.message().contains("reserves"), "{e:?}"),
-        }
-    }
-
     const PROJECTS: &str = "GET /api/v1/projects";
     const AGENTS: &str = "GET /api/v1/agents?project_id=P1&mode=agent";
     const UPLOAD: &str = "POST /api/v1/projects/P1/attachments";
@@ -1455,6 +1428,21 @@ mod tests {
         .unwrap_err();
         assert!(err.message().contains("`fixer`"), "{err:?}");
         assert_eq!(server.routes(), [PROJECTS, AGENTS]);
+    }
+
+    #[test]
+    fn the_page_of_an_id_with_control_characters_is_escaped_once() {
+        let forged = "C1\x1b[2J";
+        let page = r#""https://o.example.com/orchestrator/operate/chats/C1\u{1b}[2J""#;
+        assert_eq!(
+            created("https://o.example.com", forged),
+            format!(
+                "Remote session \"C1\\u{{1b}}[2J\": {page}\n\
+                 Attach to it with: visdom remote attach \"C1\\u{{1b}}[2J\"\n"
+            )
+        );
+        let msg = pod_not_started("https://o.example.com", forged, "quota exceeded");
+        assert!(msg.contains(&format!("({page})")), "{msg}");
     }
 
     #[test]
