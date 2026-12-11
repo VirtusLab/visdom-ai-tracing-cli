@@ -1152,7 +1152,9 @@ mod tests {
     #[test]
     fn the_page_of_an_id_with_control_characters_is_escaped_once() {
         let forged = "C1\x1b[2J";
-        let page = r#""https://o.example.com/orchestrator/operate/chats/C1\u{1b}[2J""#;
+        // The id is percent-encoded into the link, so the link needs no
+        // escaping and stays one a terminal can open.
+        let page = "https://o.example.com/orchestrator/operate/chats/C1%1B%5B2J";
         assert_eq!(
             created("https://o.example.com", forged),
             format!(
