@@ -913,29 +913,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_folder_is_the_repository_root_and_the_transcript_this_folders() {
-        let repo = repo();
-        let root = repo.path().canonicalize().unwrap();
-        let sub = root.join("src");
-        fs::create_dir_all(&sub).unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        write_transcript(claude.path(), &sub, "abc-1");
-        let env = env_in(&sub, config.path());
-        // A folder the Orchestrator takes: a system temp dir is under /tmp
-        // on Linux, which it reserves.
-        match prepare(&env, &options(true, false), claude.path()) {
-            Ok(local) => {
-                assert_eq!(local.workdir, root.to_string_lossy());
-                assert_eq!(local.cwd, sub);
-                assert_eq!(local.transcript.id, "abc-1");
-                assert_eq!(local.project, None);
-            }
-            Err(e) => assert!(e.message().contains("reserves"), "{e:?}"),
-        }
-    }
-
     const PROJECTS: &str = "GET /api/v1/projects";
     const AGENTS: &str = "GET /api/v1/agents?project_id=P1&mode=agent";
     const UPLOAD: &str = "POST /api/v1/projects/P1/attachments";

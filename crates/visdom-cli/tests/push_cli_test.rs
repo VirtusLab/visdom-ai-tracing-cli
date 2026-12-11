@@ -275,6 +275,42 @@ fn push_takes_the_session_asked_for_and_the_title_given() {
 }
 
 #[test]
+fn the_folder_is_the_repository_root_and_the_transcript_this_folders() {
+    let sb = Sandbox::new();
+    let repo = checkout();
+    let root = repo.path().canonicalize().unwrap();
+    let sub = root.join("src");
+    fs::create_dir_all(&sub).unwrap();
+    // Sessions of the repository's root are not this folder's.
+    transcript(&sb, &root, OTHER_SESSION, "At the root");
+    transcript(&sb, &sub, SESSION, "In src");
+    let server = orchestrator(&created());
+
+    let output = push(&sb, &server, &sub, &["--yes"]).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let requests = server.requests();
+    let entries = uploaded(&requests[2].raw_body);
+    let manifest = &entries
+        .iter()
+        .find(|(n, _)| n == "manifest.json")
+        .unwrap()
+        .1;
+    let manifest: serde_json::Value = serde_json::from_slice(manifest).unwrap();
+    assert_eq!(manifest["claude"]["session_id"], SESSION);
+    assert_eq!(
+        manifest["claude"]["original_cwd"],
+        sub.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        manifest["claude"]["repo_root"],
+        root.to_string_lossy().as_ref()
+    );
+    let body: serde_json::Value = serde_json::from_str(&requests[3].body).unwrap();
+    assert_eq!(body["handoff"]["workdir"], root.to_string_lossy().as_ref());
+    assert_eq!(body["title"], "In src");
+}
+
+#[test]
 fn push_without_a_transcript_for_this_folder_sends_nothing() {
     let sb = Sandbox::new();
     let repo = checkout();
