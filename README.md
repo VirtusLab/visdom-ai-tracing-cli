@@ -981,8 +981,8 @@ visdom remote ps
 
 The Orchestrator takes a Visdom account login (`visdom login`), not an API key. A key
 (`VISDOM_API_KEY` or `TRACEVAULT_API_KEY` in the environment, which wins over your login, or
-`api_key` in `.visdom/tracing.toml`) is refused, with what to unset; no login at all is refused
-with how to log in. The login's token must also carry the Orchestrator's audience,
+`api_key` in `.visdom/tracing.toml`) is refused, with what to unset, even when no tracing server
+address goes with it; no login at all is refused with how to log in. The login's token must also carry the Orchestrator's audience,
 `orchestrator`; `visdom` reads the token's audiences and stops with what is missing instead of
 sending a request the Orchestrator would refuse with a bare 401. Before a command calls the
 Orchestrator it refreshes the token when less than ten minutes of it are left, so an upload does
@@ -996,6 +996,10 @@ A session runs in an Orchestrator project, as one of its agents. The project is 
 2. `project` under `[orchestrator]` in the checkout's `.visdom/config.toml`;
 3. the same in the user config;
 4. the only project open to you (archived ones do not count).
+
+A value from the flag or a config is matched against the projects open to you: an exact id
+first, then a slug, then a name that only one project has. A name that several projects share is
+refused as ambiguous, with their slugs; name one of them by its slug or id instead.
 
 ```toml
 # .visdom/config.toml
@@ -1036,7 +1040,8 @@ One terminal is attached at a time: a second one that attaches takes over, and t
 `Detached: another terminal attached to remote session …`. When the session ends it says so
 (`Remote session … ended (Completed).`); a connection that drops otherwise is an error that says
 how to attach again. Only the developer who started a session can attach to it. It needs a
-terminal on standard input.
+terminal on standard input and on standard output: with either redirected it stops before
+connecting.
 
 #### `visdom remote stop <id> [--yes]`
 
@@ -1081,7 +1086,7 @@ Push to https://orchestrator.example.com, project payments, agent coder v3
               src/build.rs
   untracked   1 file, 2 KB
                   2 KB  notes.txt
-  transcript  5f3c2a10 "Fix the flaky build", 412 KB
+  transcript  5f3c2a10 "Fix the flaky build", 412 KB, plus 6 files, 1.3 MB in its folder
   folder      /Users/me/src/api (in the remote session)
   bundle      188 KB of 25.0 MB
 Send this to the Orchestrator? [y/N]

@@ -330,6 +330,33 @@ fn an_api_key_is_refused_before_the_orchestrator_is_asked() {
 }
 
 #[test]
+fn an_api_key_without_a_tracing_server_is_refused_as_an_api_key() {
+    // The key alone: no server URL to use it with. The Orchestrator would
+    // not take it with one either, so setting VISDOM_SERVER_URL is not the
+    // way out.
+    let server = MockServer::start(&[(LIST, 200, THREE_SESSIONS)]);
+    let sb = Sandbox::new();
+    let output = sb
+        .visdom(sb.repo.path())
+        .args(["remote", "ps"])
+        .env("VISDOM_API_KEY", "tvk_test")
+        .env("VISDOM_ORCHESTRATOR_URL", &server.url)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    let err = stderr(&output);
+    assert!(
+        err.starts_with("visdom remote ps: ")
+            && err.contains("API key")
+            && err.contains("unset VISDOM_API_KEY"),
+        "{err}"
+    );
+    assert!(!err.contains("VISDOM_SERVER_URL"), "{err}");
+    assert!(server.routes().is_empty(), "{:?}", server.routes());
+}
+
+#[test]
 fn a_login_without_the_orchestrators_audience_is_refused_before_it_is_asked() {
     let server = MockServer::start(&[(LIST, 200, THREE_SESSIONS)]);
     let sb = Sandbox::new();

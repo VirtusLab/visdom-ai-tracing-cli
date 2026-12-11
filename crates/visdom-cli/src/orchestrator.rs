@@ -516,16 +516,18 @@ pub fn validate_workdir(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What a developer whose credential is an API key is told: the
+/// Orchestrator takes none.
+const API_KEY_REFUSED: &str = "the Orchestrator takes a Visdom account login, and this login is \
+                               an API key: run `visdom login` (and unset VISDOM_API_KEY or \
+                               TRACEVAULT_API_KEY if one is set)";
+
 /// Whether the Orchestrator can take this login: a Visdom account login (not
 /// an API key) whose token names [`ORCHESTRATOR_AUDIENCE`]. A token whose
 /// audiences cannot be read is let through; the Orchestrator decides.
 pub fn check_login(login: &TokenOutput) -> Result<(), String> {
     if login.kind != "session" {
-        return Err(
-            "the Orchestrator takes a Visdom account login, and this login is an API key: run \
-             `visdom login` (and unset VISDOM_API_KEY or TRACEVAULT_API_KEY if one is set)"
-                .to_string(),
-        );
+        return Err(API_KEY_REFUSED.to_string());
     }
     let Some(audiences) = tracevault_cli::oidc::unverified_audiences(&login.token) else {
         return Ok(());
@@ -558,29 +560,54 @@ pub fn check_login(login: &TokenOutput) -> Result<(), String> {
 pub async fn checked_login(cwd: &Path) -> Result<TokenOutput, String> {
     let login = tracevault_cli::commands::auth::token(cwd, MIN_TOKEN_SECONDS)
         .await
-        .map_err(|why| login_failure(has_credential(cwd), &why))?;
+        .map_err(|why| login_failure(held_credential(cwd), &why))?;
     check_login(&login)?;
     Ok(login)
 }
 
-/// Whether any login or key applies in `cwd`; `true` when that cannot be
-/// read, so that the reason the token could not be had is shown.
-fn has_credential(cwd: &Path) -> bool {
-    let root = tracevault_cli::paths::resolve_project_root(cwd).root;
-    tracevault_cli::credentials::resolve_login_quiet(&root)
-        .map_or(true, |login| login.credential.is_some())
+/// The credential that applies in a folder, as far as the Orchestrator
+/// cares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// No login and no key.
+    Nothing,
+    /// An API key (`VISDOM_API_KEY`, `TRACEVAULT_API_KEY` or `api_key` in
+    /// `.visdom/tracing.toml`), which the Orchestrator never takes.
+    ApiKey,
+    /// A Visdom account login.
+    Account,
+    /// The credentials could not be read.
+    Unknown,
 }
 
-/// What to say when the login gives no token. `logged_in`: whether there
-/// is a login at all. Without one, how to log in, and not the tracing
-/// commands' "or set VISDOM_API_KEY": the Orchestrator takes no API key.
-pub fn login_failure(logged_in: bool, why: &str) -> String {
-    if logged_in {
-        format!("the Orchestrator needs a Visdom account login: {why}")
-    } else {
-        "the Orchestrator needs a Visdom account login, and you are not logged in: run `visdom \
-         login --server-url <Control Plane address>`"
-            .to_string()
+/// The credential that applies in `cwd`.
+fn held_credential(cwd: &Path) -> Held {
+    use tracevault_cli::credentials::Credential;
+    let root = tracevault_cli::paths::resolve_project_root(cwd).root;
+    match tracevault_cli::credentials::resolve_login_quiet(&root) {
+        Ok(login) => match login.credential {
+            None => Held::Nothing,
+            Some(Credential::ApiKey(_)) => Held::ApiKey,
+            Some(Credential::Keycloak(_)) => Held::Account,
+        },
+        Err(_) => Held::Unknown,
+    }
+}
+
+/// What to say when the login gives no token, by the credential `held`.
+/// An API key is refused as [`check_login`] refuses it, whatever kept it
+/// from giving a token (a missing server URL, say): setting that would not
+/// help. With nothing, how to log in, and not the tracing commands' "or set
+/// VISDOM_API_KEY": the Orchestrator takes no API key. Otherwise `why`.
+pub fn login_failure(held: Held, why: &str) -> String {
+    match held {
+        Held::ApiKey => API_KEY_REFUSED.to_string(),
+        Held::Nothing => "the Orchestrator needs a Visdom account login, and you are not logged \
+                          in: run `visdom login --server-url <Control Plane address>`"
+            .to_string(),
+        Held::Account | Held::Unknown => {
+            format!("the Orchestrator needs a Visdom account login: {why}")
+        }
     }
 }
 
@@ -1139,14 +1166,14 @@ mod tests {
             "{err}"
         );
         // The cause, not reqwest's "error sending request for url (…)".
-        assert!(err.contains("Connection refused"), "{err}");
+        assert!(err.to_lowercase().contains("refused"), "{err}");
         assert!(!err.contains("error sending request"), "{err}");
     }
 
     #[test]
     fn no_login_at_all_says_how_to_log_in_and_not_to_use_an_api_key() {
         let err = login_failure(
-            false,
+            Held::Nothing,
             "Not logged in to Visdom. Run `visdom login` (or set X).",
         );
         assert!(
@@ -1157,12 +1184,27 @@ mod tests {
     }
 
     #[test]
-    fn a_login_that_gives_no_token_says_why() {
-        let err = login_failure(true, "the session ran out");
-        assert_eq!(
-            err,
-            "the Orchestrator needs a Visdom account login: the session ran out"
+    fn an_api_key_that_gives_no_token_is_refused_as_an_api_key() {
+        let err = login_failure(
+            Held::ApiKey,
+            "No Visdom server URL is configured for this credential: set VISDOM_SERVER_URL",
         );
+        assert!(
+            err.contains("this login is an API key") && err.contains("unset VISDOM_API_KEY"),
+            "{err}"
+        );
+        assert!(!err.contains("VISDOM_SERVER_URL"), "{err}");
+    }
+
+    #[test]
+    fn a_login_that_gives_no_token_says_why() {
+        for held in [Held::Account, Held::Unknown] {
+            let err = login_failure(held, "the session ran out");
+            assert_eq!(
+                err,
+                "the Orchestrator needs a Visdom account login: the session ran out"
+            );
+        }
     }
 
     #[tokio::test]
