@@ -13,16 +13,18 @@
 //! for two, so the relay answers pings while nobody types.
 //!
 //! The relay is a blocking `tungstenite` socket on the calling thread; the
-//! keyboard is read on a thread of its own. The terminal is in raw mode for
-//! the relay and is put back however it ends: detached, an error, a panic
-//! or a signal. Ctrl-\ ([`DETACH_KEY`]) detaches and leaves the session
-//! running.
+//! keyboard is read on a thread of its own, which is stopped and joined
+//! before the relay returns. Sending is bounded: a connection that takes
+//! nothing for [`SEND_TIMEOUT`] ends the relay. The terminal is in raw mode
+//! for the relay and is put back however it ends: detached, an error, a
+//! panic or a signal. Ctrl-\ ([`DETACH_KEY`]) detaches and leaves the
+//! session running.
 
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use tungstenite::client::IntoClientRequest;
@@ -48,6 +50,18 @@ const SIZE_POLL: Duration = Duration::from_millis(200);
 pub const TAKEOVER_MESSAGE: &str = "detached: another terminal attached";
 /// The size sent when the terminal's own cannot be read.
 const DEFAULT_SIZE: (u16, u16) = (24, 80);
+/// How long the connection may accept nothing of what is sent before the
+/// relay gives up on it.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long closing the connection may take when the relay ends from this
+/// side.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the start of an escape sequence is held back, waiting for the
+/// rest of it in the next read, before it is sent as it is (a lone Escape
+/// key).
+const ESCAPE_WAIT: Duration = Duration::from_millis(25);
+/// The longest start of an escape sequence held back.
+const MAX_HELD: usize = 32;
 
 /// How an attached session came to an end.
 #[derive(Debug, PartialEq, Eq)]
@@ -60,6 +74,9 @@ pub enum Ended {
     /// The Orchestrator closed the connection, or it dropped; the text says
     /// how.
     Closed(String),
+    /// What the session showed could not be written here (standard output
+    /// closed, a full disk); the text says why. The session keeps running.
+    LocalOutput(String),
 }
 
 /// The relay's address: `http` becomes `ws`, `https` becomes `wss`.
@@ -98,6 +115,10 @@ fn status_in(problem: &Problem, body: &[u8]) -> Option<String> {
     value.get("status")?.as_str().and_then(named)
 }
 
+/// The Orchestrator's code for a terminal refused to anybody but the chat's
+/// creator (`ChatError::Forbidden`).
+const NOT_THE_CREATOR: &str = "chat.creator_only";
+
 /// What a refused handshake means, in the developer's words.
 pub fn refusal(id: &str, status: u16, body: &[u8]) -> String {
     let problem = Problem::from_body(body);
@@ -107,7 +128,10 @@ pub fn refusal(id: &str, status: u16, body: &[u8]) -> String {
             "your role in the project of remote session {id} does not allow posting to its \
              chat, which attaching needs"
         ),
-        403 => format!(
+        // What the Orchestrator answers a developer who is not the chat's
+        // creator. Any other 403, or one whose body did not come with the
+        // headers, is told as it was answered.
+        403 if problem.code.as_deref() == Some(NOT_THE_CREATOR) => format!(
             "remote session {id} is not yours: only the developer who started it can attach"
         ),
         404 => format!("the Orchestrator has no remote session {id} of yours"),
@@ -139,11 +163,23 @@ type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStre
 pub struct Connection {
     socket: Socket,
     control: TcpStream,
+    /// How long the connection may accept nothing of what is sent.
+    send_timeout: Duration,
 }
 
 /// Opens the relay to session `id` of the Orchestrator at `base`. A refusal
 /// before the upgrade is an error in the developer's words ([`refusal`]).
 pub fn connect(base: &str, token: &str, id: &str) -> Result<Connection, String> {
+    connect_with_timeout(base, token, id, HANDSHAKE_TIMEOUT)
+}
+
+/// [`connect`], the upgrade given `timeout` to finish.
+fn connect_with_timeout(
+    base: &str,
+    token: &str,
+    id: &str,
+    timeout: Duration,
+) -> Result<Connection, String> {
     let url = terminal_url(base, id);
     let mut request = url
         .as_str()
@@ -194,21 +230,30 @@ pub fn connect(base: &str, token: &str, id: &str) -> Result<Connection, String> 
         }))
     })?;
     let _ = tcp.set_nodelay(true);
-    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))
-        .and_then(|()| tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT)))
+    tcp.set_read_timeout(Some(timeout))
+        .and_then(|()| tcp.set_write_timeout(Some(timeout)))
         .map_err(unreachable)?;
     let control = tcp.try_clone().map_err(unreachable)?;
+    let timed_out = || {
+        format!(
+            "the Orchestrator at {base} did not open the terminal within {} s",
+            timeout.as_secs()
+        )
+    };
     match tungstenite::client_tls_with_config(request, tcp, None, None) {
-        Ok((socket, _)) => Ok(Connection { socket, control }),
+        Ok((socket, _)) => Ok(Connection {
+            socket,
+            control,
+            send_timeout: SEND_TIMEOUT,
+        }),
         Err(tungstenite::HandshakeError::Failure(WsError::Http(response))) => {
             let body = response.body().clone().unwrap_or_default();
             Err(refusal(id, response.status().as_u16(), &body))
         }
+        // A read that timed out surfaces as an interrupted handshake.
+        Err(tungstenite::HandshakeError::Interrupted(_)) => Err(timed_out()),
         Err(tungstenite::HandshakeError::Failure(WsError::Io(e))) if is_timeout(&e) => {
-            Err(format!(
-                "the Orchestrator at {base} did not open the terminal within {} s",
-                HANDSHAKE_TIMEOUT.as_secs()
-            ))
+            Err(timed_out())
         }
         Err(e) => Err(format!(
             "could not open the terminal of remote session {id} at {base}: {e}"
@@ -229,19 +274,34 @@ pub fn relay(
     let Connection {
         mut socket,
         control,
+        send_timeout,
     } = connection;
-    let _ = control.set_write_timeout(None);
+    // Never unbounded: a connection that stopped taking what is sent would
+    // otherwise hold the terminal, raw and deaf to Ctrl-C, for good.
+    let _ = control.set_write_timeout(Some(send_timeout));
     let _ = control.set_read_timeout(Some(POLL));
     let closed = |e: WsError| {
         Ended::Closed(match e {
             WsError::ConnectionClosed | WsError::AlreadyClosed => "the connection closed".into(),
+            WsError::Io(e) if is_timeout(&e) => format!(
+                "the connection stopped accepting input: nothing could be sent for {} s",
+                send_timeout.as_secs()
+            ),
             other => format!("the connection broke: {other}"),
         })
     };
-    let detach = |socket: &mut Socket| {
+    // Closing from this side, briefly: the relay is over either way.
+    let close = |socket: &mut Socket| {
+        let _ = control.set_write_timeout(Some(CLOSE_TIMEOUT));
         let _ = socket.close(None);
         let _ = socket.flush();
-        Ended::Detached
+    };
+    let send = |socket: &mut Socket, keys: Vec<u8>| {
+        if keys.is_empty() {
+            Ok(())
+        } else {
+            socket.send(Message::Binary(keys.into()))
+        }
     };
     // The first thing the pod's terminal hears: its size.
     let mut last_size = size();
@@ -250,24 +310,37 @@ pub fn relay(
         return closed(e);
     }
     let mut last_size_check = Instant::now();
+    let mut scanner = DetachScanner::default();
+    let mut held_since: Option<Instant> = None;
     loop {
         loop {
             match input.try_recv() {
                 Ok(chunk) => {
-                    let (keys, detached) = split_at_detach(&chunk);
-                    if !keys.is_empty() {
-                        if let Err(e) = socket.send(Message::Binary(keys.to_vec().into())) {
-                            return closed(e);
-                        }
+                    let (keys, detached) = scanner.feed(&chunk);
+                    if let Err(e) = send(&mut socket, keys) {
+                        return closed(e);
                     }
                     if detached {
-                        return detach(&mut socket);
+                        close(&mut socket);
+                        return Ended::Detached;
                     }
+                    held_since = scanner.holding().then(Instant::now);
                 }
                 Err(TryRecvError::Empty) => break,
                 // Standard input ended: nothing more can be typed, so leave
                 // the session running.
-                Err(TryRecvError::Disconnected) => return detach(&mut socket),
+                Err(TryRecvError::Disconnected) => {
+                    let _ = send(&mut socket, scanner.take_held());
+                    close(&mut socket);
+                    return Ended::Detached;
+                }
+            }
+        }
+        // The rest of an escape sequence did not come: it is what was typed.
+        if held_since.is_some_and(|since| since.elapsed() >= ESCAPE_WAIT) {
+            held_since = None;
+            if let Err(e) = send(&mut socket, scanner.take_held()) {
+                return closed(e);
             }
         }
         if last_size_check.elapsed() >= SIZE_POLL {
@@ -282,22 +355,24 @@ pub fn relay(
                 }
             }
         }
-        match socket.flush() {
-            Ok(()) => {}
-            Err(WsError::Io(e)) if is_timeout(&e) => {}
-            Err(e) => return closed(e),
+        // The write timeout is bounded, so a flush that times out is a
+        // connection that took nothing for that long.
+        if let Err(e) = socket.flush() {
+            return closed(e);
         }
         match socket.read() {
             Ok(Message::Binary(bytes)) => {
-                let _ = out.write_all(&bytes);
-                let _ = out.flush();
+                if let Err(e) = out.write_all(&bytes).and_then(|()| out.flush()) {
+                    close(&mut socket);
+                    return Ended::LocalOutput(e.to_string());
+                }
             }
             Ok(Message::Text(text)) if text.as_str().trim() == TAKEOVER_MESSAGE => {
-                let _ = socket.close(None);
-                let _ = socket.flush();
+                close(&mut socket);
                 return Ended::TakenOver;
             }
             Ok(Message::Close(frame)) => {
+                let _ = control.set_write_timeout(Some(CLOSE_TIMEOUT));
                 let _ = socket.flush();
                 let why = frame
                     .map(|f| f.reason.to_string())
@@ -327,59 +402,148 @@ fn is_timeout(e: &std::io::Error) -> bool {
 pub fn attach(base: &str, token: &str, id: &str) -> Result<Ended, String> {
     let connection = connect(base, token, id)?;
     let _raw = RawMode::enter(0);
-    let (keys, input) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        loop {
-            // SAFETY: reads into a buffer we own, at most its length.
-            let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
-            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+    let mut stdout = std::io::stdout();
+    run_attached(connection, 0, &mut stdout, &mut || terminal_size(0))
+}
+
+/// The relay with the keys read from `fd`, on a thread that is stopped and
+/// joined before this returns: nothing typed afterwards is taken from the
+/// shell.
+fn run_attached(
+    connection: Connection,
+    fd: RawFd,
+    out: &mut dyn Write,
+    size: &mut dyn FnMut() -> Option<(u16, u16)>,
+) -> Result<Ended, String> {
+    let (reader, input) =
+        KeyReader::start(fd).map_err(|e| format!("could not read the keyboard ({e})"))?;
+    let ended = relay(connection, input, out, size);
+    reader.stop();
+    Ok(ended)
+}
+
+/// The keyboard, read on a thread of its own until [`KeyReader::stop`].
+struct KeyReader {
+    /// Closing it wakes the thread, which then ends.
+    stop: std::io::PipeWriter,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl KeyReader {
+    /// Reads `fd` on a new thread: every read, until it ends, on the
+    /// receiver.
+    fn start(fd: RawFd) -> std::io::Result<(KeyReader, Receiver<Vec<u8>>)> {
+        let (stopped, stop) = std::io::pipe()?;
+        let (keys, input) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || read_keys(fd, &stopped, &keys));
+        Ok((KeyReader { stop, thread }, input))
+    }
+
+    /// Ends the thread and waits for it.
+    fn stop(self) {
+        drop(self.stop);
+        let _ = self.thread.join();
+    }
+}
+
+/// Sends what is read from `fd` to `keys` until `fd` ends, `keys` is gone or
+/// `stop` becomes readable (its writer closed). Never blocks in a read: it
+/// waits on both descriptors and reads only what is there.
+fn read_keys(fd: RawFd, stop: &std::io::PipeReader, keys: &Sender<Vec<u8>>) {
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut fds = [
+            libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: polls the two descriptors of an array we own.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            if n <= 0 || keys.send(buf[..n as usize].to_vec()).is_err() {
-                return;
-            }
+            return;
         }
-    });
-    let mut stdout = std::io::stdout();
-    Ok(relay(connection, input, &mut stdout, &mut || {
-        terminal_size(0)
-    }))
+        if fds[1].revents != 0 || fds[0].revents & libc::POLLNVAL != 0 {
+            return;
+        }
+        if fds[0].revents == 0 {
+            continue;
+        }
+        // SAFETY: reads into a buffer we own, at most its length.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0
+            && matches!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            )
+        {
+            continue;
+        }
+        if n <= 0 || keys.send(buf[..n as usize].to_vec()).is_err() {
+            return;
+        }
+    }
 }
 
 /// If `input` starts with an escape sequence that encodes Ctrl-\, its
 /// length.
 ///
 /// Agents put the terminal into an extended keyboard mode, and the key then
-/// arrives as `ESC [ 92 ; <mods> u` (kitty protocol; sub-fields after `:`
-/// carry alternate keys and the event type) or `ESC [ 27 ; <mods> ; 92 ~`
-/// (xterm modifyOtherKeys). `<mods>` is 1 plus a bit mask; ctrl is bit 4,
-/// and the caps-lock and num-lock bits are ignored.
+/// arrives as `ESC [ 92 ; <mods> u` or `ESC [ 92 ; <mods> ; <text> u` (kitty
+/// protocol; sub-fields after `:` carry alternate keys and the event type,
+/// the third field the key's text) or `ESC [ 27 ; <mods> ; 92 ~` (xterm
+/// modifyOtherKeys). `<mods>` is 1 plus a bit mask; ctrl is bit 4, and only
+/// the caps-lock (64) and num-lock (128) bits are ignored.
 fn detach_sequence(input: &[u8]) -> Option<usize> {
     let body = input.strip_prefix(b"\x1b[")?;
-    let end = body
-        .iter()
-        .position(|b| !(b.is_ascii_digit() || *b == b';' || *b == b':'))?;
+    let end = body.iter().position(|b| !is_parameter(*b))?;
     let terminator = body[end];
     let text = std::str::from_utf8(&body[..end]).ok()?;
     let fields: Vec<&str> = text.split(';').collect();
     let first = |field: &str| field.split(':').next().and_then(|n| n.parse::<u32>().ok());
-    let ctrl_only =
-        |field: &str| first(field).is_some_and(|m| m >= 1 && (m - 1) & 0b1111 == 0b0100);
+    const LOCKS: u32 = 64 | 128;
+    let ctrl_only = |field: &str| first(field).is_some_and(|m| m >= 1 && (m - 1) & !LOCKS == 4);
+    // Event type 3 is a key release; 1 (or absent) a press, 2 a repeat.
+    let pressed = |mods: &str| {
+        mods.split(':')
+            .nth(1)
+            .and_then(|e| e.parse::<u32>().ok())
+            .unwrap_or(1)
+            != 3
+    };
     let is_detach = match (terminator, fields.as_slice()) {
-        (b'u', [key, mods]) => {
-            // Event type 3 is a key release; 1 (or absent) a press, 2 a repeat.
-            let event = mods
-                .split(':')
-                .nth(1)
-                .and_then(|e| e.parse::<u32>().ok())
-                .unwrap_or(1);
-            first(key) == Some(u32::from(b'\\')) && ctrl_only(mods) && event != 3
+        (b'u', [key, mods] | [key, mods, _]) => {
+            first(key) == Some(u32::from(b'\\')) && ctrl_only(mods) && pressed(mods)
         }
         (b'~', [intro, mods, key]) => *intro == "27" && ctrl_only(mods) && *key == "92",
         _ => false,
     };
     is_detach.then_some(2 + end + 1)
+}
+
+/// A byte of an escape sequence's parameters.
+fn is_parameter(b: u8) -> bool {
+    b.is_ascii_digit() || b == b';' || b == b':'
+}
+
+/// Whether `rest`, from an Escape to the end of what was read, may be the
+/// start of a detach sequence whose remainder is still to come.
+fn may_continue(rest: &[u8]) -> bool {
+    rest.len() <= MAX_HELD
+        && match rest {
+            [0x1b] => true,
+            [0x1b, b'[', params @ ..] => params.iter().all(|b| is_parameter(*b)),
+            _ => false,
+        }
 }
 
 /// Splits terminal input at the detach key, in any of its encodings: the
@@ -391,6 +555,46 @@ pub fn split_at_detach(input: &[u8]) -> (&[u8], bool) {
         }
     }
     (input, false)
+}
+
+/// Finds the detach key in what is typed, read by read. A read that ends in
+/// what may be the start of a detach sequence (a terminal can split one
+/// between two reads) holds that start back until the next read tells; the
+/// relay sends it as it is if nothing follows within [`ESCAPE_WAIT`].
+#[derive(Default)]
+pub struct DetachScanner {
+    held: Vec<u8>,
+}
+
+impl DetachScanner {
+    /// The keys of `chunk` (after what was held) to send now, and whether
+    /// the detach key came; the keys stop before it.
+    pub fn feed(&mut self, chunk: &[u8]) -> (Vec<u8>, bool) {
+        let mut keys = std::mem::take(&mut self.held);
+        keys.extend_from_slice(chunk);
+        for i in 0..keys.len() {
+            let escape = keys[i] == 0x1b;
+            if keys[i] == DETACH_KEY || (escape && detach_sequence(&keys[i..]).is_some()) {
+                keys.truncate(i);
+                return (keys, true);
+            }
+            if escape && may_continue(&keys[i..]) {
+                self.held = keys.split_off(i);
+                return (keys, false);
+            }
+        }
+        (keys, false)
+    }
+
+    /// Whether the start of an escape sequence is held back.
+    pub fn holding(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// What is held back, to be sent now.
+    pub fn take_held(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.held)
+    }
 }
 
 /// The size of the terminal at `fd`: (rows, columns).
@@ -1051,6 +1255,28 @@ mod tests {
             )
         );
         assert!(refused("401 Unauthorized", "").contains("log in again with `visdom login`"));
+        // Only the creator-only code says the session is someone else's.
+        let other = r#"{"status":403,"code":"something.else","detail":"no"}"#;
+        assert_eq!(
+            refused("403 Forbidden", other),
+            format!(
+                "the Orchestrator refused to attach to remote session {ID}: it answered 403 \
+                 (something.else): no"
+            )
+        );
+        for body in ["<html><body>403 Forbidden</body></html>", ""] {
+            assert_eq!(
+                refused("403 Forbidden", body),
+                format!(
+                    "the Orchestrator refused to attach to remote session {ID}: it answered 403"
+                )
+            );
+        }
+        // The body after the headers is not read: the refusal cannot be told.
+        assert_eq!(
+            refused_with("403 Forbidden", creator, true),
+            format!("the Orchestrator refused to attach to remote session {ID}: it answered 403")
+        );
         let busy = r#"{"status":503,"code":"runs.no_capacity","detail":"no room for another pod"}"#;
         assert_eq!(
             refused("503 Service Unavailable", busy),
@@ -1089,6 +1315,287 @@ mod tests {
             Ok(_) => panic!("there is no TLS there"),
         };
         assert!(err.contains("could not open the terminal"), "{err}");
+    }
+
+    #[test]
+    fn a_handshake_that_is_never_answered_times_out() {
+        // The server takes the upgrade request and says nothing.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut b = [0u8; 1024];
+            let _ = s.read(&mut b);
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let err = match connect_with_timeout(&base, "tok", ID, Duration::from_millis(300)) {
+            Err(e) => e,
+            Ok(_) => panic!("the upgrade was never answered"),
+        };
+        assert!(
+            err.starts_with(&format!(
+                "the Orchestrator at {base} did not open the terminal within"
+            )),
+            "{err}"
+        );
+    }
+
+    /// Feeds `chunks` to a scanner: what it sent, all told, and whether it
+    /// detached.
+    fn scanned(chunks: &[&[u8]]) -> (Vec<u8>, bool) {
+        let mut scanner = DetachScanner::default();
+        let mut sent = Vec::new();
+        for chunk in chunks {
+            let (keys, detached) = scanner.feed(chunk);
+            sent.extend_from_slice(&keys);
+            if detached {
+                return (sent, true);
+            }
+        }
+        (sent, false)
+    }
+
+    #[test]
+    fn a_detach_sequence_split_between_reads_still_detaches() {
+        for seq in [
+            &b"\x1b[92;5u"[..],
+            b"\x1b[27;5;92~",
+            b"\x1b[92;5;28u",
+            b"\x1b[92;5:1;28u",
+        ] {
+            for at in 1..seq.len() {
+                let mut first = b"ab".to_vec();
+                first.extend_from_slice(&seq[..at]);
+                let mut second = seq[at..].to_vec();
+                second.extend_from_slice(b"cd");
+                assert_eq!(
+                    scanned(&[&first, &second]),
+                    (b"ab".to_vec(), true),
+                    "{:?} split at {at}",
+                    String::from_utf8_lossy(seq)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_kitty_form_with_text_and_only_lock_modifiers_ignored() {
+        for seq in [
+            &b"\x1b[92;5;28u"[..], // with the key's text
+            b"\x1b[92;5:2;28u",    // a repeat, with its text
+            b"\x1b[92;197u",       // ctrl with caps lock and num lock
+        ] {
+            assert_eq!(
+                split_at_detach(seq),
+                (&b""[..], true),
+                "{:?}",
+                String::from_utf8_lossy(seq)
+            );
+        }
+        for seq in [
+            &b"\x1b[92;21u"[..], // ctrl-hyper-backslash
+            b"\x1b[92;37u",      // ctrl-meta-backslash
+            b"\x1b[92;13u",      // ctrl-super-backslash
+            b"\x1b[92;5:3;28u",  // a release, with its text
+            b"\x1b[92;5;28;1u",  // a field too many
+        ] {
+            assert_eq!(
+                split_at_detach(seq),
+                (seq, false),
+                "{:?}",
+                String::from_utf8_lossy(seq)
+            );
+        }
+    }
+
+    #[test]
+    fn an_escape_that_is_not_the_detach_key_is_sent_whole() {
+        // The start of an escape waits for the next read ...
+        let mut scanner = DetachScanner::default();
+        assert_eq!(scanner.feed(b"a\x1b"), (b"a".to_vec(), false));
+        assert_eq!(scanner.feed(b"x"), (b"\x1bx".to_vec(), false));
+        assert_eq!(scanned(&[b"\x1b[", b"A"]), (b"\x1b[A".to_vec(), false));
+        assert_eq!(
+            scanned(&[b"\x1b[1;5", b"C"]),
+            (b"\x1b[1;5C".to_vec(), false)
+        );
+        // ... or is let go of: a lone Escape key is not held for good.
+        let mut scanner = DetachScanner::default();
+        assert_eq!(scanner.feed(b"\x1b"), (vec![], false));
+        assert_eq!(scanner.take_held(), b"\x1b".to_vec());
+        assert_eq!(scanner.take_held(), Vec::<u8>::new());
+        // What does not start a detach sequence is never held.
+        let mut scanner = DetachScanner::default();
+        assert_eq!(scanner.feed(b"\x1bOA"), (b"\x1bOA".to_vec(), false));
+        assert_eq!(scanner.take_held(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn the_relay_detaches_on_a_sequence_split_between_reads() {
+        let rig = rig(|mut ws| {
+            let mut seen = Vec::new();
+            while let Ok(m) = ws.read() {
+                match m {
+                    Message::Close(_) => break,
+                    Message::Binary(_) => seen.push(m),
+                    _ => {}
+                }
+            }
+            seen
+        });
+        let (keys, input) = std::sync::mpsc::channel();
+        let ended = client(&rig.base, input, Sink::default());
+        keys.send(b"x\x1b[92".to_vec()).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        keys.send(b";5u".to_vec()).unwrap();
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Ended::Detached
+        );
+        let seen = rig.server.join().unwrap();
+        assert_eq!(seen.concat_bytes(), b"x".to_vec(), "{seen:?}");
+    }
+
+    #[test]
+    fn a_lone_escape_reaches_the_session() {
+        let rig = rig(|mut ws| {
+            let mut seen = Vec::new();
+            while let Ok(m) = ws.read() {
+                if let Message::Binary(_) = m {
+                    seen.push(m);
+                    break;
+                }
+            }
+            finish(&mut ws);
+            seen
+        });
+        let (keys, input) = std::sync::mpsc::channel();
+        let ended = client(&rig.base, input, Sink::default());
+        keys.send(b"\x1b".to_vec()).unwrap();
+        let seen = rig.server.join().unwrap();
+        assert_eq!(seen, vec![Message::Binary(b"\x1b".to_vec().into())]);
+        drop(keys);
+        let _ = ended.recv_timeout(Duration::from_secs(10));
+    }
+
+    trait ConcatBytes {
+        fn concat_bytes(&self) -> Vec<u8>;
+    }
+    impl ConcatBytes for Vec<Message> {
+        fn concat_bytes(&self) -> Vec<u8> {
+            self.iter()
+                .flat_map(|m| match m {
+                    Message::Binary(b) => b.to_vec(),
+                    _ => vec![],
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_connection_that_stops_accepting_input_ends_the_relay() {
+        // The server takes the connection and never reads from it again.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let rig = rig(move |ws| {
+            let _ = held.recv_timeout(Duration::from_secs(60));
+            drop(ws);
+            vec![]
+        });
+        let (keys, input) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        std::thread::spawn(move || {
+            let chunk = vec![b'a'; 64 * 1024];
+            while keys.send(chunk.clone()).is_ok() {}
+        });
+        let (tx, ended) = std::sync::mpsc::channel();
+        let base = rig.base.clone();
+        std::thread::spawn(move || {
+            let mut connection = connect(&base, "tok", ID).unwrap();
+            connection.send_timeout = Duration::from_millis(300);
+            let _ = tx.send(relay(connection, input, &mut Sink::default(), &mut || {
+                Some((40, 120))
+            }));
+        });
+        let got = ended.recv_timeout(Duration::from_secs(15));
+        let _ = release.send(());
+        match got {
+            Ok(Ended::Closed(why)) => assert!(
+                why.contains("the connection stopped accepting input"),
+                "{why}"
+            ),
+            other => panic!("the relay should give up on the connection: {other:?}"),
+        }
+    }
+
+    /// Standard output that cannot be written to.
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn output_that_cannot_be_written_here_ends_the_relay() {
+        let rig = rig(|mut ws| {
+            ws.send(Message::Binary(b"out".to_vec().into())).unwrap();
+            while let Ok(m) = ws.read() {
+                if let Message::Close(_) = m {
+                    break;
+                }
+            }
+            vec![]
+        });
+        let (_keys, input) = std::sync::mpsc::channel();
+        let (tx, ended) = std::sync::mpsc::channel();
+        let base = rig.base.clone();
+        std::thread::spawn(move || {
+            let connection = connect(&base, "tok", ID).unwrap();
+            let _ = tx.send(relay(connection, input, &mut Broken, &mut || None));
+        });
+        match ended.recv_timeout(Duration::from_secs(20)).unwrap() {
+            Ended::LocalOutput(why) => assert!(why.contains("broken pipe"), "{why}"),
+            other => panic!("the relay should end on its output: {other:?}"),
+        }
+        rig.server.join().unwrap();
+    }
+
+    #[test]
+    fn attach_returns_with_its_keyboard_reader_stopped() {
+        use std::os::fd::AsRawFd;
+        let rig = rig(|mut ws| {
+            finish(&mut ws);
+            vec![]
+        });
+        let (read, mut write) = std::io::pipe().unwrap();
+        let connection = connect(&rig.base, "tok", ID).unwrap();
+        let ended = run_attached(
+            connection,
+            read.as_raw_fd(),
+            &mut Sink::default(),
+            &mut || None,
+        )
+        .unwrap();
+        assert!(matches!(ended, Ended::Closed(_)), "{ended:?}");
+        // What is typed after the attach is no longer read by it.
+        write.write_all(b"x").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let mut ready = libc::pollfd {
+            fd: read.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: polls one descriptor we own, without waiting.
+        assert_eq!(
+            unsafe { libc::poll(&mut ready, 1, 0) },
+            1,
+            "the x was taken"
+        );
+        let mut b = [0u8; 1];
+        assert_eq!((&read).read(&mut b).unwrap(), 1);
+        assert_eq!(&b, b"x");
     }
 
     /// A pseudo-terminal: (the side a terminal emulator holds, the side a

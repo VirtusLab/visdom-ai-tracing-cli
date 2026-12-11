@@ -146,6 +146,8 @@ pub struct Orchestrator {
     base: String,
     token: String,
     http: reqwest::Client,
+    /// Where the login was read ([`connect`]), to read it again.
+    login_from: Option<std::path::PathBuf>,
 }
 
 /// A call that did not succeed: the message, and the status and the
@@ -229,7 +231,23 @@ impl Orchestrator {
             base: base.trim_end_matches('/').to_string(),
             token: token.to_string(),
             http,
+            login_from: None,
         }
+    }
+
+    /// This Orchestrator with the developer's login read again, as
+    /// [`connect`] reads it (refreshed when it is about to expire): for a
+    /// call made long after connecting, when the token it began with may
+    /// have expired. One not made by [`connect`] keeps its token.
+    pub async fn logged_in_again(&self) -> Result<Orchestrator, String> {
+        let Some(cwd) = &self.login_from else {
+            return Ok(Orchestrator::new(&self.base, &self.token));
+        };
+        let login = checked_login(cwd).await?;
+        Ok(Orchestrator {
+            login_from: Some(cwd.clone()),
+            ..Orchestrator::new(&self.base, &login.token)
+        })
     }
 
     fn url(&self, path: &str) -> String {
@@ -354,15 +372,13 @@ impl Orchestrator {
 
     /// Uploads a session bundle (`handoff.tar.gz`) to the project and
     /// returns its `storage_ref`, the `attachment_id` of a [`Handoff`].
-    pub async fn upload(&self, project_id: &str, file: &Path) -> Result<String, String> {
+    pub async fn upload(&self, project_id: &str, bundle: Vec<u8>) -> Result<String, String> {
         #[derive(Deserialize)]
         struct Stored {
             storage_ref: String,
         }
         let step = "uploading the bundle";
-        let bytes = std::fs::read(file)
-            .map_err(|e| format!("{step}: cannot read {}: {e}", file.display()))?;
-        let part = reqwest::multipart::Part::bytes(bytes)
+        let part = reqwest::multipart::Part::bytes(bundle)
             .file_name("handoff.tar.gz")
             .mime_str("application/gzip")
             .expect("a valid MIME type");
@@ -564,7 +580,10 @@ pub fn connect(
         Some(login) => login,
         None => runtime.block_on(checked_login(&env.cwd))?,
     };
-    Ok(Orchestrator::new(&url, &login.token))
+    Ok(Orchestrator {
+        login_from: Some(env.cwd.clone()),
+        ..Orchestrator::new(&url, &login.token)
+    })
 }
 
 /// The project somebody chose: `--project`, then `project` under
@@ -940,16 +959,16 @@ mod tests {
 
     #[tokio::test]
     async fn the_bundle_is_uploaded_as_multipart_gzip() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("handoff.tar.gz");
         let content: Vec<u8> = (0..=255u8).chain(*b"\r\n--x\r\n").collect();
-        std::fs::write(&file, &content).unwrap();
         let server = MockServer::start(&[(
             UPLOAD,
             200,
             r#"{"kind":"file","storage_ref":"ATT1","filename":"handoff.tar.gz"}"#,
         )]);
-        let stored = orchestrator(&server).upload("P1", &file).await.unwrap();
+        let stored = orchestrator(&server)
+            .upload("P1", content.clone())
+            .await
+            .unwrap();
         assert_eq!(stored, "ATT1");
         let request = &server.requests()[0];
         assert_eq!(request.route, UPLOAD);
@@ -970,22 +989,8 @@ mod tests {
                 .raw_body
                 .windows(content.len())
                 .any(|w| w == content.as_slice()),
-            "the exact file bytes are in the body"
+            "the exact bytes are in the body"
         );
-    }
-
-    #[tokio::test]
-    async fn a_bundle_that_cannot_be_read_is_not_sent() {
-        let server = MockServer::start(&[]);
-        let err = orchestrator(&server)
-            .upload("P1", Path::new("/nonexistent/handoff.tar.gz"))
-            .await
-            .unwrap_err();
-        assert!(
-            err.starts_with("uploading the bundle: cannot read /nonexistent/handoff.tar.gz"),
-            "{err}"
-        );
-        assert!(server.routes().is_empty());
     }
 
     #[tokio::test]
