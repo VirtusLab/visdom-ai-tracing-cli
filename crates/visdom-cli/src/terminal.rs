@@ -195,17 +195,48 @@ enum Transport {
 struct Tcp {
     stream: TcpStream,
     sent: u64,
+    /// While set (until the upgrade is answered), every read and write
+    /// waits only for what is left until then, and fails with `TimedOut`
+    /// once it has passed: a peer that drips a byte at a time cannot
+    /// stretch a TLS handshake or a refusal's body past it.
+    deadline: Option<Instant>,
+}
+
+impl Tcp {
+    /// `io` on the stream, by the deadline if there is one: the socket's
+    /// timeout (`set` sets it) is what is left of it, and an interrupted
+    /// call is tried again while time is left.
+    fn by_deadline<T>(
+        &mut self,
+        set: fn(&TcpStream, Option<Duration>) -> std::io::Result<()>,
+        mut io: impl FnMut(&mut TcpStream) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let Some(deadline) = self.deadline else {
+            return io(&mut self.stream);
+        };
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            set(&self.stream, Some(left))?;
+            match io(&mut self.stream) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                done => return done,
+            }
+        }
+    }
 }
 
 impl Read for Tcp {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.stream.read(buf)
+        self.by_deadline(TcpStream::set_read_timeout, |s| s.read(buf))
     }
 }
 
 impl Write for Tcp {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.stream.write(buf)?;
+        let n = self.by_deadline(TcpStream::set_write_timeout, |s| s.write(buf))?;
         self.sent += n as u64;
         Ok(n)
     }
@@ -304,6 +335,14 @@ impl Transport {
         match self {
             Transport::Plain(tcp) => tcp,
             Transport::Tls(tls) => &tls.tcp,
+        }
+    }
+
+    /// Every read and write from now on by `deadline` ([`Tcp::deadline`]).
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
+        match self {
+            Transport::Plain(tcp) => tcp.deadline = deadline,
+            Transport::Tls(tls) => tls.tcp.deadline = deadline,
         }
     }
 
@@ -432,9 +471,6 @@ fn open(
         }))
     })?;
     let _ = tcp.set_nodelay(true);
-    tcp.set_read_timeout(Some(timeout))
-        .and_then(|()| tcp.set_write_timeout(Some(timeout)))
-        .map_err(unreachable)?;
     let deadline = Instant::now() + timeout;
     let timed_out = || {
         format!(
@@ -455,9 +491,12 @@ fn open(
             failed(&WsError::Io(e))
         }
     };
+    // Each read and write of the TLS handshake and the upgrade waits only
+    // for what is left of the timeout.
     let tcp = Tcp {
         stream: tcp,
         sent: 0,
+        deadline: Some(deadline),
     };
     let mut transport = if secure {
         let config = match tls {
@@ -481,17 +520,16 @@ fn open(
         .write_all(&upgrade)
         .and_then(|()| transport.flush())
         .map_err(broke)?;
-    let head = read_head(&mut transport, deadline).map_err(broke)?;
+    let head = read_head(&mut transport).map_err(broke)?;
     if head.status != 101 {
-        let body = read_body(
-            &mut transport,
-            &head,
-            deadline.min(Instant::now() + BODY_WAIT),
-        );
+        transport.set_deadline(Some(deadline.min(Instant::now() + BODY_WAIT)));
+        let body = read_body(&mut transport, &head);
         return Err(refusal(id, head.status, &body));
     }
     let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
     accepts(&head, &accept).map_err(|e| failed(&e))?;
+    // The relay's socket does not block, and keeps its own deadlines.
+    transport.set_deadline(None);
     Ok(Connection {
         socket: tungstenite::WebSocket::from_partially_read(
             transport,
@@ -560,9 +598,9 @@ impl Head {
     }
 }
 
-/// Reads the answer to the upgrade up to the end of its headers, by
-/// `deadline`.
-fn read_head(stream: &mut Transport, deadline: Instant) -> std::io::Result<Head> {
+/// Reads the answer to the upgrade up to the end of its headers, by the
+/// transport's deadline.
+fn read_head(stream: &mut Transport) -> std::io::Result<Head> {
     let invalid = |what: String| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
     let mut buf = Vec::new();
     loop {
@@ -592,7 +630,7 @@ fn read_head(stream: &mut Transport, deadline: Instant) -> std::io::Result<Head>
                 "the answer to the upgrade has headers too long".into(),
             ));
         }
-        if !read_more(stream, &mut buf, deadline)? {
+        if !read_more(stream, &mut buf)? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "the connection closed before the upgrade was answered",
@@ -601,18 +639,9 @@ fn read_head(stream: &mut Transport, deadline: Instant) -> std::io::Result<Head>
     }
 }
 
-/// Reads what comes by `deadline` onto `buf`; false at the end of the
-/// stream.
-fn read_more(
-    stream: &mut Transport,
-    buf: &mut Vec<u8>,
-    deadline: Instant,
-) -> std::io::Result<bool> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(std::io::ErrorKind::TimedOut.into());
-    }
-    stream.tcp().stream.set_read_timeout(Some(left))?;
+/// Reads what comes, by the transport's deadline, onto `buf`; false at the
+/// end of the stream.
+fn read_more(stream: &mut Transport, buf: &mut Vec<u8>) -> std::io::Result<bool> {
     let mut chunk = [0u8; 4096];
     loop {
         match stream.read(&mut chunk) {
@@ -627,11 +656,11 @@ fn read_more(
     }
 }
 
-/// A refusal's body: as much of it as comes by `deadline`, at most
-/// [`MAX_BODY`]. Its length is the `Content-Length`, or what the chunks of
+/// A refusal's body: as much of it as comes by the transport's deadline, at
+/// most [`MAX_BODY`]. Its length is the `Content-Length`, or what the chunks of
 /// `Transfer-Encoding: chunked` hold, or else what comes until the
 /// connection closes.
-fn read_body(stream: &mut Transport, head: &Head, deadline: Instant) -> Vec<u8> {
+fn read_body(stream: &mut Transport, head: &Head) -> Vec<u8> {
     let chunked = head.lists("transfer-encoding", "chunked");
     let length = head
         .header("content-length")
@@ -648,7 +677,7 @@ fn read_body(stream: &mut Transport, head: &Head, deadline: Instant) -> Vec<u8> 
             || body.len() >= MAX_BODY
             // Chunk headers of a body cut into tiny chunks.
             || raw.len() >= 4 * MAX_BODY
-            || !matches!(read_more(stream, &mut raw, deadline), Ok(true))
+            || !matches!(read_more(stream, &mut raw), Ok(true))
         {
             body.truncate(MAX_BODY);
             return body;
@@ -2718,6 +2747,80 @@ mod tests {
                 "the Orchestrator at {base} did not open the terminal within"
             )),
             "{err}"
+        );
+    }
+
+    /// `open` over TLS with a `timeout` of 1 s, on another thread: its
+    /// error, and how long it took. It must not take much over the 1 s.
+    fn opened_within_a_second(base: String) -> (String, Duration) {
+        let (tx, done) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let opened = open(&base, "tok", ID, Duration::from_secs(1), Some(test_tls()));
+            let _ = tx.send(opened.err());
+        });
+        let err = done
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the deadline was not kept")
+            .expect("the terminal should not open");
+        (err, started.elapsed())
+    }
+
+    #[test]
+    fn a_tls_handshake_that_drips_in_times_out_by_the_deadline() {
+        // The server's first record promises 16 KiB and sends it a byte
+        // every 20 ms: each read gets something long before its timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("https://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hello = [0u8; 4096];
+            let _ = s.read(&mut hello);
+            let _ = s.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+            for _ in 0..16 * 1024 {
+                if s.write_all(&[0]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let (err, took) = opened_within_a_second(base.clone());
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert_eq!(
+            err,
+            format!("the Orchestrator at {base} did not open the terminal within 1 s")
+        );
+    }
+
+    #[test]
+    fn a_refusals_body_that_drips_in_over_tls_is_not_waited_for_long() {
+        // The body comes in one TLS record, a byte of it every 20 ms: the
+        // record would take some 20 s.
+        let base = tls_server(|mut stream| {
+            let mut request = Vec::new();
+            let mut b = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut b).unwrap_or(0) == 1 {
+                request.push(b[0]);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 1000\r\n\r\n");
+            let _ = stream.flush();
+            stream.conn.writer().write_all(&[b' '; 1000]).unwrap();
+            let mut record = Vec::new();
+            while stream.conn.wants_write() {
+                stream.conn.write_tls(&mut record).unwrap();
+            }
+            for byte in record {
+                if stream.sock.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let (err, took) = opened_within_a_second(base);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert_eq!(
+            err,
+            format!("remote session {ID} is not running: there is nothing to attach to")
         );
     }
 
