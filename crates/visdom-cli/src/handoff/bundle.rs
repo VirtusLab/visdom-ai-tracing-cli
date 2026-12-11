@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
-use super::checkout::{git_run, Checkout};
+use super::checkout::{fingerprint, git_run, Checkout};
 use super::transcript::{complete_lines, Transcript};
 
 pub const MAX_BUNDLE_BYTES: u64 = 25 * 1024 * 1024;
@@ -72,7 +72,8 @@ impl std::fmt::Display for BuildError {
 impl std::error::Error for BuildError {}
 
 /// Why a bundle is refused when the repository's HEAD or branch no longer
-/// points at the commit that was read.
+/// points at the commit that was read, or the work tree is not the one that
+/// was read.
 const MOVED: &str = "the checkout changed while it was being packed; run the command again";
 
 /// A file in the build's scratch directory, removed when this is dropped.
@@ -316,7 +317,24 @@ fn build_within(
     out_dir: &Path,
     limit: u64,
 ) -> Result<PathBuf, BuildError> {
-    let path = pack(checkout, session, out_dir, limit)?;
+    let packed = pack(checkout, session, out_dir, limit);
+    // Taken again once everything is read: a work tree edited meanwhile
+    // (a file the patch was made from, or one packed as untracked) would
+    // send a mix of two states. It is checked when packing failed too: an
+    // untracked file removed meanwhile cannot be packed, and is told as the
+    // change it is.
+    let unchanged = fingerprint(&checkout.root).map(|now| now == checkout.fingerprint);
+    if unchanged != Ok(true) {
+        if let Ok(path) = &packed {
+            let _ = fs::remove_file(path);
+        }
+        return Err(match (unchanged, packed) {
+            (Ok(_), _) => BuildError::Failed(MOVED.to_string()),
+            (Err(_), Err(e)) => e,
+            (Err(e), Ok(_)) => e.into(),
+        });
+    }
+    let path = packed?;
     let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     if size > limit {
         let _ = fs::remove_file(&path);
@@ -817,6 +835,79 @@ mod tests {
             build(&c, None, out.path()).unwrap_err(),
             BuildError::Failed(MOVED.to_string())
         );
+    }
+
+    fn refused_as_moved(c: &Checkout) {
+        let out = tempfile::tempdir().unwrap();
+        assert_eq!(
+            build(c, None, out.path()).unwrap_err(),
+            BuildError::Failed(MOVED.to_string())
+        );
+        assert!(!out.path().join("handoff.tar.gz").exists());
+    }
+
+    #[test]
+    fn a_tracked_file_edited_after_the_capture_is_refused() {
+        // A file clean when read: it shows up as changed.
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        fs::write(dir.path().join("a.txt"), "edited\n").unwrap();
+        refused_as_moved(&c);
+        // A file already changed when read, changed again: git lists it the
+        // same way, the file itself is what differs.
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+        let c = capture(dir.path()).unwrap();
+        fs::write(dir.path().join("a.txt"), "changed again\n").unwrap();
+        refused_as_moved(&c);
+    }
+
+    #[test]
+    fn an_untracked_file_edited_added_or_removed_after_the_capture_is_refused() {
+        let dir = repo();
+        fs::write(dir.path().join("notes.txt"), "one").unwrap();
+        let c = capture(dir.path()).unwrap();
+        fs::write(dir.path().join("notes.txt"), "one and two").unwrap();
+        refused_as_moved(&c);
+
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        fs::write(dir.path().join("new.txt"), "new").unwrap();
+        refused_as_moved(&c);
+
+        // Listed when read, gone when packed: the same refusal, not an error
+        // about the file.
+        let dir = repo();
+        fs::write(dir.path().join("notes.txt"), "one").unwrap();
+        let c = capture(dir.path()).unwrap();
+        fs::remove_file(dir.path().join("notes.txt")).unwrap();
+        refused_as_moved(&c);
+    }
+
+    #[test]
+    fn an_unchanged_checkout_builds_as_it_was_read() {
+        let dir = repo();
+        let p = dir.path();
+        fs::write(p.join("a.txt"), "changed\n").unwrap();
+        fs::write(p.join("notes.txt"), "one").unwrap();
+        let c = capture(p).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let entries = unpack(&build(&c, None, out.path()).unwrap());
+        assert_eq!(
+            names(&entries),
+            [
+                "manifest.json",
+                "git/repo.bundle",
+                "git/worktree.patch",
+                "git/untracked.tar"
+            ]
+        );
+        assert_eq!(
+            get(&entries, "git/worktree.patch"),
+            c.patch.clone().unwrap()
+        );
+        // Built again from the same capture: still the same checkout.
+        assert!(build(&c, None, out.path()).is_ok());
     }
 
     fn noise(len: usize) -> Vec<u8> {
