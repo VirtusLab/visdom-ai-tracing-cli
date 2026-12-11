@@ -358,6 +358,36 @@ fn a_file_that_cannot_be_packed_is_named_escaped_and_nothing_is_sent() {
     assert_eq!(stdout(&output), "");
 }
 
+#[cfg(unix)]
+#[test]
+fn an_unreadable_transcript_is_an_error_before_the_orchestrator_is_asked() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let repo = checkout();
+    let root = repo.path().canonicalize().unwrap();
+    transcript(&sb, &root, SESSION, "Fix the parser");
+    let jsonl = claude_dir(&sb)
+        .join("projects")
+        .join(encode(&root))
+        .join(format!("{SESSION}.jsonl"));
+    fs::set_permissions(&jsonl, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&jsonl).is_ok() {
+        // Root reads it all the same.
+        return;
+    }
+    let server = orchestrator(&created());
+
+    let output = push(&sb, &server, &root, &["--yes"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.starts_with("visdom push: cannot read ") && err.contains(&format!("{SESSION}.jsonl")),
+        "{err}"
+    );
+    assert!(server.routes().is_empty(), "{:?}", server.routes());
+    assert_eq!(stdout(&output), "");
+}
+
 #[test]
 fn push_without_a_terminal_needs_yes_and_sends_nothing() {
     let sb = Sandbox::new();
