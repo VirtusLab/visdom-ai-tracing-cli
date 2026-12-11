@@ -719,8 +719,10 @@ fn accepts(head: &Head, accept: &str) -> Result<(), WsError> {
 /// server's Ping as it goes, so an idle terminal is not dropped), sends what
 /// was typed, notices a new window size, flushes, and waits for the
 /// connection or the keyboard. Each pass takes a bounded share of both, and
-/// what was typed is taken only once what was sent before has gone. `size`
-/// is the terminal's (rows, columns).
+/// what was typed is sent only once what was sent before has gone; until
+/// then up to [`KEY_BUDGET`] of it is read ahead and held, so that Ctrl-\ or
+/// the end of standard input still detaches at once. `size` is the
+/// terminal's (rows, columns).
 pub fn relay(
     connection: Connection,
     keys: Keys,
@@ -760,6 +762,11 @@ pub fn relay(
     let mut held_since: Option<Instant> = None;
     // Whether some of what was sent waits for the connection to take it.
     let mut unsent = false;
+    // What was typed while that waits, in order, not yet sent: at most
+    // about KEY_BUDGET, so that a Ctrl-\ or the end of standard input is
+    // still seen however slow the connection is. Past that the keyboard
+    // is held back, as when the queue is full.
+    let mut typed_ahead: Vec<u8> = Vec::new();
     // What the connection had taken, and since when it took no more.
     let mut progress = (socket.get_ref().sent(), Instant::now());
     loop {
@@ -805,54 +812,65 @@ pub fn relay(
                 Err(e) => return closed(e),
             }
         }
-        // What was typed, once what was sent before has gone.
+        // What was typed: sent once what was sent before has gone, and
+        // read meanwhile only into `typed_ahead`, as far as it has room, to
+        // see a detach.
         let mut more_typed = false;
         // Whether all that was typed has been read.
         let mut all_read = false;
-        if unsent {
-            // Nothing typed is read meanwhile, so the rest of a held
-            // sequence may be waiting in the queue: its wait starts once
-            // the keyboard is read again.
-            if held_since.is_some() {
-                held_since = Some(Instant::now());
+        let mut typed = 0;
+        if !unsent && !typed_ahead.is_empty() {
+            let ahead = std::mem::take(&mut typed_ahead);
+            typed += ahead.len();
+            if let Err(e) = send_keys(&mut socket, ahead) {
+                return closed(e);
             }
-        } else {
-            keys.drain_wake();
-            let mut typed = 0;
-            loop {
-                if typed >= KEY_BUDGET {
-                    more_typed = true;
-                    break;
-                }
-                match keys.queue.try_recv() {
-                    Ok(chunk) => {
-                        typed += chunk.len();
-                        let (bytes, detached) = scanner.feed(&chunk);
-                        if let Err(e) = send_keys(&mut socket, bytes) {
+        }
+        keys.drain_wake();
+        loop {
+            if (if unsent { typed_ahead.len() } else { typed }) >= KEY_BUDGET {
+                more_typed = true;
+                break;
+            }
+            match keys.queue.try_recv() {
+                Ok(chunk) => {
+                    typed += chunk.len();
+                    let (bytes, detached) = scanner.feed(&chunk);
+                    typed_ahead.extend_from_slice(&bytes);
+                    // On a detach, what was typed before it goes too, as
+                    // far as closing gets it out.
+                    if !unsent || detached {
+                        if let Err(e) = send_keys(&mut socket, std::mem::take(&mut typed_ahead)) {
                             return closed(e);
                         }
-                        if detached {
-                            close(&mut socket);
-                            return Ended::Detached;
-                        }
-                        held_since = scanner.holding().then(Instant::now);
                     }
-                    Err(TryRecvError::Empty) => {
-                        all_read = true;
-                        break;
-                    }
-                    // Standard input ended: nothing more can be typed, so
-                    // leave the session running.
-                    Err(TryRecvError::Disconnected) => {
-                        let _ = send_keys(&mut socket, scanner.take_held());
+                    if detached {
                         close(&mut socket);
                         return Ended::Detached;
                     }
+                    held_since = scanner.holding().then(Instant::now);
+                }
+                Err(TryRecvError::Empty) => {
+                    all_read = true;
+                    break;
+                }
+                // Standard input ended: nothing more can be typed, so
+                // leave the session running.
+                Err(TryRecvError::Disconnected) => {
+                    typed_ahead.extend_from_slice(&scanner.take_held());
+                    let _ = send_keys(&mut socket, typed_ahead);
+                    close(&mut socket);
+                    return Ended::Detached;
                 }
             }
         }
+        if unsent && held_since.is_some() {
+            // A held sequence is not let go while nothing can be sent: its
+            // wait starts again once what was sent has gone.
+            held_since = Some(Instant::now());
+        }
         // The rest of an escape sequence did not come: it is what was typed.
-        if all_read && held_since.is_some_and(|since| since.elapsed() >= ESCAPE_WAIT) {
+        if !unsent && all_read && held_since.is_some_and(|since| since.elapsed() >= ESCAPE_WAIT) {
             held_since = None;
             if let Err(e) = send_keys(&mut socket, scanner.take_held()) {
                 return closed(e);
@@ -883,6 +901,9 @@ pub fn relay(
         } else if progress.1.elapsed() >= send_timeout {
             return stalled();
         }
+        // Whether the keyboard is read on the next pass: always once what
+        // was sent has gone, and meanwhile while there is room for it.
+        let reading = !unsent || typed_ahead.len() < KEY_BUDGET;
         // Until there is something to do.
         let mut wait = SIZE_POLL.saturating_sub(last_size_check.elapsed());
         if let Some(since) = held_since.filter(|_| !unsent) {
@@ -891,11 +912,11 @@ pub fn relay(
         if unsent {
             wait = wait.min(send_timeout.saturating_sub(progress.1.elapsed()));
         }
-        if more_arrived || more_typed {
+        if more_arrived || (more_typed && reading) || (!unsent && !typed_ahead.is_empty()) {
             wait = Duration::ZERO;
         }
         let events = libc::POLLIN | if unsent { libc::POLLOUT } else { 0 };
-        wait_ready(fd, events, (!unsent).then(|| keys.fd()), wait);
+        wait_ready(fd, events, reading.then(|| keys.fd()), wait);
     }
 }
 
@@ -2816,16 +2837,11 @@ mod tests {
         assert_eq!(seen.concat_bytes(), b"x".to_vec(), "{seen:?}");
     }
 
-    #[test]
-    fn a_detach_sequence_held_through_backpressure_still_detaches() {
-        // The start of a detach sequence ends a paste the connection cannot
-        // take at once; its rest comes long after ESCAPE_WAIT, while the
-        // paste still waits to be sent.
-        const PASTED: usize = 8 << 20;
+    /// A listener with a small window, so that a paste of [`PASTED`] is
+    /// more than the connection holds (the client's send buffer is at most
+    /// 4 MiB on macOS and Linux); its address.
+    fn small_window() -> (TcpListener, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        // A small window, so that the paste is more than the connection
-        // holds (the client's send buffer is at most 4 MiB on macOS and
-        // Linux).
         let window: libc::c_int = 16 * 1024;
         // SAFETY: sets an option of a socket we own from a value we own.
         let set = unsafe {
@@ -2839,6 +2855,107 @@ mod tests {
         };
         assert_eq!(set, 0, "SO_RCVBUF");
         let base = format!("http://{}", listener.local_addr().unwrap());
+        (listener, base)
+    }
+
+    /// A paste the connection cannot take at once.
+    const PASTED: usize = 8 << 20;
+
+    /// A paste ending in `tail` backs up against a server that never reads;
+    /// then `then` types (or ends standard input). The relay detaches
+    /// within the close's 2 s and a moment, far short of SEND_TIMEOUT.
+    fn detaches_while_backed_up(tail: &[u8], then: impl FnOnce(KeySender)) {
+        let (listener, base) = small_window();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let ws = tungstenite::accept(stream).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(60));
+            drop(ws);
+        });
+        let (keys, input) = keys();
+        let ended = client(&base, input, Sink::default());
+        let mut paste = vec![b'a'; PASTED];
+        paste.extend_from_slice(tail);
+        keys.send(paste).unwrap();
+        // Long enough for the paste to back up, and for a held prefix to
+        // outlast ESCAPE_WAIT many times over.
+        std::thread::sleep(ESCAPE_WAIT * 20);
+        let start = Instant::now();
+        then(keys);
+        let got = ended.recv_timeout(Duration::from_secs(3));
+        let took = start.elapsed();
+        let _ = release.send(());
+        server.join().unwrap();
+        assert_eq!(got, Ok(Ended::Detached), "after {took:?}");
+        assert!(took < CLOSE_TIMEOUT + Duration::from_secs(1), "{took:?}");
+    }
+
+    #[test]
+    fn the_detach_key_detaches_while_a_send_is_backed_up() {
+        detaches_while_backed_up(b"", |keys| keys.send(vec![DETACH_KEY]).unwrap());
+    }
+
+    #[test]
+    fn a_split_detach_sequence_detaches_while_a_send_is_backed_up() {
+        detaches_while_backed_up(b"\x1b[92", |keys| keys.send(b";5u".to_vec()).unwrap());
+    }
+
+    #[test]
+    fn the_end_of_standard_input_detaches_while_a_send_is_backed_up() {
+        detaches_while_backed_up(b"", drop);
+    }
+
+    #[test]
+    fn keys_typed_while_a_send_is_backed_up_follow_it_in_order() {
+        let (listener, base) = small_window();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let config = tungstenite::protocol::WebSocketConfig::default()
+                .max_frame_size(None)
+                .max_message_size(None);
+            let mut ws = tungstenite::accept_with_config(stream, Some(config)).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(20));
+            ws.get_mut()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut typed = Vec::new();
+            while let Ok(m) = ws.read() {
+                match m {
+                    Message::Binary(b) => typed.extend_from_slice(&b),
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            typed
+        });
+        let (keys, input) = keys();
+        let ended = client(&base, input, Sink::default());
+        keys.send(vec![b'a'; PASTED]).unwrap();
+        std::thread::sleep(ESCAPE_WAIT * 20);
+        for chunk in [&b"b"[..], b"cd", b"e"] {
+            keys.send(chunk.to_vec()).unwrap();
+        }
+        std::thread::sleep(ESCAPE_WAIT * 4);
+        release.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        keys.send(vec![DETACH_KEY]).unwrap();
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(20)),
+            Ok(Ended::Detached)
+        );
+        let typed = server.join().unwrap();
+        assert_eq!(typed.len(), PASTED + 4);
+        assert_eq!(&typed[PASTED - 1..], b"abcde");
+    }
+
+    #[test]
+    fn a_detach_sequence_held_through_backpressure_still_detaches() {
+        // The start of a detach sequence ends a paste the connection cannot
+        // take at once; its rest comes long after ESCAPE_WAIT, while the
+        // paste still waits to be sent.
+        let (listener, base) = small_window();
         let (release, held) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
