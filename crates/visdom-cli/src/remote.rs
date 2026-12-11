@@ -1,0 +1,707 @@
+//! `visdom remote ps` and `visdom remote stop`: the developer's remote
+//! sessions (interactive Orchestrator chats, each running Claude Code in a
+//! pod), listed, and one of them stopped.
+//!
+//! A session is named by a unique prefix of an active session's id, as
+//! `visdom remote ps` shows it, or by its full id. A full id is not looked
+//! up among the active sessions: the Orchestrator is asked about it
+//! directly, so that a session that has ended says so. `visdom remote
+//! attach` resolves its id the same way ([`session_id`]).
+
+use std::io::{BufRead, Write};
+
+use chrono::{DateTime, Utc};
+
+use crate::doctor::Environment;
+use crate::orchestrator::{self, Orchestrator, RemoteSession};
+
+/// The fewest characters of an id `visdom remote ps` shows; more when it
+/// takes more to tell two sessions apart.
+pub const SHORT_ID_MIN: usize = 8;
+
+/// Why a remote command did not do what it was asked.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RemoteError {
+    /// It was asked in a way it cannot do (exit status 2), such as stopping
+    /// a session without `--yes` and with no terminal to ask on.
+    Usage(String),
+    /// It could not be done (exit status 1).
+    Failed(String),
+}
+
+impl RemoteError {
+    pub fn message(&self) -> &str {
+        match self {
+            RemoteError::Usage(m) | RemoteError::Failed(m) => m,
+        }
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            RemoteError::Usage(_) => 2,
+            RemoteError::Failed(_) => 1,
+        }
+    }
+}
+
+impl From<String> for RemoteError {
+    fn from(message: String) -> Self {
+        RemoteError::Failed(message)
+    }
+}
+
+/// A session's state as `ps` shows it: `starting` while its pod launches,
+/// `running` once it is up, `stopped` otherwise.
+pub fn state(session: &RemoteSession) -> &'static str {
+    match session.pod_state.as_str() {
+        "launching" => "starting",
+        _ if session.running() => "running",
+        _ => "stopped",
+    }
+}
+
+/// Each session's id as `ps` shows it: its first [`SHORT_ID_MIN`]
+/// characters, or as many more as it takes for no other id to start the
+/// same way.
+pub fn short_ids(sessions: &[RemoteSession]) -> Vec<String> {
+    sessions
+        .iter()
+        .enumerate()
+        .map(|(i, session)| {
+            let chars: Vec<char> = session.id.chars().collect();
+            (SHORT_ID_MIN.min(chars.len())..=chars.len())
+                .map(|n| chars[..n].iter().collect::<String>())
+                .find(|prefix| {
+                    sessions
+                        .iter()
+                        .enumerate()
+                        .all(|(j, other)| j == i || !other.id.starts_with(prefix.as_str()))
+                })
+                .unwrap_or_else(|| session.id.clone())
+        })
+        .collect()
+}
+
+/// A duration, short: `45s`, `12m`, `3h 2m`, `2d 1h`.
+pub fn age(seconds: i64) -> String {
+    match seconds.max(0) {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+        s => format!("{}d {}h", s / 86_400, (s % 86_400) / 3600),
+    }
+}
+
+/// How long ago `created_at` (RFC 3339) was; `-` when it cannot be read.
+fn age_since(created_at: &str, now: DateTime<Utc>) -> String {
+    DateTime::parse_from_rfc3339(created_at)
+        .map(|created| age((now - created.with_timezone(&Utc)).num_seconds()))
+        .unwrap_or_else(|_| "-".to_string())
+}
+
+/// Text from elsewhere (a session's title, a file name) as printed on a
+/// terminal: text with a control character (an escape sequence, a carriage
+/// return, a newline) is quoted and escaped, so that it can neither steer
+/// the terminal nor pass for other lines. JSON output keeps the text as it
+/// is.
+pub fn shown(text: &str) -> String {
+    if text.chars().any(char::is_control) {
+        format!("{text:?}")
+    } else {
+        text.to_string()
+    }
+}
+
+/// `visdom remote ps`: one row per session, the title last as it may hold
+/// spaces.
+pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
+    if sessions.is_empty() {
+        return "No remote sessions.\n".to_string();
+    }
+    let ids = short_ids(sessions);
+    let ages: Vec<String> = sessions
+        .iter()
+        .map(|s| age_since(&s.created_at, now))
+        .collect();
+    let width = |header: &str, cells: &mut dyn Iterator<Item = usize>| {
+        cells.max().unwrap_or(0).max(header.len())
+    };
+    let iw = width("ID", &mut ids.iter().map(String::len));
+    let pw = width(
+        "PROJECT",
+        &mut sessions.iter().map(|s| s.project_slug.chars().count()),
+    );
+    let sw = width("STATE", &mut sessions.iter().map(|s| state(s).len()));
+    let aw = width("AGE", &mut ages.iter().map(String::len));
+    let row = |id: &str, project: &str, state: &str, attached: &str, age: &str, title: &str| {
+        format!("{id:<iw$}  {project:<pw$}  {state:<sw$}  {attached:<8}  {age:<aw$}  {title}\n")
+    };
+    let mut out = row("ID", "PROJECT", "STATE", "ATTACHED", "AGE", "TITLE");
+    for (i, s) in sessions.iter().enumerate() {
+        let title = match s.title.as_deref().map(str::trim) {
+            Some(t) if !t.is_empty() => shown(t),
+            _ => "-".to_string(),
+        };
+        out.push_str(&row(
+            &ids[i],
+            &s.project_slug,
+            state(s),
+            if s.terminal_attached { "yes" } else { "no" },
+            &ages[i],
+            &title,
+        ));
+    }
+    out
+}
+
+/// `visdom remote ps --json`: the sessions as the Orchestrator lists them
+/// (full ids), each with the `state` the table shows, as one JSON array.
+pub fn ps_json(sessions: &[RemoteSession]) -> String {
+    let rows: Vec<serde_json::Value> = sessions
+        .iter()
+        .map(|s| {
+            let mut row = serde_json::to_value(s).expect("a session serializes");
+            row["state"] = state(s).into();
+            row
+        })
+        .collect();
+    format!(
+        "{}\n",
+        serde_json::to_string(&rows).expect("JSON values serialize")
+    )
+}
+
+/// A full session id (a UUID: 8-4-4-4-12 hex digits), as opposed to a
+/// prefix of one.
+pub fn is_full_id(wanted: &str) -> bool {
+    wanted.len() == 36 && uuid::Uuid::parse_str(wanted).is_ok()
+}
+
+/// The active session `wanted` names: the one whose id it begins (in any
+/// case). An empty `wanted` names the only session there is. The error
+/// names the sessions to choose from, as `ps` shows them.
+pub fn resolve(active: &[RemoteSession], wanted: &str) -> Result<String, String> {
+    if active.is_empty() {
+        return Err("you have no active remote session".to_string());
+    }
+    let shown = short_ids(active);
+    let named = |which: &[usize]| {
+        which
+            .iter()
+            .map(|&i| shown[i].as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let all: Vec<usize> = (0..active.len()).collect();
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return match active {
+            [only] => Ok(only.id.clone()),
+            _ => Err(format!(
+                "{} remote sessions are active ({}): say which one",
+                active.len(),
+                named(&all)
+            )),
+        };
+    }
+    let lower = wanted.to_ascii_lowercase();
+    let matches: Vec<usize> = all
+        .iter()
+        .copied()
+        .filter(|&i| active[i].id.to_ascii_lowercase().starts_with(&lower))
+        .collect();
+    match matches.as_slice() {
+        [i] => Ok(active[*i].id.clone()),
+        [] => Err(format!(
+            "no active remote session's id starts with {wanted:?}; the active ones are: {} \
+             (see `visdom remote ps`)",
+            named(&all)
+        )),
+        _ => Err(format!(
+            "{wanted:?} is the start of more than one remote session's id ({}): give more of it",
+            named(&matches)
+        )),
+    }
+}
+
+/// The session `visdom remote attach` connects to: a full id as it is (the
+/// Orchestrator says why it cannot attach), else [`resolve`] among the
+/// active sessions.
+pub async fn session_id(orchestrator: &Orchestrator, wanted: &str) -> Result<String, String> {
+    let wanted = wanted.trim();
+    if is_full_id(wanted) {
+        return Ok(wanted.to_string());
+    }
+    resolve(&orchestrator.list_interactive().await?, wanted)
+}
+
+/// The session `visdom remote stop` completes, and its title. A full id is
+/// asked about directly, so that a session that is no longer active says
+/// so.
+pub async fn stop_target(
+    orchestrator: &Orchestrator,
+    wanted: &str,
+) -> Result<(String, Option<String>), String> {
+    let wanted = wanted.trim();
+    if is_full_id(wanted) {
+        return match orchestrator.chat_session(wanted).await? {
+            None => Err(format!(
+                "the Orchestrator has no remote session {wanted} of yours"
+            )),
+            Some(s) if s.status != "Active" => Err(format!(
+                "remote session {wanted} is not active ({}): there is nothing to stop",
+                s.status
+            )),
+            Some(s) => Ok((wanted.to_string(), s.title)),
+        };
+    }
+    let active = orchestrator.list_interactive().await?;
+    let id = resolve(&active, wanted)?;
+    let title = active
+        .iter()
+        .find(|s| s.id == id)
+        .and_then(|s| s.title.clone());
+    Ok((id, title))
+}
+
+/// Whether stopping may go ahead without asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Consent {
+    /// `--yes`.
+    Given,
+    /// Ask on the terminal first.
+    Ask,
+}
+
+/// What `visdom remote stop` says when it has nobody to ask.
+pub const STOP_NEEDS_TERMINAL: &str = "stopping a remote session asks first, and there is no \
+                                       terminal to ask on: pass --yes to stop it without asking";
+
+/// What `visdom remote stop` says when given a blank id.
+pub const STOP_NEEDS_ID: &str =
+    "say which remote session to stop: give its id, or the start of it, as `visdom remote ps` \
+     shows it";
+
+/// `--yes` goes ahead without asking; otherwise there must be a terminal to
+/// ask on, or it is a usage error saying `usage`. Decided before anything is
+/// sent.
+pub fn consent(yes: bool, terminal: bool, usage: &str) -> Result<Consent, RemoteError> {
+    match (yes, terminal) {
+        (true, _) => Ok(Consent::Given),
+        (false, true) => Ok(Consent::Ask),
+        (false, false) => Err(RemoteError::Usage(usage.to_string())),
+    }
+}
+
+/// Asks `question` on `out`, followed by `[y/N]`, and reads the answer from
+/// `input`: `y` or `yes` (any case) is yes; anything else, or the end of
+/// input, is no.
+pub fn confirm(question: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> bool {
+    let _ = write!(out, "{question} [y/N] ");
+    let _ = out.flush();
+    let mut answer = String::new();
+    match input.read_line(&mut answer) {
+        Ok(0) | Err(_) => {
+            let _ = writeln!(out);
+            false
+        }
+        Ok(_) => matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+    }
+}
+
+/// [`confirm`] on the terminal: the question on stderr, the answer from
+/// stdin.
+pub fn confirm_on_terminal(question: &str) -> bool {
+    confirm(
+        question,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr(),
+    )
+}
+
+/// The question [`ask_stop`] asks.
+fn stop_question(id: &str, title: Option<&str>) -> String {
+    let title = title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| format!(" ({})", shown(t)))
+        .unwrap_or_default();
+    format!("Stop remote session {id}{title}? Its pod is stopped and the session ends.")
+}
+
+/// Asks on `out` whether to stop session `id` and reads the answer from
+/// `input`, as [`confirm`] does.
+pub fn ask_stop(
+    id: &str,
+    title: Option<&str>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> bool {
+    confirm(&stop_question(id, title), input, out)
+}
+
+/// [`ask_stop`] on the terminal: the question on stderr, the answer from
+/// stdin.
+pub fn ask_stop_on_terminal(id: &str, title: Option<&str>) -> bool {
+    confirm_on_terminal(&stop_question(id, title))
+}
+
+/// `visdom remote ps`: what to print on stdout.
+pub fn ps(
+    env: &Environment,
+    runtime: &tokio::runtime::Runtime,
+    json: bool,
+) -> Result<String, RemoteError> {
+    let orchestrator = orchestrator::connect(env, runtime)?;
+    let sessions = runtime.block_on(orchestrator.list_interactive())?;
+    Ok(if json {
+        ps_json(&sessions)
+    } else {
+        ps_table(&sessions, Utc::now())
+    })
+}
+
+/// How `visdom remote stop` ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// The session with this id was completed.
+    Completed(String),
+    /// The developer said no.
+    Declined,
+}
+
+/// `visdom remote stop <wanted>`. `terminal`: whether there is somebody to
+/// ask, which `ask` does (given the session's id and title).
+pub fn stop(
+    env: &Environment,
+    runtime: &tokio::runtime::Runtime,
+    wanted: &str,
+    yes: bool,
+    terminal: bool,
+    ask: impl FnOnce(&str, Option<&str>) -> bool,
+) -> Result<Stopped, RemoteError> {
+    // A blank id would name "the only session", and stop it.
+    if wanted.trim().is_empty() {
+        return Err(RemoteError::Usage(STOP_NEEDS_ID.to_string()));
+    }
+    let consent = consent(yes, terminal, STOP_NEEDS_TERMINAL)?;
+    let orchestrator = orchestrator::connect(env, runtime)?;
+    let (id, title) = runtime.block_on(stop_target(&orchestrator, wanted))?;
+    if consent == Consent::Ask && !ask(&id, title.as_deref()) {
+        return Ok(Stopped::Declined);
+    }
+    runtime.block_on(orchestrator.complete_chat(&id))?;
+    Ok(Stopped::Completed(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_http::MockServer;
+
+    const FULL_ID: &str = "01a2563d-14c1-7483-b52c-4197d64c6f3a";
+
+    fn session(id: &str) -> RemoteSession {
+        RemoteSession {
+            id: id.into(),
+            project_slug: "alpha".into(),
+            title: None,
+            pod_state: "ready".into(),
+            terminal_attached: false,
+            created_at: "2026-12-08T10:00:00Z".into(),
+        }
+    }
+
+    fn at(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn a_unique_prefix_names_a_session_and_an_ambiguous_one_names_the_matches() {
+        let rows = [
+            session("0194aaaa-1111"),
+            session("0194aaab-2222"),
+            session("0195ffff-3333"),
+        ];
+        assert_eq!(resolve(&rows, "0195").unwrap(), "0195ffff-3333");
+        assert_eq!(resolve(&rows, "0194AAAB").unwrap(), "0194aaab-2222");
+        assert_eq!(resolve(&rows, "0194aaab-2222").unwrap(), "0194aaab-2222");
+        let err = resolve(&rows, "0194").unwrap_err();
+        assert!(
+            err.contains("more than one")
+                && err.contains("0194aaaa, 0194aaab")
+                && !err.contains("0195ffff"),
+            "{err}"
+        );
+        let err = resolve(&rows, "").unwrap_err();
+        assert!(
+            err.contains("3 remote sessions are active") && err.contains("say which one"),
+            "{err}"
+        );
+        assert_eq!(resolve(&rows[..1], "").unwrap(), "0194aaaa-1111");
+        assert_eq!(
+            resolve(&[], "0194").unwrap_err(),
+            "you have no active remote session"
+        );
+    }
+
+    #[test]
+    fn a_prefix_that_matches_nothing_names_the_active_sessions() {
+        let rows = [session("0194aaaa-1111"), session("0195ffff-3333")];
+        assert_eq!(
+            resolve(&rows, "zz").unwrap_err(),
+            "no active remote session's id starts with \"zz\"; the active ones are: 0194aaaa, \
+             0195ffff (see `visdom remote ps`)"
+        );
+    }
+
+    #[test]
+    fn full_ids_are_uuids() {
+        assert!(is_full_id(FULL_ID));
+        assert!(is_full_id(&FULL_ID.to_ascii_uppercase()));
+        for not in [
+            "01a2563d",
+            "01a2563d-14c1-7483-b52c-4197d64c6f3",
+            "01a2563d-14c1-7483-b52c-4197d64c6f3az",
+            "01a2563d_14c1_7483_b52c_4197d64c6f3a",
+            "s-0a1b2c3d",
+        ] {
+            assert!(!is_full_id(not), "{not}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_id_is_not_looked_up_among_the_active_sessions() {
+        let server = MockServer::start(&[]);
+        let orchestrator = Orchestrator::new(&server.url, "t");
+        assert_eq!(session_id(&orchestrator, FULL_ID).await.unwrap(), FULL_ID);
+        assert!(server.routes().is_empty(), "{:?}", server.routes());
+    }
+
+    #[tokio::test]
+    async fn a_prefix_is_looked_up_among_the_active_sessions() {
+        let server = MockServer::start(&[(
+            "GET /api/v1/chat_sessions/interactive",
+            200,
+            r#"[{"id":"0194aaaa-1111","project_slug":"alpha","title":"fix it","pod_state":"ready","terminal_attached":false,"created_at":"2026-12-08T10:00:00Z"}]"#,
+        )]);
+        let orchestrator = Orchestrator::new(&server.url, "t");
+        assert_eq!(
+            session_id(&orchestrator, "0194").await.unwrap(),
+            "0194aaaa-1111"
+        );
+        assert_eq!(
+            stop_target(&orchestrator, "0194").await.unwrap(),
+            ("0194aaaa-1111".to_string(), Some("fix it".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_a_full_id_that_is_not_active_names_its_status() {
+        let look = format!("GET /api/v1/chat_sessions/{FULL_ID}");
+        let server = MockServer::start(&[(&look, 200, r#"{"status":"Completed","title":"t"}"#)]);
+        let orchestrator = Orchestrator::new(&server.url, "t");
+        assert_eq!(
+            stop_target(&orchestrator, FULL_ID).await.unwrap_err(),
+            format!("remote session {FULL_ID} is not active (Completed): there is nothing to stop")
+        );
+        assert_eq!(server.routes(), [look]);
+
+        let server = MockServer::start(&[(
+            &format!("GET /api/v1/chat_sessions/{FULL_ID}"),
+            200,
+            r#"{"status":"Active","title":"fix it"}"#,
+        )]);
+        let orchestrator = Orchestrator::new(&server.url, "t");
+        assert_eq!(
+            stop_target(&orchestrator, FULL_ID).await.unwrap(),
+            (FULL_ID.to_string(), Some("fix it".to_string()))
+        );
+
+        // Nothing routed: a 404.
+        let server = MockServer::start(&[]);
+        let orchestrator = Orchestrator::new(&server.url, "t");
+        assert_eq!(
+            stop_target(&orchestrator, FULL_ID).await.unwrap_err(),
+            format!("the Orchestrator has no remote session {FULL_ID} of yours")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_orchestrator_that_cannot_be_reached_is_one_line() {
+        // Nothing listens on port 1.
+        let orchestrator = Orchestrator::new("http://127.0.0.1:1", "t");
+        let err = orchestrator.list_interactive().await.unwrap_err();
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(err.contains("http://127.0.0.1:1"), "{err}");
+    }
+
+    #[test]
+    fn stopping_without_a_terminal_or_yes_is_a_usage_error() {
+        let consent = |yes, terminal| consent(yes, terminal, STOP_NEEDS_TERMINAL);
+        let err = consent(false, false).unwrap_err();
+        assert!(matches!(err, RemoteError::Usage(_)), "{err:?}");
+        assert!(err.message().contains("--yes"), "{err:?}");
+        assert_eq!(err.exit_code(), 2);
+        assert_eq!(consent(true, false), Ok(Consent::Given));
+        assert_eq!(consent(true, true), Ok(Consent::Given));
+        assert_eq!(consent(false, true), Ok(Consent::Ask));
+    }
+
+    #[test]
+    fn the_question_is_no_unless_answered_yes() {
+        let ask = |input: &str| {
+            let mut out = Vec::new();
+            let yes = ask_stop("0194a", Some("fix it"), &mut input.as_bytes(), &mut out);
+            (yes, String::from_utf8(out).unwrap())
+        };
+        let (yes, out) = ask("y\n");
+        assert!(yes);
+        assert!(
+            out.starts_with("Stop remote session 0194a (fix it)?") && out.contains("[y/N]"),
+            "{out}"
+        );
+        assert!(ask("YES\n").0);
+        assert!(!ask("\n").0);
+        assert!(!ask("n\n").0);
+        assert!(!ask("maybe\n").0);
+        assert!(!ask("").0);
+        let mut out = Vec::new();
+        ask_stop("0194a", None, &mut "y\n".as_bytes(), &mut out);
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .starts_with("Stop remote session 0194a? "));
+    }
+
+    #[test]
+    fn short_ids_are_as_long_as_it_takes_to_tell_them_apart() {
+        let rows = [
+            session("0194aaaa-1111-7000"),
+            session("0194aaaa-2222-7000"),
+            session("0195ffff-3333-7000"),
+            session("abc"),
+        ];
+        assert_eq!(
+            short_ids(&rows),
+            ["0194aaaa-1", "0194aaaa-2", "0195ffff", "abc"]
+        );
+        // The same id twice cannot be shortened.
+        let twice = [session("0194aaaa-1111"), session("0194aaaa-1111")];
+        assert_eq!(short_ids(&twice), ["0194aaaa-1111", "0194aaaa-1111"]);
+    }
+
+    #[test]
+    fn ages_are_short_and_readable() {
+        assert_eq!(age(5), "5s");
+        assert_eq!(age(-3), "0s");
+        assert_eq!(age(65), "1m");
+        assert_eq!(age(3 * 3600 + 120), "3h 2m");
+        assert_eq!(age(2 * 86_400 + 3600), "2d 1h");
+        let now = at("2026-12-08T10:02:05Z");
+        assert_eq!(age_since("2026-12-08T10:00:00Z", now), "2m");
+        assert_eq!(age_since("2026-12-08T11:00:00.5+01:00", now), "2m");
+        assert_eq!(age_since("", now), "-");
+    }
+
+    #[test]
+    fn the_table_shows_state_terminal_age_and_title() {
+        let now = at("2026-12-08T10:02:05Z");
+        let mut running = session("0194aaaa-1111");
+        running.terminal_attached = true;
+        running.title = Some("fix the build".into());
+        let mut starting = session("0195ffff-2222");
+        starting.pod_state = "launching".into();
+        starting.project_slug = "a-longer-project".into();
+        let mut stopped = session("0196eeee-3333");
+        stopped.pod_state = "absent".into();
+        stopped.created_at = String::new();
+        let table = ps_table(&[running, starting, stopped], now);
+        assert_eq!(
+            table,
+            "ID        PROJECT           STATE     ATTACHED  AGE  TITLE\n\
+             0194aaaa  alpha             running   yes       2m   fix the build\n\
+             0195ffff  a-longer-project  starting  no        2m   -\n\
+             0196eeee  alpha             stopped   no        -    -\n"
+        );
+        assert_eq!(ps_table(&[], now), "No remote sessions.\n");
+    }
+
+    const FORGED_TITLES: [&str; 3] = [
+        "\x1b[2J\x1b[Hcleared",
+        "half\rrewritten",
+        "fix it\n0195ffff  alpha  running  yes  1m   forged row",
+    ];
+
+    #[test]
+    fn titles_cannot_steer_the_terminal_or_forge_rows() {
+        let now = at("2026-12-08T10:02:05Z");
+        let sessions: Vec<RemoteSession> = FORGED_TITLES
+            .iter()
+            .enumerate()
+            .map(|(i, title)| {
+                let mut s = session(&format!("019{i}aaaa-1111"));
+                s.title = Some(title.to_string());
+                s
+            })
+            .collect();
+        let table = ps_table(&sessions, now);
+        assert!(!table.contains(['\x1b', '\r']), "{table:?}");
+        assert_eq!(table.lines().count(), 4, "{table}");
+        assert!(table.contains(r#""\u{1b}[2J\u{1b}[Hcleared""#), "{table}");
+        assert!(table.contains(r#""half\rrewritten""#), "{table}");
+        assert!(table.contains(r#""fix it\n0195ffff"#), "{table}");
+        // Plain titles are shown as they are.
+        assert!(
+            shown("fix the build") == "fix the build" && shown("ü ok") == "ü ok",
+            "{}",
+            shown("fix the build")
+        );
+    }
+
+    #[test]
+    fn the_stop_question_cannot_be_rewritten_by_the_title() {
+        for title in FORGED_TITLES {
+            let question = stop_question(FULL_ID, Some(title));
+            assert!(!question.chars().any(char::is_control), "{question:?}");
+            assert!(question.starts_with(&format!("Stop remote session {FULL_ID} (\"")));
+        }
+    }
+
+    #[test]
+    fn the_json_keeps_titles_as_they_are() {
+        let sessions: Vec<RemoteSession> = FORGED_TITLES
+            .iter()
+            .map(|title| {
+                let mut s = session(FULL_ID);
+                s.title = Some(title.to_string());
+                s
+            })
+            .collect();
+        let json: serde_json::Value = serde_json::from_str(&ps_json(&sessions)).unwrap();
+        for (row, title) in json.as_array().unwrap().iter().zip(FORGED_TITLES) {
+            assert_eq!(row["title"], title);
+        }
+    }
+
+    #[test]
+    fn the_json_is_the_sessions_with_their_state() {
+        let mut starting = session(FULL_ID);
+        starting.pod_state = "launching".into();
+        let json: serde_json::Value = serde_json::from_str(&ps_json(&[starting])).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!([{
+                "id": FULL_ID,
+                "project_slug": "alpha",
+                "title": null,
+                "pod_state": "launching",
+                "terminal_attached": false,
+                "created_at": "2026-12-08T10:00:00Z",
+                "state": "starting",
+            }])
+        );
+        assert_eq!(ps_json(&[]), "[]\n");
+    }
+}
