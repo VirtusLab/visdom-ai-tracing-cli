@@ -9,15 +9,20 @@
 //! `/<user>/<workspace>/<project>/<repo>` ([`names`]), instead of at the
 //! repository's local path, which a new conversation does not need.
 //!
-//! The folder is checked against the Orchestrator's rules once the project
-//! is chosen, before the bundle is built or anything is sent.
+//! The steps run in `visdom push`'s order: what is wrong on this machine
+//! (the terminal, the repository, its folder's name, the project setting)
+//! is said before the Orchestrator is asked anything; the folder is checked
+//! against the Orchestrator's rules once the project is chosen; and the
+//! checkout is read only then, right before it is packed
+//! ([`Prepared::read`]), so that what is sent is the work tree as it is
+//! then.
 
 use std::path::Path;
 
 use crate::doctor::Environment;
 use crate::handoff::checkout;
 use crate::orchestrator;
-use crate::push::{self, Local, PushOptions, Pushed, Terminal, Workdir};
+use crate::push::{self, Prepared, PushOptions, Pushed, Terminal, Workdir};
 use crate::remote::RemoteError;
 
 /// The workspace part of the folder. Control Plane has one workspace and no
@@ -62,26 +67,32 @@ impl Names {
 /// - `workspace`: [`WORKSPACE`], added by [`Names::workdir`].
 /// - `project`: the chosen Orchestrator project's slug (Orchestrator
 ///   projects mirror Control Plane's), added by [`Names::workdir`].
-/// - `repo`: the name of the repository root's folder (`repo_root`).
+/// - `repo`: the name of the repository root's folder ([`repo_name`]),
+///   known before the login is read.
 ///
 /// Each is made [`path_safe`]; a source that leaves nothing is skipped.
-pub fn names(token: &str, repo_root: &Path) -> Result<Names, String> {
+pub fn names(token: &str, repo: String) -> Result<Names, String> {
     let claims = tracevault_cli::oidc::unverified_claims(token);
     let user = user_name(claims.as_ref()).ok_or(
         "cannot tell your user name from your Visdom login (its token has no usable \
          preferred_username, email or sub), and the session's folder is named after it",
     )?;
+    Ok(Names { user, repo })
+}
+
+/// The `repo` part of a session's folder ([`names`]): the name of the
+/// folder `repo_root` is, [`path_safe`].
+pub fn repo_name(repo_root: &Path) -> Result<String, String> {
     let folder = repo_root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let repo = path_safe(&folder).ok_or_else(|| {
+    path_safe(&folder).ok_or_else(|| {
         format!(
             "the repository's folder {} has no name to name the session's folder after",
             repo_root.display()
         )
-    })?;
-    Ok(Names { user, repo })
+    })
 }
 
 /// The user name in a login's claims, as [`names`] takes it.
@@ -123,18 +134,21 @@ pub fn start(
     ask: impl FnOnce() -> bool,
 ) -> Result<Pushed, RemoteError> {
     let consent = push::check_terminal("remote start", options, terminal)?;
-    let checkout = checkout::capture(&env.cwd)?;
+    // Only checked here: the work tree is read once the Orchestrator has
+    // answered ([`push::send`]).
+    let repo = checkout::open(&env.cwd)?;
+    let repo_name = repo_name(&repo.root)?;
     let project = orchestrator::project_setting(env, options.project.as_deref())?;
     let mut orchestrator = orchestrator::connect(env, runtime)?;
-    let names = names(orchestrator.token(), &checkout.root)?;
-    let local = Local {
+    let names = names(orchestrator.token(), repo_name)?;
+    let prepared = Prepared {
         cwd: env.cwd.clone(),
-        checkout,
+        repo,
         workdir: Workdir::Named(names),
         transcript: None,
         project,
     };
-    push::deliver(runtime, &mut orchestrator, &local, options, consent, ask)
+    push::deliver(runtime, &mut orchestrator, &prepared, options, consent, ask)
 }
 
 #[cfg(test)]
@@ -207,7 +221,8 @@ mod tests {
     #[test]
     fn the_names_come_from_the_login_and_the_repository_folder() {
         let token = jwt(serde_json::json!({"aud":"orchestrator","preferred_username":"jan@x.com"}));
-        let names = names(&token, Path::new("/Users/jan/src/My Repo")).unwrap();
+        let repo = repo_name(Path::new("/Users/jan/src/My Repo")).unwrap();
+        let names = names(&token, repo).unwrap();
         assert_eq!(
             names,
             Names {
@@ -223,12 +238,15 @@ mod tests {
 
     #[test]
     fn a_login_without_a_user_name_says_so() {
-        let err = names("opaque-token", Path::new("/src/r")).unwrap_err();
+        let err = names("opaque-token", "r".into()).unwrap_err();
         assert!(err.contains("user name"), "{err}");
         let token = jwt(serde_json::json!({"aud":"orchestrator"}));
-        assert!(names(&token, Path::new("/src/r")).is_err());
-        let token = jwt(serde_json::json!({"sub":"s"}));
-        let err = names(&token, Path::new("/")).unwrap_err();
+        assert!(names(&token, "r".into()).is_err());
+    }
+
+    #[test]
+    fn a_repository_folder_without_a_name_says_so() {
+        let err = repo_name(Path::new("/")).unwrap_err();
         assert!(err.contains("repository's folder"), "{err}");
     }
 

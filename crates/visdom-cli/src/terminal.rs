@@ -12,23 +12,31 @@
 //! The server pings every minute and drops a client it has not heard from
 //! for two, so the relay answers pings while nobody types.
 //!
-//! The relay is a blocking `tungstenite` socket on the calling thread; the
-//! keyboard is read on a thread of its own, which is stopped and joined
-//! before the relay returns. Sending is bounded: a connection that takes
-//! nothing for [`SEND_TIMEOUT`] ends the relay. The terminal is in raw mode
-//! for the relay and is put back however it ends: detached, an error, a
-//! panic or a signal. Ctrl-\ ([`DETACH_KEY`]) detaches and leaves the
-//! session running.
+//! The relay runs on the calling thread over a non-blocking socket: it waits
+//! in `poll` on the connection and on a pipe the keyboard rings, so a frame
+//! that arrives slowly never keeps it from what is typed, and a paste never
+//! keeps it from what arrives (it sends a pass's worth, then reads). The
+//! keyboard is read on a thread of its own into a bounded queue, and that
+//! thread is stopped and joined before the relay returns. Sending is
+//! bounded: a connection that takes nothing for [`SEND_TIMEOUT`] ends the
+//! relay. The terminal is in raw mode for the relay and is put back however
+//! it ends: detached, an error, a panic or a signal. Ctrl-\ ([`DETACH_KEY`])
+//! detaches and leaves the session running.
+//!
+//! The upgrade request is made here rather than by tungstenite, so that a
+//! refusal's body is read whole, however it is split on the way.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, SendError, SyncSender, TryRecvError, TrySendError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tungstenite::client::IntoClientRequest;
-use tungstenite::error::Error as WsError;
+use tungstenite::error::{Error as WsError, ProtocolError, SubProtocolError};
+use tungstenite::protocol::Role;
 use tungstenite::Message;
 
 use crate::orchestrator::{Problem, LOG_IN_AGAIN};
@@ -40,9 +48,12 @@ pub const DETACH_KEY: u8 = 0x1c;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(150);
 /// Reaching the Orchestrator at all.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long one read from the socket may block, so the loop can look at the
-/// keyboard, the window size and frames waiting to be sent.
-const POLL: Duration = Duration::from_millis(50);
+/// How long a refusal's body may take to come after its headers.
+const BODY_WAIT: Duration = Duration::from_secs(5);
+/// The most of a refusal's body that is read.
+const MAX_BODY: usize = 64 * 1024;
+/// The longest headers an answer to the upgrade may have.
+const MAX_HEAD: usize = 64 * 1024;
 /// How often the window size is looked at.
 const SIZE_POLL: Duration = Duration::from_millis(200);
 /// What the Orchestrator sends a terminal before closing it, once another
@@ -62,6 +73,18 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const ESCAPE_WAIT: Duration = Duration::from_millis(25);
 /// The longest start of an escape sequence held back.
 const MAX_HELD: usize = 32;
+/// How many reads of the keyboard (of at most 4 KiB each) may wait for the
+/// relay; past that the keyboard is held back, and the terminal holds what
+/// is typed.
+const KEY_QUEUE: usize = 16;
+/// How much of what was typed one pass of the relay sends before it looks
+/// at the connection again.
+const KEY_BUDGET: usize = 64 * 1024;
+/// How much of what arrived (bytes of its frames) one pass of the relay takes
+/// before it looks at the keyboard again.
+const OUTPUT_BUDGET: usize = 64 * 1024;
+/// How often a keyboard reader whose queue is full looks again.
+const QUEUE_RETRY: Duration = Duration::from_millis(10);
 
 /// How an attached session came to an end.
 #[derive(Debug, PartialEq, Eq)]
@@ -156,13 +179,156 @@ pub fn refusal(id: &str, status: u16, body: &[u8]) -> String {
     }
 }
 
-type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
+/// The connection under the relay's WebSocket: TCP, or TLS over it.
+enum Transport {
+    Plain(Tcp),
+    Tls(Box<Tls>),
+}
 
-/// An open relay: the WebSocket, and its TCP stream once more to change its
-/// timeouts after the handshake.
+/// A TCP stream that counts what the connection took of what was sent.
+struct Tcp {
+    stream: TcpStream,
+    sent: u64,
+}
+
+impl Read for Tcp {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Tcp {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.stream.write(buf)?;
+        self.sent += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// TLS over [`Tcp`]. Unlike `rustls::StreamOwned`, a read does not wait for
+/// the records still to be sent: on a non-blocking socket, a connection that
+/// is slow to take what is sent can still be read from.
+struct Tls {
+    conn: rustls::ClientConnection,
+    tcp: Tcp,
+}
+
+impl Tls {
+    /// Sends the records that wait, as far as the connection takes them.
+    fn send_records(&mut self) -> std::io::Result<()> {
+        while self.conn.wants_write() {
+            if self.conn.write_tls(&mut self.tcp)? == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Read for Tls {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            // What is decrypted already comes first, without the socket.
+            match self.conn.reader().read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                done => return done,
+            }
+            // What the peer is owed (a handshake message, a key update),
+            // as far as it goes now; then the next records.
+            if let Err(e) = self.send_records() {
+                if !would_block(&e) {
+                    return Err(e);
+                }
+            }
+            // At the end of the stream the reader above says how it ended.
+            self.conn.read_tls(&mut self.tcp)?;
+            self.conn
+                .process_new_packets()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        }
+    }
+}
+
+impl Write for Tls {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // Room first: the records that wait go out as far as they can.
+        if let Err(e) = self.send_records() {
+            if !would_block(&e) {
+                return Err(e);
+            }
+        }
+        let n = self.conn.writer().write(buf)?;
+        // What was taken is the caller's to count; a failure to send it on
+        // shows in the next call.
+        let _ = self.send_records();
+        if n == 0 {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.conn.writer().flush()?;
+        self.send_records()?;
+        self.tcp.flush()
+    }
+}
+
+impl Transport {
+    fn tcp(&self) -> &Tcp {
+        match self {
+            Transport::Plain(tcp) => tcp,
+            Transport::Tls(tls) => &tls.tcp,
+        }
+    }
+
+    /// The bytes the connection took, all told.
+    fn sent(&self) -> u64 {
+        self.tcp().sent
+    }
+
+    fn fd(&self) -> RawFd {
+        self.tcp().stream.as_raw_fd()
+    }
+}
+
+impl Read for Transport {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Transport::Plain(tcp) => tcp.read(buf),
+            Transport::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for Transport {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Transport::Plain(tcp) => tcp.write(buf),
+            Transport::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Transport::Plain(tcp) => tcp.flush(),
+            Transport::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
+type Socket = tungstenite::WebSocket<Transport>;
+
+/// An open relay.
 pub struct Connection {
     socket: Socket,
-    control: TcpStream,
     /// How long the connection may accept nothing of what is sent.
     send_timeout: Duration,
 }
@@ -179,6 +345,18 @@ fn connect_with_timeout(
     token: &str,
     id: &str,
     timeout: Duration,
+) -> Result<Connection, String> {
+    open(base, token, id, timeout, None)
+}
+
+/// [`connect`], the upgrade given `timeout` to finish, and TLS checked
+/// against `tls` (the system's roots when `None`).
+fn open(
+    base: &str,
+    token: &str,
+    id: &str,
+    timeout: Duration,
+    tls: Option<Arc<rustls::ClientConfig>>,
 ) -> Result<Connection, String> {
     let url = terminal_url(base, id);
     let mut request = url
@@ -198,13 +376,8 @@ fn connect_with_timeout(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_owned();
-    let port = uri
-        .port_u16()
-        .unwrap_or(if uri.scheme_str() == Some("wss") {
-            443
-        } else {
-            80
-        });
+    let secure = uri.scheme_str() == Some("wss");
+    let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
     let unreachable = |e: std::io::Error| format!("cannot reach the Orchestrator at {base} ({e})");
     // Each address in turn, as long as none answers.
     let mut tcp = None;
@@ -233,113 +406,394 @@ fn connect_with_timeout(
     tcp.set_read_timeout(Some(timeout))
         .and_then(|()| tcp.set_write_timeout(Some(timeout)))
         .map_err(unreachable)?;
-    let control = tcp.try_clone().map_err(unreachable)?;
+    let deadline = Instant::now() + timeout;
     let timed_out = || {
         format!(
             "the Orchestrator at {base} did not open the terminal within {} s",
             timeout.as_secs()
         )
     };
-    match tungstenite::client_tls_with_config(request, tcp, None, None) {
-        Ok((socket, _)) => Ok(Connection {
-            socket,
-            control,
-            send_timeout: SEND_TIMEOUT,
-        }),
-        Err(tungstenite::HandshakeError::Failure(WsError::Http(response))) => {
-            let body = response.body().clone().unwrap_or_default();
-            Err(refusal(id, response.status().as_u16(), &body))
+    let failed = |e: &dyn std::fmt::Display| {
+        format!("could not open the terminal of remote session {id} at {base}: {e}")
+    };
+    let broke = |e: std::io::Error| {
+        if is_timeout(&e) {
+            timed_out()
+        } else {
+            failed(&WsError::Io(e))
         }
-        // A read that timed out surfaces as an interrupted handshake.
-        Err(tungstenite::HandshakeError::Interrupted(_)) => Err(timed_out()),
-        Err(tungstenite::HandshakeError::Failure(WsError::Io(e))) if is_timeout(&e) => {
-            Err(timed_out())
+    };
+    let tcp = Tcp {
+        stream: tcp,
+        sent: 0,
+    };
+    let mut transport = if secure {
+        let config = match tls {
+            Some(config) => config,
+            None => system_tls().map_err(|e| failed(&e))?,
+        };
+        let name = rustls::pki_types::ServerName::try_from(host.clone())
+            .map_err(|_| failed(&format!("{host} is not a name a certificate can be for")))?;
+        let conn = rustls::ClientConnection::new(config, name).map_err(|e| failed(&e))?;
+        let mut tls = Tls { conn, tcp };
+        while tls.conn.is_handshaking() {
+            tls.conn.complete_io(&mut tls.tcp).map_err(broke)?;
         }
-        Err(e) => Err(format!(
-            "could not open the terminal of remote session {id} at {base}: {e}"
-        )),
+        Transport::Tls(Box::new(tls))
+    } else {
+        Transport::Plain(tcp)
+    };
+    let (upgrade, key) =
+        tungstenite::handshake::client::generate_request(request).map_err(|e| failed(&e))?;
+    transport
+        .write_all(&upgrade)
+        .and_then(|()| transport.flush())
+        .map_err(broke)?;
+    let head = read_head(&mut transport, deadline).map_err(broke)?;
+    if head.status != 101 {
+        let body = read_body(
+            &mut transport,
+            &head,
+            deadline.min(Instant::now() + BODY_WAIT),
+        );
+        return Err(refusal(id, head.status, &body));
+    }
+    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+    accepts(&head, &accept).map_err(|e| failed(&e))?;
+    Ok(Connection {
+        socket: tungstenite::WebSocket::from_partially_read(
+            transport,
+            head.rest,
+            Role::Client,
+            None,
+        ),
+        send_timeout: SEND_TIMEOUT,
+    })
+}
+
+/// TLS checked against the system's root certificates, as tungstenite's
+/// `rustls-tls-native-roots` does.
+fn system_tls() -> Result<Arc<rustls::ClientConfig>, String> {
+    let found = rustls_native_certs::load_native_certs();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(found.certs);
+    if roots.is_empty() {
+        return Err(format!(
+            "no root certificates were found on this system ({:?})",
+            found.errors
+        ));
+    }
+    Ok(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+/// The status line and headers of the answer to the upgrade, and what came
+/// after them.
+struct Head {
+    status: u16,
+    /// Names in lower case.
+    headers: Vec<(String, Vec<u8>)>,
+    rest: Vec<u8>,
+}
+
+impl Head {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, v)| std::str::from_utf8(v).ok())
+            .map(str::trim)
+    }
+
+    /// Whether header `name` lists `token`, in any case.
+    fn lists(&self, name: &str, token: &str) -> bool {
+        self.header(name)
+            .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
     }
 }
 
-/// The relay, until it ends. Every pass sends what was typed, notices a new
-/// window size, flushes (which also sends the Pong that answers the
-/// server's Ping, so an idle terminal is not dropped) and reads from the
-/// socket for at most [`POLL`]. `size` is the terminal's (rows, columns).
+/// Reads the answer to the upgrade up to the end of its headers, by
+/// `deadline`.
+fn read_head(stream: &mut Transport, deadline: Instant) -> std::io::Result<Head> {
+    let invalid = |what: String| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
+    let mut buf = Vec::new();
+    loop {
+        let mut headers = [httparse::EMPTY_HEADER; 64];
+        let mut answer = httparse::Response::new(&mut headers);
+        match answer.parse(&buf) {
+            Ok(httparse::Status::Complete(len)) => {
+                return Ok(Head {
+                    status: answer.code.unwrap_or_default(),
+                    headers: answer
+                        .headers
+                        .iter()
+                        .map(|h| (h.name.to_ascii_lowercase(), h.value.to_vec()))
+                        .collect(),
+                    rest: buf[len..].to_vec(),
+                });
+            }
+            Ok(httparse::Status::Partial) => {}
+            Err(e) => {
+                return Err(invalid(format!(
+                    "the answer to the upgrade is not HTTP: {e}"
+                )))
+            }
+        }
+        if buf.len() > MAX_HEAD {
+            return Err(invalid(
+                "the answer to the upgrade has headers too long".into(),
+            ));
+        }
+        if !read_more(stream, &mut buf, deadline)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the connection closed before the upgrade was answered",
+            ));
+        }
+    }
+}
+
+/// Reads what comes by `deadline` onto `buf`; false at the end of the
+/// stream.
+fn read_more(
+    stream: &mut Transport,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+) -> std::io::Result<bool> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    stream.tcp().stream.set_read_timeout(Some(left))?;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(false),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                return Ok(true);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// A refusal's body: as much of it as comes by `deadline`, at most
+/// [`MAX_BODY`]. Its length is the `Content-Length`, or what the chunks of
+/// `Transfer-Encoding: chunked` hold, or else what comes until the
+/// connection closes.
+fn read_body(stream: &mut Transport, head: &Head, deadline: Instant) -> Vec<u8> {
+    let chunked = head.lists("transfer-encoding", "chunked");
+    let length = head
+        .header("content-length")
+        .and_then(|l| l.parse::<usize>().ok());
+    let mut raw = head.rest.clone();
+    loop {
+        let (mut body, whole) = if chunked {
+            dechunk(&raw)
+        } else {
+            let want = length.unwrap_or(usize::MAX);
+            (raw[..raw.len().min(want)].to_vec(), raw.len() >= want)
+        };
+        if whole
+            || body.len() >= MAX_BODY
+            // Chunk headers of a body cut into tiny chunks.
+            || raw.len() >= 4 * MAX_BODY
+            || !matches!(read_more(stream, &mut raw, deadline), Ok(true))
+        {
+            body.truncate(MAX_BODY);
+            return body;
+        }
+    }
+}
+
+/// The body that the chunks in `raw` hold, and whether its last chunk is
+/// there.
+fn dechunk(raw: &[u8]) -> (Vec<u8>, bool) {
+    let mut body = Vec::new();
+    let mut at = 0;
+    loop {
+        match httparse::parse_chunk_size(&raw[at..]) {
+            Ok(httparse::Status::Complete((_, 0))) => return (body, true),
+            Ok(httparse::Status::Complete((start, size))) => {
+                let from = at + start;
+                let end = from.saturating_add(usize::try_from(size).unwrap_or(usize::MAX));
+                if end > raw.len() {
+                    body.extend_from_slice(&raw[from..]);
+                    return (body, false);
+                }
+                body.extend_from_slice(&raw[from..end]);
+                // The line end after the chunk.
+                at = end + 2;
+                if at > raw.len() {
+                    return (body, false);
+                }
+            }
+            Ok(httparse::Status::Partial) => return (body, false),
+            // Not chunks after all: what there is, is all there is.
+            Err(_) => return (body, true),
+        }
+    }
+}
+
+/// Whether a 101 answer accepts the upgrade asked for with key whose answer
+/// is `accept`, as RFC 6455 (and tungstenite) checks it.
+fn accepts(head: &Head, accept: &str) -> Result<(), WsError> {
+    if !head.lists("upgrade", "websocket") {
+        return Err(WsError::Protocol(
+            ProtocolError::MissingUpgradeWebSocketHeader,
+        ));
+    }
+    if !head.lists("connection", "upgrade") {
+        return Err(WsError::Protocol(
+            ProtocolError::MissingConnectionUpgradeHeader,
+        ));
+    }
+    if head.header("sec-websocket-accept") != Some(accept) {
+        return Err(WsError::Protocol(
+            ProtocolError::SecWebSocketAcceptKeyMismatch,
+        ));
+    }
+    if head.header("sec-websocket-protocol").is_some() {
+        return Err(WsError::Protocol(
+            ProtocolError::SecWebSocketSubProtocolError(
+                SubProtocolError::ServerSentSubProtocolNoneRequested,
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The relay, until it ends. Every pass shows what arrived (answering the
+/// server's Ping as it goes, so an idle terminal is not dropped), sends what
+/// was typed, notices a new window size, flushes, and waits for the
+/// connection or the keyboard. Each pass takes a bounded share of both, and
+/// what was typed is taken only once what was sent before has gone. `size`
+/// is the terminal's (rows, columns).
 pub fn relay(
     connection: Connection,
-    input: Receiver<Vec<u8>>,
+    keys: Keys,
     out: &mut dyn Write,
     size: &mut dyn FnMut() -> Option<(u16, u16)>,
 ) -> Ended {
     let Connection {
         mut socket,
-        control,
         send_timeout,
     } = connection;
-    // Never unbounded: a connection that stopped taking what is sent would
-    // otherwise hold the terminal, raw and deaf to Ctrl-C, for good.
-    let _ = control.set_write_timeout(Some(send_timeout));
-    let _ = control.set_read_timeout(Some(POLL));
     let closed = |e: WsError| {
         Ended::Closed(match e {
             WsError::ConnectionClosed | WsError::AlreadyClosed => "the connection closed".into(),
-            WsError::Io(e) if is_timeout(&e) => format!(
-                "the connection stopped accepting input: nothing could be sent for {} s",
-                send_timeout.as_secs()
-            ),
             other => format!("the connection broke: {other}"),
         })
     };
-    // Closing from this side, briefly: the relay is over either way.
-    let close = |socket: &mut Socket| {
-        let _ = control.set_write_timeout(Some(CLOSE_TIMEOUT));
-        let _ = socket.close(None);
-        let _ = socket.flush();
+    // Never unbounded: a connection that stopped taking what is sent would
+    // otherwise hold the terminal, raw and deaf to Ctrl-C, for good.
+    let stalled = || {
+        Ended::Closed(format!(
+            "the connection stopped accepting input: nothing could be sent for {} s",
+            send_timeout.as_secs()
+        ))
     };
-    let send = |socket: &mut Socket, keys: Vec<u8>| {
-        if keys.is_empty() {
-            Ok(())
-        } else {
-            socket.send(Message::Binary(keys.into()))
-        }
-    };
+    if let Err(e) = socket.get_ref().tcp().stream.set_nonblocking(true) {
+        return closed(WsError::Io(e));
+    }
+    let fd = socket.get_ref().fd();
     // The first thing the pod's terminal hears: its size.
     let mut last_size = size();
     let (rows, cols) = last_size.unwrap_or(DEFAULT_SIZE);
-    if let Err(e) = socket.send(Message::Text(resize_frame(rows, cols).into())) {
+    if let Err(e) = queue(&mut socket, Message::Text(resize_frame(rows, cols).into())) {
         return closed(e);
     }
     let mut last_size_check = Instant::now();
     let mut scanner = DetachScanner::default();
     let mut held_since: Option<Instant> = None;
+    // Whether some of what was sent waits for the connection to take it.
+    let mut unsent = false;
+    // What the connection had taken, and since when it took no more.
+    let mut progress = (socket.get_ref().sent(), Instant::now());
     loop {
+        // What arrived, as far as it is there now and up to a pass's worth.
+        let mut taken = 0;
+        let mut more_arrived = false;
         loop {
-            match input.try_recv() {
-                Ok(chunk) => {
-                    let (keys, detached) = scanner.feed(&chunk);
-                    if let Err(e) = send(&mut socket, keys) {
-                        return closed(e);
+            if taken >= OUTPUT_BUDGET {
+                more_arrived = true;
+                break;
+            }
+            match socket.read() {
+                Ok(Message::Binary(bytes)) => {
+                    if let Err(e) = out.write_all(&bytes).and_then(|()| out.flush()) {
+                        close(&mut socket);
+                        return Ended::LocalOutput(e.to_string());
                     }
-                    if detached {
+                    taken += bytes.len();
+                }
+                Ok(Message::Text(text)) if text.as_str().trim() == TAKEOVER_MESSAGE => {
+                    close(&mut socket);
+                    return Ended::TakenOver;
+                }
+                Ok(Message::Close(frame)) => {
+                    // The answer to the close, briefly.
+                    finish_sending(&mut socket, CLOSE_TIMEOUT);
+                    let why = frame
+                        .map(|f| f.reason.to_string())
+                        .filter(|r| !r.trim().is_empty());
+                    return Ended::Closed(match why {
+                        Some(why) => format!("the Orchestrator closed the connection: {why}"),
+                        None => "the Orchestrator closed the connection".into(),
+                    });
+                }
+                // Pings (their Pong is queued), and other text.
+                Ok(other) => taken += other.len().max(1),
+                // The rest of a frame, if it started, comes later: tungstenite
+                // keeps what it has of it.
+                Err(WsError::Io(e)) if would_block(&e) => break,
+                Err(WsError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return closed(e),
+            }
+        }
+        // What was typed, once what was sent before has gone.
+        let mut more_typed = false;
+        if !unsent {
+            keys.drain_wake();
+            let mut typed = 0;
+            loop {
+                if typed >= KEY_BUDGET {
+                    more_typed = true;
+                    break;
+                }
+                match keys.queue.try_recv() {
+                    Ok(chunk) => {
+                        typed += chunk.len();
+                        let (bytes, detached) = scanner.feed(&chunk);
+                        if let Err(e) = send_keys(&mut socket, bytes) {
+                            return closed(e);
+                        }
+                        if detached {
+                            close(&mut socket);
+                            return Ended::Detached;
+                        }
+                        held_since = scanner.holding().then(Instant::now);
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    // Standard input ended: nothing more can be typed, so
+                    // leave the session running.
+                    Err(TryRecvError::Disconnected) => {
+                        let _ = send_keys(&mut socket, scanner.take_held());
                         close(&mut socket);
                         return Ended::Detached;
                     }
-                    held_since = scanner.holding().then(Instant::now);
-                }
-                Err(TryRecvError::Empty) => break,
-                // Standard input ended: nothing more can be typed, so leave
-                // the session running.
-                Err(TryRecvError::Disconnected) => {
-                    let _ = send(&mut socket, scanner.take_held());
-                    close(&mut socket);
-                    return Ended::Detached;
                 }
             }
         }
         // The rest of an escape sequence did not come: it is what was typed.
         if held_since.is_some_and(|since| since.elapsed() >= ESCAPE_WAIT) {
             held_since = None;
-            if let Err(e) = send(&mut socket, scanner.take_held()) {
+            if let Err(e) = send_keys(&mut socket, scanner.take_held()) {
                 return closed(e);
             }
         }
@@ -349,44 +803,111 @@ pub fn relay(
             if now != last_size {
                 last_size = now;
                 if let Some((rows, cols)) = now {
-                    if let Err(e) = socket.send(Message::Text(resize_frame(rows, cols).into())) {
+                    if let Err(e) =
+                        queue(&mut socket, Message::Text(resize_frame(rows, cols).into()))
+                    {
                         return closed(e);
                     }
                 }
             }
         }
-        // The write timeout is bounded, so a flush that times out is a
-        // connection that took nothing for that long.
-        if let Err(e) = socket.flush() {
-            return closed(e);
-        }
-        match socket.read() {
-            Ok(Message::Binary(bytes)) => {
-                if let Err(e) = out.write_all(&bytes).and_then(|()| out.flush()) {
-                    close(&mut socket);
-                    return Ended::LocalOutput(e.to_string());
-                }
-            }
-            Ok(Message::Text(text)) if text.as_str().trim() == TAKEOVER_MESSAGE => {
-                close(&mut socket);
-                return Ended::TakenOver;
-            }
-            Ok(Message::Close(frame)) => {
-                let _ = control.set_write_timeout(Some(CLOSE_TIMEOUT));
-                let _ = socket.flush();
-                let why = frame
-                    .map(|f| f.reason.to_string())
-                    .filter(|r| !r.trim().is_empty());
-                return Ended::Closed(match why {
-                    Some(why) => format!("the Orchestrator closed the connection: {why}"),
-                    None => "the Orchestrator closed the connection".into(),
-                });
-            }
-            Ok(_) => {}
-            Err(WsError::Io(e)) if is_timeout(&e) => {}
+        unsent = match socket.flush() {
+            Ok(()) => false,
+            Err(WsError::Io(e)) if would_block(&e) => true,
             Err(e) => return closed(e),
+        };
+        let sent = socket.get_ref().sent();
+        if !unsent || sent != progress.0 {
+            progress = (sent, Instant::now());
+        } else if progress.1.elapsed() >= send_timeout {
+            return stalled();
         }
+        // Until there is something to do.
+        let mut wait = SIZE_POLL.saturating_sub(last_size_check.elapsed());
+        if let Some(since) = held_since {
+            wait = wait.min(ESCAPE_WAIT.saturating_sub(since.elapsed()));
+        }
+        if unsent {
+            wait = wait.min(send_timeout.saturating_sub(progress.1.elapsed()));
+        }
+        if more_arrived || more_typed {
+            wait = Duration::ZERO;
+        }
+        let events = libc::POLLIN | if unsent { libc::POLLOUT } else { 0 };
+        wait_ready(fd, events, (!unsent).then(|| keys.fd()), wait);
     }
+}
+
+/// Queues `message` to be sent: what the connection does not take now waits
+/// in the socket for the next flush.
+fn queue(socket: &mut Socket, message: Message) -> Result<(), WsError> {
+    match socket.write(message) {
+        Err(WsError::Io(e)) if would_block(&e) => Ok(()),
+        done => done,
+    }
+}
+
+/// Queues what was typed, if anything was.
+fn send_keys(socket: &mut Socket, keys: Vec<u8>) -> Result<(), WsError> {
+    if keys.is_empty() {
+        Ok(())
+    } else {
+        queue(socket, Message::Binary(keys.into()))
+    }
+}
+
+/// Closes from this side, briefly: the relay is over either way.
+fn close(socket: &mut Socket) {
+    match socket.close(None) {
+        Ok(()) => {}
+        Err(WsError::Io(e)) if would_block(&e) => {}
+        Err(_) => return,
+    }
+    finish_sending(socket, CLOSE_TIMEOUT);
+}
+
+/// Sends what waits to be sent, for at most `within`.
+fn finish_sending(socket: &mut Socket, within: Duration) {
+    let end = Instant::now() + within;
+    let fd = socket.get_ref().fd();
+    loop {
+        match socket.flush() {
+            Err(WsError::Io(e)) if would_block(&e) => {}
+            _ => return,
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        wait_ready(fd, libc::POLLOUT, None, left);
+    }
+}
+
+/// Waits at most `wait` for `events` on `socket`, or for `keys` to be
+/// readable.
+fn wait_ready(socket: RawFd, events: libc::c_short, keys: Option<RawFd>, wait: Duration) {
+    let mut fds = [
+        libc::pollfd {
+            fd: socket,
+            events,
+            revents: 0,
+        },
+        libc::pollfd {
+            // A negative descriptor is left out.
+            fd: keys.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    // Rounded up, so a wait of under a millisecond is not a busy loop.
+    let ms = libc::c_int::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX);
+    // SAFETY: polls the two descriptors of an array we own. An interrupted
+    // wait is a short one: the relay looks again.
+    unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
+}
+
+fn would_block(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::WouldBlock
 }
 
 fn is_timeout(e: &std::io::Error) -> bool {
@@ -422,6 +943,85 @@ fn run_attached(
     Ok(ended)
 }
 
+/// What is typed, for the relay: the reads of the keyboard on a bounded
+/// queue, and a pipe that becomes readable when one is queued or the
+/// keyboard is gone.
+pub struct Keys {
+    queue: Receiver<Vec<u8>>,
+    wake: std::io::PipeReader,
+}
+
+/// The keyboard's end of [`Keys`].
+pub struct KeySender {
+    queue: SyncSender<Vec<u8>>,
+    wake: std::io::PipeWriter,
+}
+
+/// A queue for `capacity` reads of the keyboard: its two ends.
+pub fn key_queue(capacity: usize) -> std::io::Result<(KeySender, Keys)> {
+    let (wake_out, wake_in) = std::io::pipe()?;
+    set_nonblocking(wake_out.as_raw_fd())?;
+    set_nonblocking(wake_in.as_raw_fd())?;
+    let (queue_in, queue_out) = std::sync::mpsc::sync_channel(capacity);
+    Ok((
+        KeySender {
+            queue: queue_in,
+            wake: wake_in,
+        },
+        Keys {
+            queue: queue_out,
+            wake: wake_out,
+        },
+    ))
+}
+
+impl KeySender {
+    /// Queues `chunk`, waiting while the queue is full; an error once the
+    /// relay is gone.
+    pub fn send(&self, chunk: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
+        self.queue.send(chunk)?;
+        self.ring();
+        Ok(())
+    }
+
+    /// Queues `chunk` if there is room.
+    pub fn try_send(&self, chunk: Vec<u8>) -> Result<(), TrySendError<Vec<u8>>> {
+        self.queue.try_send(chunk)?;
+        self.ring();
+        Ok(())
+    }
+
+    /// Wakes the relay. A full pipe already would.
+    fn ring(&self) {
+        let _ = (&self.wake).write(&[1]);
+    }
+}
+
+impl Keys {
+    /// Takes the rings, so the pipe is readable again only on a new one.
+    fn drain_wake(&self) {
+        let mut rings = [0u8; 256];
+        while matches!((&self.wake).read(&mut rings), Ok(n) if n > 0) {}
+    }
+
+    fn fd(&self) -> RawFd {
+        self.wake.as_raw_fd()
+    }
+}
+
+fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
+    // SAFETY: reads and sets the status flags of a descriptor we own.
+    let ok = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// The keyboard, read on a thread of its own until [`KeyReader::stop`].
 struct KeyReader {
     /// Closing it wakes the thread, which then ends.
@@ -431,10 +1031,10 @@ struct KeyReader {
 
 impl KeyReader {
     /// Reads `fd` on a new thread: every read, until it ends, on the
-    /// receiver.
-    fn start(fd: RawFd) -> std::io::Result<(KeyReader, Receiver<Vec<u8>>)> {
+    /// returned queue.
+    fn start(fd: RawFd) -> std::io::Result<(KeyReader, Keys)> {
         let (stopped, stop) = std::io::pipe()?;
-        let (keys, input) = std::sync::mpsc::channel();
+        let (keys, input) = key_queue(KEY_QUEUE)?;
         let thread = std::thread::spawn(move || read_keys(fd, &stopped, &keys));
         Ok((KeyReader { stop, thread }, input))
     }
@@ -446,10 +1046,23 @@ impl KeyReader {
     }
 }
 
+/// Whether `fd` becomes readable within `wait`.
+fn readable(fd: RawFd, wait: Duration) -> bool {
+    let mut ready = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: polls one descriptor we own.
+    unsafe { libc::poll(&mut ready, 1, ms) > 0 && ready.revents != 0 }
+}
+
 /// Sends what is read from `fd` to `keys` until `fd` ends, `keys` is gone or
 /// `stop` becomes readable (its writer closed). Never blocks in a read: it
-/// waits on both descriptors and reads only what is there.
-fn read_keys(fd: RawFd, stop: &std::io::PipeReader, keys: &Sender<Vec<u8>>) {
+/// waits on both descriptors and reads only what is there. While the queue
+/// is full it reads nothing more, but still stops when told.
+fn read_keys(fd: RawFd, stop: &std::io::PipeReader, keys: &KeySender) {
     let mut buf = [0u8; 4096];
     loop {
         let mut fds = [
@@ -488,8 +1101,21 @@ fn read_keys(fd: RawFd, stop: &std::io::PipeReader, keys: &Sender<Vec<u8>>) {
         {
             continue;
         }
-        if n <= 0 || keys.send(buf[..n as usize].to_vec()).is_err() {
+        if n <= 0 {
             return;
+        }
+        let mut chunk = buf[..n as usize].to_vec();
+        loop {
+            match keys.try_send(chunk) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Full(back)) => {
+                    chunk = back;
+                    if readable(stop.as_raw_fd(), QUEUE_RETRY) {
+                        return;
+                    }
+                }
+            }
         }
     }
 }
@@ -877,7 +1503,12 @@ mod tests {
         }
     }
 
-    fn client(base: &str, input: Receiver<Vec<u8>>, sink: Sink) -> Receiver<Ended> {
+    /// A keyboard queue as the relay's own.
+    fn keys() -> (KeySender, Keys) {
+        key_queue(KEY_QUEUE).unwrap()
+    }
+
+    fn client(base: &str, input: Keys, sink: Sink) -> Receiver<Ended> {
         let (tx, rx) = std::sync::mpsc::channel();
         let base = base.to_owned();
         std::thread::spawn(move || {
@@ -894,7 +1525,7 @@ mod tests {
             finish(&mut ws);
             vec![]
         });
-        let (_keys, input) = std::sync::mpsc::channel();
+        let (_keys, input) = keys();
         let ended = client(&rig.base, input, Sink::default());
         let _ = ended.recv_timeout(Duration::from_secs(10)).unwrap();
         rig.server.join().unwrap();
@@ -926,7 +1557,7 @@ mod tests {
                 }
             }
         });
-        let (keys, input) = std::sync::mpsc::channel();
+        let (keys, input) = keys();
         let sink = Sink::default();
         let ended = client(&rig.base, input, sink.clone());
         keys.send(b"ab".to_vec()).unwrap();
@@ -959,7 +1590,7 @@ mod tests {
             }
             seen
         });
-        let (keys, input) = std::sync::mpsc::channel();
+        let (keys, input) = keys();
         let ended = client(&rig.base, input, Sink::default());
         keys.send(b"xy\x1cz".to_vec()).unwrap();
         assert_eq!(
@@ -982,7 +1613,7 @@ mod tests {
             }
             vec![]
         });
-        let (keys, input) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (keys, input) = keys();
         drop(keys);
         let ended = client(&rig.base, input, Sink::default());
         assert_eq!(
@@ -999,7 +1630,7 @@ mod tests {
             finish(&mut ws);
             vec![]
         });
-        let (_keys, input) = std::sync::mpsc::channel();
+        let (_keys, input) = keys();
         let ended = client(&rig.base, input, Sink::default());
         assert_eq!(
             ended.recv_timeout(Duration::from_secs(10)).unwrap(),
@@ -1015,7 +1646,7 @@ mod tests {
             finish(&mut ws);
             vec![]
         });
-        let (_keys, input) = std::sync::mpsc::channel();
+        let (_keys, input) = keys();
         let sink = Sink::default();
         let ended = client(&rig.base, input, sink.clone());
         assert!(matches!(
@@ -1031,7 +1662,7 @@ mod tests {
             finish(&mut ws);
             vec![]
         });
-        let (_keys, input) = std::sync::mpsc::channel();
+        let (_keys, input) = keys();
         let ended = client(&rig.base, input, Sink::default());
         assert_eq!(
             ended.recv_timeout(Duration::from_secs(10)).unwrap(),
@@ -1045,7 +1676,7 @@ mod tests {
             drop(ws);
             vec![]
         });
-        let (_keys, input) = std::sync::mpsc::channel();
+        let (_keys, input) = keys();
         let ended = client(&rig.base, input, Sink::default());
         assert!(matches!(
             ended.recv_timeout(Duration::from_secs(10)).unwrap(),
@@ -1067,7 +1698,7 @@ mod tests {
             finish(&mut ws);
             seen
         });
-        let (_keys, input) = std::sync::mpsc::channel();
+        let (_keys, input) = keys();
         let ended = client(&rig.base, input, Sink::default());
         let seen = rig.server.join().unwrap();
         assert_eq!(
@@ -1092,7 +1723,7 @@ mod tests {
             finish(&mut ws);
             seen
         });
-        let (_keys, input) = std::sync::mpsc::channel();
+        let (_keys, input) = keys();
         let (tx, ended) = std::sync::mpsc::channel();
         let base = rig.base.clone();
         std::thread::spawn(move || {
@@ -1122,7 +1753,7 @@ mod tests {
             finish(&mut ws);
             vec![first]
         });
-        let (_keys, input) = std::sync::mpsc::channel();
+        let (_keys, input) = keys();
         let (tx, ended) = std::sync::mpsc::channel();
         let base = rig.base.clone();
         std::thread::spawn(move || {
@@ -1151,11 +1782,11 @@ mod tests {
         assert!(connect(&base, "tok", ID).is_ok());
     }
 
-    /// A server that refuses the upgrade with this status line and body.
-    fn refusing(status: &str, body: &'static str, split: bool) -> String {
+    /// A server that takes the upgrade request and answers `parts`, each
+    /// in a segment of its own, then holds the connection for `hold`.
+    fn answering(parts: Vec<Vec<u8>>, hold: Duration) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let status = status.to_owned();
         std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1166,32 +1797,69 @@ mod tests {
             }
             let text = String::from_utf8_lossy(&request).to_lowercase();
             assert!(text.contains("authorization: bearer tok"), "{text}");
-            let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/problem+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            if split {
-                // The headers and the body in separate segments.
-                let _ = s.write_all(head.as_bytes());
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let _ = s.write_all(part);
                 let _ = s.flush();
-                std::thread::sleep(Duration::from_millis(100));
-                let _ = s.write_all(body.as_bytes());
-            } else {
-                let _ = s.write_all(format!("{head}{body}").as_bytes());
             }
+            std::thread::sleep(hold);
         });
         base
     }
 
-    fn refused_with(status: &str, body: &'static str, split: bool) -> String {
-        match connect(&refusing(status, body, split), "tok", ID) {
+    /// How a refusal's body is sent.
+    #[derive(Clone, Copy)]
+    enum Body {
+        /// With the headers, in one segment.
+        Whole,
+        /// In a segment after the headers'.
+        Split,
+        /// `Transfer-Encoding: chunked`, a chunk a segment.
+        Chunked,
+    }
+
+    /// A server that refuses the upgrade with this status line and body.
+    fn refusing(status: &str, body: &'static str, how: Body) -> String {
+        let head = |framing: String| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/problem+json\r\n{framing}Connection: close\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        let length = format!("Content-Length: {}\r\n", body.len());
+        let parts = match how {
+            Body::Whole => vec![[head(length), body.as_bytes().to_vec()].concat()],
+            Body::Split => vec![head(length), body.as_bytes().to_vec()],
+            Body::Chunked => {
+                let mut parts = vec![head("Transfer-Encoding: chunked\r\n".into())];
+                let bytes = body.as_bytes();
+                let half = bytes.len() / 2;
+                for piece in [&bytes[..half], &bytes[half..]] {
+                    if !piece.is_empty() {
+                        let mut chunk = format!("{:x}\r\n", piece.len()).into_bytes();
+                        chunk.extend_from_slice(piece);
+                        chunk.extend_from_slice(b"\r\n");
+                        parts.push(chunk);
+                    }
+                }
+                parts.push(b"0\r\n\r\n".to_vec());
+                parts
+            }
+        };
+        answering(parts, Duration::ZERO)
+    }
+
+    fn refused_with(status: &str, body: &'static str, how: Body) -> String {
+        match connect(&refusing(status, body, how), "tok", ID) {
             Err(e) => e,
             Ok(_) => panic!("the handshake should fail"),
         }
     }
 
     fn refused(status: &str, body: &'static str) -> String {
-        refused_with(status, body, false)
+        refused_with(status, body, Body::Whole)
     }
 
     #[test]
@@ -1212,11 +1880,15 @@ mod tests {
             refused("409 Conflict", ""),
             format!("remote session {ID} is not running: there is nothing to attach to")
         );
-        // tungstenite keeps only the body that came with the headers.
-        assert_eq!(
-            refused_with("409 Conflict", problem, true),
-            format!("remote session {ID} is not running: there is nothing to attach to")
-        );
+        // However the body comes after the headers, it is read whole.
+        for how in [Body::Split, Body::Chunked] {
+            assert_eq!(
+                refused_with("409 Conflict", problem, how),
+                format!(
+                    "remote session {ID} is not running (Completed): there is nothing to attach to"
+                )
+            );
+        }
     }
 
     #[test]
@@ -1272,11 +1944,23 @@ mod tests {
                 )
             );
         }
-        // The body after the headers is not read: the refusal cannot be told.
-        assert_eq!(
-            refused_with("403 Forbidden", creator, true),
-            format!("the Orchestrator refused to attach to remote session {ID}: it answered 403")
-        );
+        // A body that comes after the headers is read as well.
+        for how in [Body::Split, Body::Chunked] {
+            assert_eq!(
+                refused_with("403 Forbidden", creator, how),
+                format!(
+                    "remote session {ID} is not yours: only the developer who started it can \
+                     attach"
+                )
+            );
+            assert_eq!(
+                refused_with("403 Forbidden", rbac, how),
+                format!(
+                    "your role in the project of remote session {ID} does not allow posting to \
+                     its chat, which attaching needs"
+                )
+            );
+        }
         let busy = r#"{"status":503,"code":"runs.no_capacity","detail":"no room for another pod"}"#;
         assert_eq!(
             refused("503 Service Unavailable", busy),
@@ -1284,6 +1968,60 @@ mod tests {
                 "the Orchestrator refused to attach to remote session {ID}: it answered 503 \
                  (runs.no_capacity): no room for another pod"
             )
+        );
+    }
+
+    #[test]
+    fn a_refusals_body_is_read_up_to_a_cap() {
+        // A body that never ends: only its start is read, and at once.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b);
+            let _ = s.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/problem+json\r\nContent-Length: 1000000000\r\n\r\n{\"code\":\"chat.creator_only\",\"detail\":\"",
+            );
+            let filler = [b'x'; 16 * 1024];
+            while s.write_all(&filler).is_ok() {}
+        });
+        let started = Instant::now();
+        let err = match connect(&base, "tok", ID) {
+            Err(e) => e,
+            Ok(_) => panic!("the handshake should fail"),
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            err,
+            format!("the Orchestrator refused to attach to remote session {ID}: it answered 403")
+        );
+    }
+
+    #[test]
+    fn a_refusals_body_that_does_not_come_is_not_waited_for_long() {
+        // The headers promise a body that never comes; the connection stays.
+        let base = answering(
+            vec![b"HTTP/1.1 409 Conflict\r\nContent-Length: 100\r\n\r\n{".to_vec()],
+            Duration::from_secs(10),
+        );
+        let started = Instant::now();
+        let err = match connect_with_timeout(&base, "tok", ID, Duration::from_secs(1)) {
+            Err(e) => e,
+            Ok(_) => panic!("the handshake should fail"),
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            err,
+            format!("remote session {ID} is not running: there is nothing to attach to")
         );
     }
 
@@ -1315,6 +2053,134 @@ mod tests {
             Ok(_) => panic!("there is no TLS there"),
         };
         assert!(err.contains("could not open the terminal"), "{err}");
+    }
+
+    /// A throwaway CA, and a certificate it issued for localhost and
+    /// 127.0.0.1 with its key (P-256), all DER in base64: for the tests'
+    /// TLS server only.
+    const TEST_CA: &str = "MIIBaDCCAQ6gAwIBAgIUdeqjF508XQse2Bv5ux77zS9St7QwCgYIKoZIzj0EAwIwGTEXMBUGA1UEAwwOdmlzZG9tIHRlc3QgQ0EwIBcNMjYxMjExMDcxMzExWhgPMjEyNjExMTcwNzEzMTFaMBkxFzAVBgNVBAMMDnZpc2RvbSB0ZXN0IENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPMULYpghYU4DxZaCZBWXRV2qYUrc9SaczdqIDrY45PGCmQaOybziMLeaH48DjeG3kdSi2OOyCbwt3UBf+ov4oaMyMDAwHQYDVR0OBBYEFBCEP8XyvxWq6+2yRebn8UouQ1jYMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgOsm+w++EXFsRB/c/mxmiKhI0Ead//+QfutSw3p1UKVMCIQCJFi41Y4/D8oTBPdJmqATj92VU3zPxHD3iUyWRHGPXyA==";
+    const TEST_CERT: &str = "MIIBgjCCASigAwIBAgIUY+MexhanwdwvPoAOupALKWMY9vYwCgYIKoZIzj0EAwIwGTEXMBUGA1UEAwwOdmlzZG9tIHRlc3QgQ0EwIBcNMjYxMjExMDcxMzExWhgPMjEyNjExMTcwNzEzMTFaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABImiVRqHSSkkuv1Sm88LQ7zvJ9/Yx8WbGoyc/7aTsHsavfN8SzfDvfTPNQaqKbYilL8qWa+gfOY73w9x1lw2E2KjUTBPMAwGA1UdEwEB/wQCMAAwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMBMGA1UdJQQMMAoGCCsGAQUFBwMBMA4GA1UdDwEB/wQEAwIHgDAKBggqhkjOPQQDAgNIADBFAiBlZCEWUehg1DolGbE4RB2dH3PHtfaGrmFvWKU9o4BoswIhAPvwH1Na6pd72QqgEoWBAIbSE+tUJsjZCq6ShZ2CxIgB";
+    const TEST_KEY: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQglVgN7ELO4FwH+29uhf/61lnQ74wzVDGMvZ5E/W6dVoGhRANCAASJolUah0kpJLr9UpvPC0O87yff2MfFmxqMnP+2k7B7Gr3zfEs3w730zzUGqim2IpS/KlmvoHzmO98PcdZcNhNi";
+
+    fn der(base64: &str) -> Vec<u8> {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(base64)
+            .unwrap()
+    }
+
+    /// The client's TLS, trusting the test CA only.
+    fn test_tls() -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der(TEST_CA).into()).unwrap();
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    }
+
+    type TlsServerStream = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
+
+    /// A local TLS server that runs `serve` on its one connection; its
+    /// address, `https`.
+    fn tls_server(serve: impl FnOnce(TlsServerStream) + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("https://{}", listener.local_addr().unwrap());
+        let config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![der(TEST_CERT).into()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(der(TEST_KEY)).into(),
+                )
+                .unwrap(),
+        );
+        std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let conn = rustls::ServerConnection::new(config).unwrap();
+            serve(rustls::StreamOwned::new(conn, tcp));
+        });
+        base
+    }
+
+    #[test]
+    fn the_relay_works_over_tls_and_shows_all_that_came_in_one_record() {
+        let (tx, seen) = std::sync::mpsc::channel();
+        let base = tls_server(move |stream| {
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut got = vec![ws.read().unwrap()];
+            // Three frames in one write: one TLS record. Then nothing more
+            // until the client speaks.
+            for part in ["a", "b", "c"] {
+                ws.write(Message::Binary(part.as_bytes().to_vec().into()))
+                    .unwrap();
+            }
+            ws.flush().unwrap();
+            while let Ok(m) = ws.read() {
+                match m {
+                    Message::Close(_) => break,
+                    m => got.push(m),
+                }
+            }
+            let _ = tx.send(got);
+        });
+        let connection = open(&base, "tok", ID, HANDSHAKE_TIMEOUT, Some(test_tls())).unwrap();
+        let (keys, input) = keys();
+        let sink = Sink::default();
+        let shown = sink.clone();
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut sink = sink;
+            let _ = done.send(relay(connection, input, &mut sink, &mut || Some((40, 120))));
+        });
+        wait_for("the three frames", || shown.text() == "abc");
+        keys.send(b"k".to_vec()).unwrap();
+        keys.send(vec![DETACH_KEY]).unwrap();
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Ended::Detached
+        );
+        assert_eq!(
+            seen.recv_timeout(Duration::from_secs(10)).unwrap(),
+            vec![
+                Message::Text(resize_frame(40, 120).into()),
+                Message::Binary(b"k".to_vec().into())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refusal_over_tls_is_read_whole() {
+        let creator = r#"{"status":403,"code":"chat.creator_only","detail":"only the chat's creator may attach a terminal"}"#;
+        let base = tls_server(move |mut stream| {
+            let mut request = Vec::new();
+            let mut b = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut b).unwrap_or(0) == 1 {
+                request.push(b[0]);
+            }
+            let head = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/problem+json\r\nContent-Length: {}\r\n\r\n",
+                creator.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = stream.write_all(creator.as_bytes());
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        match open(&base, "tok", ID, HANDSHAKE_TIMEOUT, Some(test_tls())) {
+            Err(e) => assert_eq!(
+                e,
+                format!(
+                    "remote session {ID} is not yours: only the developer who started it can \
+                     attach"
+                )
+            ),
+            Ok(_) => panic!("the handshake should fail"),
+        }
     }
 
     #[test]
@@ -1443,7 +2309,7 @@ mod tests {
             }
             seen
         });
-        let (keys, input) = std::sync::mpsc::channel();
+        let (keys, input) = keys();
         let ended = client(&rig.base, input, Sink::default());
         keys.send(b"x\x1b[92".to_vec()).unwrap();
         std::thread::sleep(Duration::from_millis(5));
@@ -1469,7 +2335,7 @@ mod tests {
             finish(&mut ws);
             seen
         });
-        let (keys, input) = std::sync::mpsc::channel();
+        let (keys, input) = keys();
         let ended = client(&rig.base, input, Sink::default());
         keys.send(b"\x1b".to_vec()).unwrap();
         let seen = rig.server.join().unwrap();
@@ -1501,7 +2367,7 @@ mod tests {
             drop(ws);
             vec![]
         });
-        let (keys, input) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let (keys, input) = keys();
         std::thread::spawn(move || {
             let chunk = vec![b'a'; 64 * 1024];
             while keys.send(chunk.clone()).is_ok() {}
@@ -1526,6 +2392,169 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_frame_that_trickles_in_does_not_hold_up_the_detach_key() {
+        // The server starts a 4 KiB frame and sends it a byte every 10 ms:
+        // the whole frame would take 40 s.
+        let rig = rig(|mut ws| {
+            let stream = ws.get_mut();
+            let _ = stream.write_all(&[0x82, 126, 0x10, 0x00]);
+            for _ in 0..4096 {
+                if stream.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            vec![]
+        });
+        let (keys, input) = keys();
+        let ended = client(&rig.base, input, Sink::default());
+        std::thread::sleep(Duration::from_millis(300));
+        keys.send(vec![DETACH_KEY]).unwrap();
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(1)),
+            Ok(Ended::Detached),
+            "Ctrl-\\ waited for the frame"
+        );
+    }
+
+    /// Types `total` bytes as fast as the keyboard queue takes them.
+    fn paste(keys: KeySender, total: usize) {
+        std::thread::spawn(move || {
+            let chunk = vec![b'a'; 4096];
+            for _ in 0..total / chunk.len() {
+                if keys.send(chunk.clone()).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    const PASTE: usize = 32 << 20;
+
+    #[test]
+    fn a_paste_does_not_hold_up_the_answer_to_a_ping() {
+        // A slow link: the server takes a frame a millisecond.
+        let (tx, pong) = std::sync::mpsc::channel();
+        let rig = rig(move |mut ws| {
+            ws.send(Message::Ping(b"hb".to_vec().into())).unwrap();
+            let pinged = Instant::now();
+            let mut before = 0;
+            loop {
+                match ws.read() {
+                    Ok(Message::Binary(b)) => {
+                        before += b.len();
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(Message::Pong(_)) => break,
+                    Ok(_) => {}
+                    Err(_) => return vec![],
+                }
+            }
+            let _ = tx.send((before, pinged.elapsed()));
+            finish(&mut ws);
+            vec![]
+        });
+        let (keys, input) = keys();
+        paste(keys, PASTE);
+        let ended = client(&rig.base, input, Sink::default());
+        let (before, after) = pong
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the pong never came");
+        assert!(
+            before < 4 << 20 && after < Duration::from_secs(3),
+            "the pong came after {before} bytes of the paste, {after:?} after the ping"
+        );
+        assert!(matches!(
+            ended.recv_timeout(Duration::from_secs(10)),
+            Ok(Ended::Closed(_))
+        ));
+    }
+
+    #[test]
+    fn a_takeover_or_close_during_a_paste_is_noticed() {
+        for takeover in [true, false] {
+            let (tx, told) = std::sync::mpsc::channel();
+            let rig = rig(move |mut ws| {
+                let mut seen = 0;
+                while seen < 256 << 10 {
+                    match ws.read() {
+                        Ok(Message::Binary(b)) => {
+                            seen += b.len();
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Ok(_) => {}
+                        Err(_) => return vec![],
+                    }
+                }
+                if takeover {
+                    ws.send(Message::Text(TAKEOVER_MESSAGE.into())).unwrap();
+                } else {
+                    ws.close(None).unwrap();
+                    let _ = ws.flush();
+                }
+                let _ = tx.send(Instant::now());
+                // Still a slow link.
+                while ws.read().is_ok() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                vec![]
+            });
+            let (keys, input) = keys();
+            paste(keys, PASTE);
+            let ended = client(&rig.base, input, Sink::default());
+            let sent = told.recv_timeout(Duration::from_secs(30)).unwrap();
+            let how = ended
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the relay never ended");
+            let late = sent.elapsed();
+            if takeover {
+                assert_eq!(how, Ended::TakenOver);
+            } else {
+                assert_eq!(
+                    how,
+                    Ended::Closed("the Orchestrator closed the connection".into())
+                );
+            }
+            assert!(
+                late < Duration::from_secs(2),
+                "noticed {late:?} after it was sent (takeover: {takeover})"
+            );
+        }
+    }
+
+    #[test]
+    fn the_keyboard_queue_is_bounded_and_its_reader_still_stops() {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::AtomicUsize;
+        let (read, mut write) = std::io::pipe().unwrap();
+        let (reader, input) = KeyReader::start(read.as_raw_fd()).unwrap();
+        let written = Arc::new(AtomicUsize::new(0));
+        let count = written.clone();
+        std::thread::spawn(move || {
+            let chunk = [b'a'; 4096];
+            for _ in 0..2048 {
+                if write.write_all(&chunk).is_err() {
+                    return;
+                }
+                count.fetch_add(chunk.len(), Ordering::SeqCst);
+            }
+        });
+        // Nobody takes from the queue.
+        std::thread::sleep(Duration::from_millis(500));
+        let taken = written.load(Ordering::SeqCst);
+        assert!(taken < 1 << 20, "the keyboard took {taken} bytes");
+        let stopping = Instant::now();
+        reader.stop();
+        assert!(
+            stopping.elapsed() < Duration::from_millis(500),
+            "stopping took {:?}",
+            stopping.elapsed()
+        );
+        drop(input);
+        drop(read);
+    }
+
     /// Standard output that cannot be written to.
     struct Broken;
     impl Write for Broken {
@@ -1548,7 +2577,7 @@ mod tests {
             }
             vec![]
         });
-        let (_keys, input) = std::sync::mpsc::channel();
+        let (_keys, input) = keys();
         let (tx, ended) = std::sync::mpsc::channel();
         let base = rig.base.clone();
         std::thread::spawn(move || {

@@ -71,24 +71,34 @@ fn checkout() -> TempDir {
 }
 
 fn orchestrator() -> MockServer {
-    MockServer::start(&[
-        (
-            PROJECTS,
-            200,
-            r#"[{"id":"P1","slug":"alpha","name":"Alpha"}]"#,
-        ),
-        (
-            AGENTS,
-            200,
-            r#"[{"id":"A1","name":"coder","version":3,"driver":"claude-code"}]"#,
-        ),
-        (
-            UPLOAD,
-            200,
-            r#"{"kind":"file","storage_ref":"ATT1","filename":"handoff.tar.gz"}"#,
-        ),
-        (CREATE, 201, &format!(r#"{{"id":"{CHAT}","title":"t"}}"#)),
-    ])
+    orchestrator_with(|_| {})
+}
+
+/// [`orchestrator`], running `before` with each request's route before it
+/// is answered.
+fn orchestrator_with(before: impl FnMut(&str) + Send + 'static) -> MockServer {
+    let create = format!(r#"{{"id":"{CHAT}","title":"t"}}"#);
+    MockServer::start_with(
+        &[
+            (
+                PROJECTS,
+                200,
+                r#"[{"id":"P1","slug":"alpha","name":"Alpha"}]"#,
+            ),
+            (
+                AGENTS,
+                200,
+                r#"[{"id":"A1","name":"coder","version":3,"driver":"claude-code"}]"#,
+            ),
+            (
+                UPLOAD,
+                200,
+                r#"{"kind":"file","storage_ref":"ATT1","filename":"handoff.tar.gz"}"#,
+            ),
+            (CREATE, 201, &create),
+        ],
+        before,
+    )
 }
 
 /// `visdom remote start <args>` in `cwd`, logged in for the Orchestrator at
@@ -199,6 +209,45 @@ fn remote_start_yes_sends_the_checkout_without_a_conversation_into_the_fixed_fol
             && out.contains(&format!("visdom remote attach {CHAT}")),
         "{out}"
     );
+}
+
+#[test]
+fn what_is_edited_while_the_orchestrator_is_asked_is_what_remote_start_sends() {
+    let sb = Sandbox::new();
+    let repo = checkout();
+    let root = repo.path().canonicalize().unwrap();
+    // Claude Code, still at work, edits a tracked and an untracked file
+    // while the project is being looked up.
+    let edited = root.clone();
+    let server = orchestrator_with(move |route| {
+        if route == PROJECTS {
+            fs::write(edited.join("lib.rs"), "fn a() { c() }\n").unwrap();
+            fs::write(edited.join("notes.txt"), "to do, and done\n").unwrap();
+        }
+    });
+
+    let output = start(&sb, &server, &root, &["--yes"]).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(server.routes(), [PROJECTS, AGENTS, UPLOAD, CREATE]);
+    let entries = uploaded(&server.requests()[2].raw_body);
+    let entry = |name: &str| {
+        entries
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+            .1
+            .clone()
+    };
+    // Both as they are after the edits: one state of the checkout.
+    let patch = String::from_utf8(entry("git/worktree.patch")).unwrap();
+    assert!(patch.contains("+fn a() { c() }\n"), "{patch}");
+    let untracked = entry("git/untracked.tar");
+    let mut inner = tar::Archive::new(untracked.as_slice());
+    let mut notes = inner.entries().unwrap().next().unwrap().unwrap();
+    assert_eq!(notes.path().unwrap().to_string_lossy(), "notes.txt");
+    let mut text = String::new();
+    notes.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "to do, and done\n");
 }
 
 #[test]
