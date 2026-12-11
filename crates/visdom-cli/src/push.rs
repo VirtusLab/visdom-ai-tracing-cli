@@ -444,21 +444,20 @@ pub fn send(
 /// What is printed on stdout once the chat exists: its id, its page, and
 /// how to attach to it.
 pub fn created(base: &str, id: &str) -> String {
+    // The page from the id as it is, escaped once as a whole.
+    let page = shown(&orchestrator::chat_url(base, id));
     let id = shown(id);
-    format!(
-        "Remote session {id}: {}\nAttach to it with: visdom remote attach {id}\n",
-        shown(&orchestrator::chat_url(base, &id))
-    )
+    format!("Remote session {id}: {page}\nAttach to it with: visdom remote attach {id}\n")
 }
 
 /// The error for a chat whose pod did not start.
 pub fn pod_not_started(base: &str, id: &str, why: &str) -> String {
+    let page = shown(&orchestrator::chat_url(base, id));
     let id = shown(id);
     format!(
         "remote session {id} was created, but its pod did not start: {}. Retry from its page \
-         ({}) or with `visdom remote attach {id}`, or end it with `visdom remote stop {id}`",
+         ({page}) or with `visdom remote attach {id}`, or end it with `visdom remote stop {id}`",
         shown(why),
-        shown(&orchestrator::chat_url(base, &id))
     )
 }
 
@@ -1148,6 +1147,21 @@ mod tests {
         .unwrap_err();
         assert!(err.message().contains("`fixer`"), "{err:?}");
         assert_eq!(server.routes(), [PROJECTS, AGENTS]);
+    }
+
+    #[test]
+    fn the_page_of_an_id_with_control_characters_is_escaped_once() {
+        let forged = "C1\x1b[2J";
+        let page = r#""https://o.example.com/orchestrator/operate/chats/C1\u{1b}[2J""#;
+        assert_eq!(
+            created("https://o.example.com", forged),
+            format!(
+                "Remote session \"C1\\u{{1b}}[2J\": {page}\n\
+                 Attach to it with: visdom remote attach \"C1\\u{{1b}}[2J\"\n"
+            )
+        );
+        let msg = pod_not_started("https://o.example.com", forged, "quota exceeded");
+        assert!(msg.contains(&format!("({page})")), "{msg}");
     }
 
     #[test]
