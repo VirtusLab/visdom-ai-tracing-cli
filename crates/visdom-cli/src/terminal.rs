@@ -102,15 +102,14 @@ pub enum Ended {
     LocalOutput(String),
 }
 
-/// The relay's address: `http` becomes `ws`, `https` becomes `wss`.
+/// The relay's address: `http` becomes `ws`, `https` becomes `wss`, in
+/// any case. Any other scheme is left as it is, for [`connect`] to refuse.
 pub fn terminal_url(base: &str, id: &str) -> String {
     let base = base.trim_end_matches('/');
-    let base = if let Some(rest) = base.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        base.to_owned()
+    let base = match base.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => format!("wss://{rest}"),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => format!("ws://{rest}"),
+        _ => base.to_owned(),
     };
     format!("{base}/api/v1/chat_sessions/{id}/terminal")
 }
@@ -382,13 +381,24 @@ fn open(
             .map_err(|_| "your Visdom login's token cannot be sent".to_string())?,
     );
     let uri = request.uri().clone();
+    // Never plain TCP for an address that did not ask for it: the token
+    // would go in the clear.
+    let secure = match uri.scheme_str() {
+        Some(s) if s.eq_ignore_ascii_case("wss") => true,
+        Some(s) if s.eq_ignore_ascii_case("ws") => false,
+        _ => {
+            return Err(format!(
+                "the Orchestrator's address {base} cannot be used: it is not an http or https \
+                 address"
+            ))
+        }
+    };
     let host = uri
         .host()
         .ok_or_else(|| format!("the Orchestrator's address {base} names no host"))?
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_owned();
-    let secure = uri.scheme_str() == Some("wss");
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
     let unreachable = |e: std::io::Error| format!("cannot reach the Orchestrator at {base} ({e})");
     // Each address in turn, as long as none answers.
@@ -1374,6 +1384,83 @@ mod tests {
             terminal_url("https://o.example/", "X"),
             "wss://o.example/api/v1/chat_sessions/X/terminal"
         );
+        // A scheme is the same in any case.
+        assert_eq!(
+            terminal_url("HTTPS://o.example", "X"),
+            "wss://o.example/api/v1/chat_sessions/X/terminal"
+        );
+        assert_eq!(
+            terminal_url("Https://o.example:8443/", "X"),
+            "wss://o.example:8443/api/v1/chat_sessions/X/terminal"
+        );
+        assert_eq!(
+            terminal_url("HTTP://h:8071", "X"),
+            "ws://h:8071/api/v1/chat_sessions/X/terminal"
+        );
+    }
+
+    /// A server that takes one connection and reports what came on it
+    /// within a moment; its address with `scheme`.
+    fn listening(scheme: &str) -> (String, Receiver<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("{scheme}://{}", listener.local_addr().unwrap());
+        let (tx, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let mut seen = Vec::new();
+            let mut b = [0u8; 4096];
+            while let Ok(n @ 1..) = s.read(&mut b) {
+                seen.extend_from_slice(&b[..n]);
+            }
+            let _ = tx.send(seen);
+        });
+        (base, got)
+    }
+
+    #[test]
+    fn an_https_address_in_any_case_is_spoken_to_over_tls() {
+        for scheme in ["HTTPS", "Https"] {
+            let (base, got) = listening(scheme);
+            let opened = open(&base, "tok", ID, HANDSHAKE_TIMEOUT, Some(test_tls()));
+            assert!(opened.is_err(), "{base}");
+            let seen = got.recv_timeout(Duration::from_secs(10)).unwrap();
+            // A TLS handshake record, and no token in the clear.
+            assert_eq!(seen.first(), Some(&0x16), "{base}: {seen:?}");
+            assert!(
+                !String::from_utf8_lossy(&seen).contains("Bearer"),
+                "{base}: the token was sent in the clear"
+            );
+        }
+    }
+
+    #[test]
+    fn an_http_address_in_any_case_is_spoken_to() {
+        let rig = rig(|mut ws| {
+            finish(&mut ws);
+            vec![]
+        });
+        let base = rig.base.replacen("http", "HTTP", 1);
+        assert!(connect(&base, "tok", ID).is_ok(), "{base}");
+    }
+
+    #[test]
+    fn an_address_of_another_scheme_is_refused_before_anything_is_sent() {
+        for scheme in ["ftp", "gopher"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("{scheme}://{}", listener.local_addr().unwrap());
+            let err = match connect(&base, "tok", ID) {
+                Err(e) => e,
+                Ok(_) => panic!("{base} is not an Orchestrator's address"),
+            };
+            assert!(
+                err.starts_with(&format!("the Orchestrator's address {base} cannot be used")),
+                "{err}"
+            );
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err(), "{base}: a connection was made");
+        }
     }
 
     #[test]
