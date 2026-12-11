@@ -467,6 +467,7 @@ pub fn push(
 mod tests {
     use super::*;
     use crate::handoff::checkout::tests::{repo, run};
+    use crate::handoff::checkout::Fingerprint;
     use crate::test_http::MockServer;
     use std::fs;
 
@@ -493,6 +494,7 @@ mod tests {
                 untracked: (1..=7u64)
                     .map(|i| (format!("f{i}.bin").into(), i * 1000))
                     .collect(),
+                fingerprint: Fingerprint::default(),
             },
             workdir: "/r".into(),
             transcript: Transcript {
