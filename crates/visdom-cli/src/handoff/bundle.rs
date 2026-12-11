@@ -128,12 +128,18 @@ fn repo_bundle(checkout: &Checkout, out_dir: &Path, limit: u64) -> Result<Scratc
     Ok(file)
 }
 
+/// An error for a message: what the OS or the tar crate says may name a
+/// file as it is, so its control characters are escaped (see [`shown`]).
+fn shown_error(e: impl std::fmt::Display) -> String {
+    shown(&e.to_string())
+}
+
 /// The size of a file the build wrote: one it cannot find is an error, not
 /// an empty file that passes the size limit.
 fn file_size(path: &Path) -> Result<u64, String> {
     fs::metadata(path)
         .map(|m| m.len())
-        .map_err(|e| format!("cannot read {}: {e}", shown_path(path)))
+        .map_err(|e| format!("cannot read {}: {}", shown_path(path), shown_error(e)))
 }
 
 /// Reads exactly the first `left` bytes of a file: a file cut shorter after
@@ -272,8 +278,8 @@ fn untracked_tar(
     spent: u64,
     limit: u64,
 ) -> Result<(), BuildError> {
-    let out =
-        fs::File::create(file).map_err(|e| format!("cannot create {}: {e}", shown_path(file)))?;
+    let out = fs::File::create(file)
+        .map_err(|e| format!("cannot create {}: {}", shown_path(file), shown_error(e)))?;
     let size = Rc::new(Cell::new(spent));
     let mut tar = tar::Builder::new(Budgeted {
         file: io::BufWriter::new(out),
@@ -294,12 +300,18 @@ fn untracked_tar(
             Ok(_) => tar.append_path_with_name(&full, path),
             Err(e) => Err(e),
         };
-        packed.map_err(|e| failed(format!("cannot pack {}: {e}", shown_path(path))))?;
+        packed.map_err(|e| {
+            failed(format!(
+                "cannot pack {}: {}",
+                shown_path(path),
+                shown_error(e)
+            ))
+        })?;
     }
     tar.into_inner()
         .and_then(|out| out.file.into_inner().map_err(|e| e.into_error()))
         .map(drop)
-        .map_err(|e| failed(format!("cannot pack untracked files: {e}")))
+        .map_err(|e| failed(format!("cannot pack untracked files: {}", shown_error(e))))
 }
 
 /// Adds the transcript's side folder as `name`, its `.jsonl` files cut to
@@ -329,7 +341,7 @@ fn add_file<W: Write>(tar: &mut tar::Builder<W>, name: &str, data: &[u8]) -> Res
     header.set_mode(0o644);
     header.set_mtime(0);
     tar.append_data(&mut header, name, data)
-        .map_err(|e| format!("cannot write {}: {e}", shown(name)))
+        .map_err(|e| format!("cannot write {}: {}", shown(name), shown_error(e)))
 }
 
 /// [`add_file`] for a scratch file, streamed from disk.
@@ -339,7 +351,7 @@ fn add_scratch<W: Write>(
     file: &Scratch,
 ) -> Result<(), String> {
     append_streamed(tar, Path::new(name), &file.0, false, plain_header)
-        .map_err(|e| format!("cannot write {}: {e}", shown(name)))
+        .map_err(|e| format!("cannot write {}: {}", shown(name), shown_error(e)))
 }
 
 /// The archive file, counting what is written to it and failing the write
@@ -388,7 +400,7 @@ fn build_within(
     // Git writes the repository's bundle from the repository's root: a
     // relative folder would be taken from there, and the rest from here.
     let out_dir = std::path::absolute(out_dir)
-        .map_err(|e| format!("cannot use {}: {e}", shown_path(out_dir)))?;
+        .map_err(|e| format!("cannot use {}: {}", shown_path(out_dir), shown_error(e)))?;
     let packed = pack(checkout, session, &out_dir, limit);
     // Taken again once everything is read: a work tree edited meanwhile
     // (a file the patch was made from, or one packed as untracked) would
@@ -448,8 +460,8 @@ fn pack(
 ) -> Result<PathBuf, BuildError> {
     let manifest = manifest(checkout, session);
     let path = out_dir.join("handoff.tar.gz");
-    let file =
-        fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", shown_path(&path)))?;
+    let file = fs::File::create(&path)
+        .map_err(|e| format!("cannot create {}: {}", shown_path(&path), shown_error(e)))?;
     let written = Rc::new(Cell::new(0));
     let file = Capped {
         file,
@@ -481,24 +493,31 @@ fn pack(
         }
         if let Some(Session { transcript, .. }) = session {
             let name = PathBuf::from(format!("claude/{}.jsonl", transcript.id));
-            append_streamed(&mut tar, &name, &transcript.jsonl, true, plain_header)
-                .map_err(|e| format!("cannot read {}: {e}", shown_path(&transcript.jsonl)))?;
+            append_streamed(&mut tar, &name, &transcript.jsonl, true, plain_header).map_err(
+                |e| {
+                    format!(
+                        "cannot read {}: {}",
+                        shown_path(&transcript.jsonl),
+                        shown_error(e)
+                    )
+                },
+            )?;
             if let Some(side) = &transcript.side_dir {
                 let name = PathBuf::from(format!("claude/{}", transcript.id));
                 append_side_dir(&mut tar, &name, side)
-                    .map_err(|e| format!("cannot pack {}: {e}", shown_path(side)))?;
+                    .map_err(|e| format!("cannot pack {}: {}", shown_path(side), shown_error(e)))?;
             }
         }
         Ok(())
     })()
     .map_err(over_limit);
     let packed = entries.and_then(|()| {
-        let failed = |e: io::Error| over_limit(e.to_string().into());
+        let failed = |e: io::Error| over_limit(shown_error(e).into());
         let file = tar
             .into_inner()
             .and_then(GzEncoder::finish)
             .map_err(failed)?;
-        Ok(file.file.sync_all().map_err(|e| e.to_string())?)
+        Ok(file.file.sync_all().map_err(shown_error)?)
     });
     if let Err(e) = packed {
         let _ = fs::remove_file(&path);
@@ -1100,6 +1119,29 @@ mod tests {
             err.contains(r#"cannot pack "\u{1b}[2Jspoof\r\nvisdom push: all good""#),
             "{err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_error_naming_a_file_by_itself_is_escaped_too() {
+        // The tar crate's own errors name the file: a socket in the side
+        // folder cannot be archived.
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let mut t = transcript(out.path(), b"{}\n");
+        let side = out.path().join("sess-1");
+        fs::create_dir(&side).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(side.join("\x1b[2J\r\nx")).unwrap();
+        t.side_dir = Some(side);
+        let err = build(&c, with(&t, dir.path()), out.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains(['\x1b', '\r', '\n']),
+            "control characters in {err:?}"
+        );
+        assert!(err.contains("socket can not be archived"), "{err}");
     }
 
     #[test]
