@@ -227,14 +227,31 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// Whether a tracked file is stored with Git LFS, by any `.gitattributes` in
-/// the tree (or `.git/info/attributes`), as git itself reads them.
-fn uses_lfs(root: &Path) -> Result<bool, String> {
-    let tracked = git_run(root, &["ls-files", "-z"])?;
+/// What the index tracks: its paths, each ended by a NUL as `git check-attr
+/// -z --stdin` reads them, and whether any is a gitlink (mode 160000: a
+/// submodule's commit, `.gitmodules` or not).
+fn index(root: &Path) -> Result<(Vec<u8>, bool), String> {
+    // `<mode> <object> <stage>\t<path>`, per entry.
+    let staged = git_run(root, &["ls-files", "--stage", "-z"])?;
+    let (mut paths, mut gitlink) = (Vec::new(), false);
+    for entry in staged.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        gitlink |= entry.starts_with(b"160000 ");
+        if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
+            paths.extend_from_slice(&entry[tab + 1..]);
+            paths.push(0);
+        }
+    }
+    Ok((paths, gitlink))
+}
+
+/// Whether a tracked file (of `tracked`, as [`index`] gives them) is stored
+/// with Git LFS, by any `.gitattributes` in the tree (or
+/// `.git/info/attributes`), as git itself reads them.
+fn uses_lfs(root: &Path, tracked: &[u8]) -> Result<bool, String> {
     if tracked.is_empty() {
         return Ok(false);
     }
-    let attrs = git_run_with_input(root, &["check-attr", "-z", "--stdin", "filter"], &tracked)?;
+    let attrs = git_run_with_input(root, &["check-attr", "-z", "--stdin", "filter"], tracked)?;
     // `<path> NUL filter NUL <value> NUL`, per path.
     let fields: Vec<&[u8]> = attrs.split(|b| *b == 0).collect();
     Ok(fields.chunks(3).any(|f| f.get(2) == Some(&&b"lfs"[..])))
@@ -302,12 +319,13 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
     let root = PathBuf::from(root);
     let head = git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"])
         .ok_or("this repository has no commits yet")?;
-    if root.join(".gitmodules").exists() {
+    let (tracked, gitlink) = index(&root)?;
+    if gitlink || root.join(".gitmodules").exists() {
         return Err(
             "this repository uses submodules, which visdom cannot carry to a remote session".into(),
         );
     }
-    if uses_lfs(&root)? {
+    if uses_lfs(&root, &tracked)? {
         return Err(
             "this repository uses Git LFS, which visdom cannot carry to a remote session".into(),
         );
@@ -633,6 +651,21 @@ pub(super) mod tests {
         assert!(
             err.starts_with(r#""x\u{1b}[2J\r\ny/" is a git repository"#),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn refuses_a_gitlink_without_gitmodules() {
+        let dir = repo();
+        let p = dir.path();
+        let head = String::from_utf8(git(p, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        let cacheinfo = format!("160000,{},vendor/sub", head.trim());
+        run(p, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        run(p, &["commit", "-q", "-m", "gitlink"]);
+        assert!(!p.join(".gitmodules").exists());
+        assert_eq!(
+            capture(p).unwrap_err(),
+            "this repository uses submodules, which visdom cannot carry to a remote session"
         );
     }
 
