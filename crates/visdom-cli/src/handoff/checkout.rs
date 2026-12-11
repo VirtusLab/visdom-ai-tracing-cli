@@ -228,14 +228,23 @@ pub fn strip_userinfo(url: &str) -> String {
     }
 }
 
-/// Reads the checkout `cwd` is in. Refuses a repository with no commits, with
+/// The repository a checkout is read from, checked to be one a remote
+/// session can rebuild; what its work tree holds is not read yet (see
+/// [`Repo::capture`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Repo {
+    pub root: PathBuf,
+}
+
+const NO_COMMITS: &str = "this repository has no commits yet";
+
+/// The repository `cwd` is in. Refuses a repository with no commits, with
 /// submodules or with Git LFS: a remote session could not rebuild them.
-pub fn capture(cwd: &Path) -> Result<Checkout, String> {
+pub fn open(cwd: &Path) -> Result<Repo, String> {
     let root =
         git_text(cwd, &["rev-parse", "--show-toplevel"]).ok_or("not inside a git repository")?;
     let root = PathBuf::from(root);
-    let head = git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"])
-        .ok_or("this repository has no commits yet")?;
+    git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"]).ok_or(NO_COMMITS)?;
     if root.join(".gitmodules").exists() {
         return Err(
             "this repository uses submodules, which visdom cannot carry to a remote session".into(),
@@ -246,57 +255,72 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
             "this repository uses Git LFS, which visdom cannot carry to a remote session".into(),
         );
     }
-    // Before anything else is read: a change from here on shows when it is
-    // taken again once the checkout is packed.
-    let (fingerprint, untracked) = work_tree(&root)?;
-    let branch = git_text(&root, &["symbolic-ref", "--short", "-q", "HEAD"]);
-    let upstream = git_text(
-        &root,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-    );
-    let ahead = upstream
-        .as_ref()
-        .and_then(|_| git_text(&root, &["rev-list", "--count", "@{u}..HEAD"]))
-        .and_then(|n| n.parse().ok());
-    let remote = branch
-        .as_ref()
-        .and_then(|b| git_text(&root, &["config", &format!("branch.{b}.remote")]))
-        .or_else(|| {
-            git_text(&root, &["remote", "get-url", "origin"]).map(|_| "origin".to_string())
-        });
-    let remote_url = remote
-        .and_then(|r| git_text(&root, &["remote", "get-url", &r]))
-        .map(|u| strip_userinfo(&u));
-    // Fixed prefixes, normal context and no color/external/textconv, so user
-    // config cannot change what `git apply` must read. Against the commit
-    // read above, not HEAD, which may have moved since.
-    let diff = [
-        "diff",
-        "--unified=3",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-    ];
-    let patch = git_run(&root, &[&diff[..], &["--binary", &head]].concat())?;
-    let patch = (!patch.is_empty()).then_some(patch);
-    let changed = split_z(&git_run(
-        &root,
-        &[&diff[..], &["--name-only", "-z", &head]].concat(),
-    )?);
-    Ok(Checkout {
-        root,
-        branch,
-        head,
-        remote_url,
-        upstream,
-        ahead,
-        changed,
-        patch,
-        untracked,
-        fingerprint,
-    })
+    Ok(Repo { root })
+}
+
+/// Reads the checkout `cwd` is in: [`open`], then [`Repo::capture`].
+pub fn capture(cwd: &Path) -> Result<Checkout, String> {
+    open(cwd)?.capture()
+}
+
+impl Repo {
+    /// Reads the checkout: HEAD, the branch and its upstream, the changes
+    /// not committed and the untracked files.
+    pub fn capture(&self) -> Result<Checkout, String> {
+        let root = self.root.clone();
+        // Before anything else is read: a change from here on shows when it
+        // is taken again once the checkout is packed.
+        let (fingerprint, untracked) = work_tree(&root)?;
+        let head = git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"]).ok_or(NO_COMMITS)?;
+        let branch = git_text(&root, &["symbolic-ref", "--short", "-q", "HEAD"]);
+        let upstream = git_text(
+            &root,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        );
+        let ahead = upstream
+            .as_ref()
+            .and_then(|_| git_text(&root, &["rev-list", "--count", "@{u}..HEAD"]))
+            .and_then(|n| n.parse().ok());
+        let remote = branch
+            .as_ref()
+            .and_then(|b| git_text(&root, &["config", &format!("branch.{b}.remote")]))
+            .or_else(|| {
+                git_text(&root, &["remote", "get-url", "origin"]).map(|_| "origin".to_string())
+            });
+        let remote_url = remote
+            .and_then(|r| git_text(&root, &["remote", "get-url", &r]))
+            .map(|u| strip_userinfo(&u));
+        // Fixed prefixes, normal context and no color/external/textconv, so user
+        // config cannot change what `git apply` must read. Against the commit
+        // read above, not HEAD, which may have moved since.
+        let diff = [
+            "diff",
+            "--unified=3",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+        ];
+        let patch = git_run(&root, &[&diff[..], &["--binary", &head]].concat())?;
+        let patch = (!patch.is_empty()).then_some(patch);
+        let changed = split_z(&git_run(
+            &root,
+            &[&diff[..], &["--name-only", "-z", &head]].concat(),
+        )?);
+        Ok(Checkout {
+            root,
+            branch,
+            head,
+            remote_url,
+            upstream,
+            ahead,
+            changed,
+            patch,
+            untracked,
+            fingerprint,
+        })
+    }
 }
 
 #[cfg(test)]
