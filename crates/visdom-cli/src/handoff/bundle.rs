@@ -16,7 +16,7 @@
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,7 +25,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 
 use super::checkout::{fingerprint, git_run, Checkout};
-use super::transcript::{complete_lines, Transcript};
+use super::transcript::Transcript;
 
 pub const MAX_BUNDLE_BYTES: u64 = 25 * 1024 * 1024;
 
@@ -135,29 +135,6 @@ fn file_size(path: &Path) -> Result<u64, String> {
         .map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
-fn whole(bytes: &[u8]) -> &[u8] {
-    bytes
-}
-
-/// Adds the file at `path` as `name` from a single read, cut by `trim`.
-/// `Builder::append` writes the size from `stat` and then copies up to EOF, so
-/// a file that grows in between (a transcript being written, a log) corrupts
-/// the archive.
-fn append_snapshot<W: Write>(
-    tar: &mut tar::Builder<W>,
-    name: &Path,
-    path: &Path,
-    meta: &fs::Metadata,
-    trim: fn(&[u8]) -> &[u8],
-) -> io::Result<()> {
-    let bytes = fs::read(path)?;
-    let bytes = trim(&bytes);
-    let mut header = tar::Header::new_gnu();
-    header.set_metadata(meta);
-    header.set_size(bytes.len() as u64);
-    tar.append_data(&mut header, name, bytes)
-}
-
 /// Reads exactly the first `left` bytes of a file: a file cut shorter after
 /// its size went into the tar header is an error, not an archive whose sizes
 /// lie.
@@ -186,42 +163,142 @@ impl Read for Exactly {
     }
 }
 
+/// The length of the part of `file` (`len` bytes) up to and including its
+/// last newline, read back from its end: a transcript still being written
+/// may end mid-line.
+fn complete_len(file: &mut fs::File, len: u64) -> io::Result<u64> {
+    let mut buf = vec![0; 64 * 1024];
+    let mut end = len;
+    while end > 0 {
+        let start = end.saturating_sub(buf.len() as u64);
+        let chunk = &mut buf[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(chunk)?;
+        if let Some(i) = chunk.iter().rposition(|b| *b == b'\n') {
+            return Ok(start + i as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+/// The header of a file packed as it is on disk: its mode and time.
+fn file_header(meta: &fs::Metadata) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata(meta);
+    header
+}
+
+/// The header of a file the bundle itself is made of.
+fn plain_header(_: &fs::Metadata) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_mtime(0);
+    header
+}
+
 /// Adds the regular file at `path` as `name`, streamed from disk at the size
-/// it had when opened: what is written to it later is left out (see
-/// `append_snapshot`), and it is never read into memory whole.
+/// it had when opened, never read into memory whole; with `lines`, only up to
+/// its last newline. What is written to it later is left out:
+/// `Builder::append` writes the size from `stat` and then copies up to EOF,
+/// so a file that grows in between (a transcript being written, a log) would
+/// corrupt the archive.
 fn append_streamed<W: Write>(
     tar: &mut tar::Builder<W>,
     name: &Path,
     path: &Path,
+    lines: bool,
+    header: fn(&fs::Metadata) -> tar::Header,
 ) -> io::Result<()> {
-    let file = fs::File::open(path)?;
+    let mut file = fs::File::open(path)?;
     let meta = file.metadata()?;
-    let mut header = tar::Header::new_gnu();
-    header.set_metadata(&meta);
-    header.set_size(meta.len());
-    let left = meta.len();
+    let mut left = meta.len();
+    if lines {
+        left = complete_len(&mut file, left)?;
+        file.seek(SeekFrom::Start(0))?;
+    }
+    let mut header = header(&meta);
+    header.set_size(left);
     tar.append_data(&mut header, name, Exactly { file, left })
 }
 
+/// Counts what is written to it, and drops it.
+struct Counted(Rc<Cell<u64>>);
+
+impl Write for Counted {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.set(self.0.get() + buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The untracked files' tar on its way to its scratch file, compressed on the
+/// side as the archive will compress it: the write that takes the compressed
+/// size past `limit` fails before it reaches the file.
+struct Budgeted {
+    file: io::BufWriter<fs::File>,
+    compressed: GzEncoder<Counted>,
+    limit: u64,
+}
+
+impl Write for Budgeted {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.compressed.write_all(buf)?;
+        if self.compressed.get_ref().0.get() > self.limit {
+            return Err(io::Error::other("the bundle is over its size limit"));
+        }
+        self.file.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 /// Writes the untracked files' tar to `file`, one file at a time from disk.
-fn untracked_tar(checkout: &Checkout, file: &Path) -> Result<(), String> {
+/// The archive is `spent` bytes compressed so far; once the tar, compressed
+/// as the archive will compress it, takes that past `limit`, it is stopped
+/// there, rather than a large untracked dump being copied whole to the
+/// scratch folder before the archive's own cap is reached.
+fn untracked_tar(
+    checkout: &Checkout,
+    file: &Path,
+    spent: u64,
+    limit: u64,
+) -> Result<(), BuildError> {
     let out =
         fs::File::create(file).map_err(|e| format!("cannot create {}: {e}", file.display()))?;
-    let mut tar = tar::Builder::new(io::BufWriter::new(out));
+    let size = Rc::new(Cell::new(spent));
+    let mut tar = tar::Builder::new(Budgeted {
+        file: io::BufWriter::new(out),
+        compressed: GzEncoder::new(Counted(Rc::clone(&size)), Compression::default()),
+        limit,
+    });
     tar.follow_symlinks(false);
+    let failed = |e: String| match size.get() {
+        size if size > limit => BuildError::OverLimit(size),
+        _ => BuildError::Failed(e),
+    };
     for (path, _) in &checkout.untracked {
         let full = checkout.root.join(path);
         let packed = match fs::symlink_metadata(&full) {
-            Ok(meta) if meta.is_file() => append_streamed(&mut tar, path, &full),
+            Ok(meta) if meta.is_file() => {
+                append_streamed(&mut tar, path, &full, false, file_header)
+            }
             Ok(_) => tar.append_path_with_name(&full, path),
             Err(e) => Err(e),
         };
-        packed.map_err(|e| format!("cannot pack {}: {e}", path.display()))?;
+        packed.map_err(|e| failed(format!("cannot pack {}: {e}", path.display())))?;
     }
     tar.into_inner()
-        .and_then(|out| out.into_inner().map_err(|e| e.into_error()))
-        .and_then(|out| out.sync_all())
-        .map_err(|e| format!("cannot pack untracked files: {e}"))
+        .and_then(|out| out.file.into_inner().map_err(|e| e.into_error()))
+        .map(drop)
+        .map_err(|e| failed(format!("cannot pack untracked files: {e}")))
 }
 
 /// Adds the transcript's side folder as `name`, its `.jsonl` files cut to
@@ -236,12 +313,8 @@ fn append_side_dir<W: Write>(tar: &mut tar::Builder<W>, name: &Path, dir: &Path)
         if meta.is_dir() {
             append_side_dir(tar, &name, &path)?;
         } else if meta.is_file() {
-            let trim = if path.extension().is_some_and(|e| e == "jsonl") {
-                complete_lines
-            } else {
-                whole
-            };
-            append_snapshot(tar, &name, &path, &meta, trim)?;
+            let lines = path.extension().is_some_and(|e| e == "jsonl");
+            append_streamed(tar, &name, &path, lines, file_header)?;
         } else {
             tar.append_path_with_name(&path, &name)?;
         }
@@ -264,22 +337,8 @@ fn add_scratch<W: Write>(
     name: &str,
     file: &Scratch,
 ) -> Result<(), String> {
-    let failed = |e: io::Error| format!("cannot write {name}: {e}");
-    let data = fs::File::open(&file.0).map_err(failed)?;
-    let len = data.metadata().map_err(failed)?.len();
-    let mut header = tar::Header::new_gnu();
-    header.set_size(len);
-    header.set_mode(0o644);
-    header.set_mtime(0);
-    tar.append_data(
-        &mut header,
-        name,
-        Exactly {
-            file: data,
-            left: len,
-        },
-    )
-    .map_err(failed)
+    append_streamed(tar, Path::new(name), &file.0, false, plain_header)
+        .map_err(|e| format!("cannot write {name}: {e}"))
 }
 
 /// The archive file, counting what is written to it and failing the write
@@ -387,14 +446,6 @@ fn pack(
     limit: u64,
 ) -> Result<PathBuf, BuildError> {
     let manifest = manifest(checkout, session);
-    let jsonl = match session {
-        Some(Session { transcript, .. }) => Some(
-            fs::read(&transcript.jsonl)
-                .map_err(|e| format!("cannot read {}: {e}", transcript.jsonl.display()))?,
-        ),
-        None => None,
-    };
-
     let path = out_dir.join("handoff.tar.gz");
     let file =
         fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
@@ -424,12 +475,13 @@ fn pack(
         }
         if !checkout.untracked.is_empty() {
             let inner = Scratch(out_dir.join("untracked.tar.tmp"));
-            untracked_tar(checkout, &inner.0)?;
+            untracked_tar(checkout, &inner.0, written.get(), limit)?;
             add_scratch(&mut tar, "git/untracked.tar", &inner)?;
         }
-        if let (Some(Session { transcript, .. }), Some(jsonl)) = (session, &jsonl) {
-            let name = format!("claude/{}.jsonl", transcript.id);
-            add_file(&mut tar, &name, complete_lines(jsonl))?;
+        if let Some(Session { transcript, .. }) = session {
+            let name = PathBuf::from(format!("claude/{}.jsonl", transcript.id));
+            append_streamed(&mut tar, &name, &transcript.jsonl, true, plain_header)
+                .map_err(|e| format!("cannot read {}: {e}", transcript.jsonl.display()))?;
             if let Some(side) = &transcript.side_dir {
                 let name = PathBuf::from(format!("claude/{}", transcript.id));
                 append_side_dir(&mut tar, &name, side)
@@ -766,7 +818,7 @@ mod tests {
         let c = capture(dir.path()).unwrap();
         let out = tempfile::tempdir().unwrap();
         let file = out.path().join("untracked.tar");
-        untracked_tar(&c, &file).unwrap();
+        untracked_tar(&c, &file, 0, MAX_BUNDLE_BYTES).unwrap();
         let inner = fs::read(&file).unwrap();
         let mut archive = tar::Archive::new(inner.as_slice());
         let mut entry = archive.entries().unwrap().next().unwrap().unwrap();
@@ -980,6 +1032,44 @@ mod tests {
         );
         let in_repo: Vec<_> = fs::read_dir(dir.path().join(&name)).unwrap().collect();
         assert!(in_repo.is_empty(), "{in_repo:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_file_over_the_limit_is_not_copied_whole_to_the_scratch_folder() {
+        let dir = repo();
+        fs::write(dir.path().join("big.bin"), noise(2 * 1024 * 1024)).unwrap();
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        // The scratch tar's name leads to a file that stays once the build
+        // removes the name, to see how much was written to it.
+        let spy = tempfile::tempdir().unwrap();
+        let written = spy.path().join("untracked.tar");
+        std::os::unix::fs::symlink(&written, out.path().join("untracked.tar.tmp")).unwrap();
+        match build_within(&c, None, out.path(), 16 * 1024) {
+            Err(BuildError::OverLimit(size)) => assert!(size > 16 * 1024, "{size}"),
+            other => panic!("{other:?}"),
+        }
+        let copied = fs::metadata(&written).map_or(0, |m| m.len());
+        assert!(copied < 256 * 1024, "{copied} bytes copied");
+    }
+
+    #[test]
+    fn a_transcript_is_cut_at_its_last_newline_however_far_back_it_is() {
+        let out = tempfile::tempdir().unwrap();
+        let path = out.path().join("t.jsonl");
+        let long_tail = [b"{}\n".as_slice(), &[b'x'; 200 * 1024]].concat();
+        for (body, want) in [
+            (b"a\nb\nc".to_vec(), 4),
+            (b"a\n".to_vec(), 2),
+            (b"abc".to_vec(), 0),
+            (Vec::new(), 0),
+            (long_tail, 3),
+        ] {
+            fs::write(&path, &body).unwrap();
+            let mut file = fs::File::open(&path).unwrap();
+            assert_eq!(complete_len(&mut file, body.len() as u64).unwrap(), want);
+        }
     }
 
     #[test]
