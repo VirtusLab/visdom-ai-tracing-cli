@@ -93,7 +93,11 @@ pub fn find(claude_dir: &Path, cwd: &Path, wanted: Option<&str>) -> Result<Trans
                 1 => matches.remove(0),
                 _ => {
                     matches.sort();
-                    let ids: Vec<&str> = matches.iter().map(|(id, _, _)| id.as_str()).collect();
+                    // Names of files in the folder: shown escaped.
+                    let ids: Vec<String> = matches
+                        .iter()
+                        .map(|(id, _, _)| crate::remote::shown(id))
+                        .collect();
                     return Err(format!(
                         "{wanted:?} matches more than one session: {}",
                         ids.join(", ")

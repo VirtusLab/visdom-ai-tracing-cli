@@ -392,7 +392,8 @@ fn built_in(
     let scratch = tempfile::tempdir_in(parent)
         .map_err(|e| format!("cannot make a scratch folder for the bundle: {e}"))?;
     let path = bundle::build(checkout, session, scratch.path())?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("cannot read {}: {e}", shown(&path.to_string_lossy())))?;
     drop(scratch);
     Ok(bytes)
 }
@@ -402,9 +403,14 @@ fn built_in(
 /// consent was given, `ask`s; then uploads the bundle and creates the chat
 /// from it. Nothing is uploaded when the folder is refused, the bundle
 /// cannot be built or the answer is no.
+///
+/// The answer may come long after the login was read, its token expired
+/// by then: once the developer says yes, `orchestrator` becomes one with
+/// the login read again ([`Orchestrator::logged_in_again`]), which the
+/// upload, the chat and whatever follows use.
 pub fn send(
     runtime: &tokio::runtime::Runtime,
-    orchestrator: &Orchestrator,
+    orchestrator: &mut Orchestrator,
     local: &Local,
     options: &PushOptions,
     consent: Consent,
@@ -445,8 +451,11 @@ pub fn send(
         "{}",
         summary(url, &project.slug, &agent, local, &workdir, Some(size))
     );
-    if consent == Consent::Ask && !ask() {
-        return Ok(Pushed::Declined);
+    if consent == Consent::Ask {
+        if !ask() {
+            return Ok(Pushed::Declined);
+        }
+        *orchestrator = runtime.block_on(orchestrator.logged_in_again())?;
     }
     let attachment_id = runtime.block_on(orchestrator.upload(&project.id, bundle))?;
     let handoff = Handoff {
@@ -495,16 +504,18 @@ pub fn push(
     let consent = check_terminal("push", options, terminal)?;
     let claude_dir = transcript::claude_dir(std::env::var_os("CLAUDE_CONFIG_DIR"), &env.home);
     let local = prepare(env, options, &claude_dir)?;
-    let orchestrator = orchestrator::connect(env, runtime)?;
-    deliver(runtime, &orchestrator, &local, options, consent, ask)
+    let mut orchestrator = orchestrator::connect(env, runtime)?;
+    deliver(runtime, &mut orchestrator, &local, options, consent, ask)
 }
 
 /// [`send`], the summary on stderr; then the session created on stdout, an
 /// error for a pod that did not start, and with `--attach` this terminal
 /// attached. What `visdom push` and `visdom remote start` end with.
+/// `orchestrator` is the one [`send`] leaves: with the login read again
+/// once the developer said yes.
 pub fn deliver(
     runtime: &tokio::runtime::Runtime,
-    orchestrator: &Orchestrator,
+    orchestrator: &mut Orchestrator,
     local: &Local,
     options: &PushOptions,
     consent: Consent,
@@ -1112,12 +1123,12 @@ mod tests {
         let claude = tempfile::tempdir().unwrap();
         let local = local_in(repo.path(), claude.path());
         let server = orchestrator_server();
-        let o = Orchestrator::new(&server.url, "tok");
+        let mut o = Orchestrator::new(&server.url, "tok");
         let mut shown = Vec::new();
         let mut asked = false;
         let pushed = send(
             &runtime(),
-            &o,
+            &mut o,
             &local,
             &PushOptions::default(),
             Consent::Ask,
@@ -1148,10 +1159,10 @@ mod tests {
         let claude = tempfile::tempdir().unwrap();
         let local = local_in(repo.path(), claude.path());
         let server = orchestrator_server();
-        let o = Orchestrator::new(&server.url, "tok");
+        let mut o = Orchestrator::new(&server.url, "tok");
         let pushed = send(
             &runtime(),
-            &o,
+            &mut o,
             &local,
             &PushOptions::default(),
             Consent::Ask,
@@ -1215,11 +1226,11 @@ mod tests {
         let repo = repo();
         let local = fresh_in(repo.path(), "jan");
         let server = orchestrator_server();
-        let o = Orchestrator::new(&server.url, "tok");
+        let mut o = Orchestrator::new(&server.url, "tok");
         let mut shown = Vec::new();
         let pushed = send(
             &runtime(),
-            &o,
+            &mut o,
             &local,
             &options(true, false),
             Consent::Given,
@@ -1254,11 +1265,11 @@ mod tests {
         let repo = repo();
         let local = fresh_in(repo.path(), "tmp");
         let server = orchestrator_server();
-        let o = Orchestrator::new(&server.url, "tok");
+        let mut o = Orchestrator::new(&server.url, "tok");
         let mut shown = Vec::new();
         let err = send(
             &runtime(),
-            &o,
+            &mut o,
             &local,
             &options(true, false),
             Consent::Given,
@@ -1281,10 +1292,10 @@ mod tests {
         let claude = tempfile::tempdir().unwrap();
         let local = local_in(repo.path(), claude.path());
         let server = orchestrator_server();
-        let o = Orchestrator::new(&server.url, "tok");
+        let mut o = Orchestrator::new(&server.url, "tok");
         let pushed = send(
             &runtime(),
-            &o,
+            &mut o,
             &local,
             &options(true, false),
             Consent::Given,
@@ -1301,14 +1312,14 @@ mod tests {
         let claude = tempfile::tempdir().unwrap();
         let local = local_in(repo.path(), claude.path());
         let server = orchestrator_server();
-        let o = Orchestrator::new(&server.url, "tok");
+        let mut o = Orchestrator::new(&server.url, "tok");
         let wanted = PushOptions {
             agent: Some("fixer".into()),
             ..options(true, false)
         };
         let err = send(
             &runtime(),
-            &o,
+            &mut o,
             &local,
             &wanted,
             Consent::Given,

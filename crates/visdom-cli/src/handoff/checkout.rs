@@ -42,7 +42,7 @@ pub(super) fn git_run<A: AsRef<OsStr>>(dir: &Path, args: &[A]) -> Result<Vec<u8>
             "git {} failed: {}",
             args.first()
                 .map_or("".into(), |a| a.as_ref().to_string_lossy()),
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::remote::shown(String::from_utf8_lossy(&out.stderr).trim())
         ))
     }
 }
@@ -72,7 +72,7 @@ fn git_run_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>
         return Err(format!(
             "git {} failed: {}",
             args.first().copied().unwrap_or_default(),
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::remote::shown(String::from_utf8_lossy(&out.stderr).trim())
         ));
     }
     written.map_err(|e| format!("cannot run git: {e}"))?;
