@@ -389,11 +389,17 @@ fn build_within(
     let out_dir = std::path::absolute(out_dir)
         .map_err(|e| format!("cannot use {}: {e}", out_dir.display()))?;
     let packed = pack(checkout, session, &out_dir, limit);
+    // A bundle over the limit is told as that, whatever changed meanwhile:
+    // running the command again would not help. `pack` left no archive.
+    if let Err(e @ (BuildError::OverLimit(_) | BuildError::RepoOverLimit(_))) = packed {
+        return Err(e);
+    }
     // Taken again once everything is read: a work tree edited meanwhile
     // (a file the patch was made from, or one packed as untracked) would
-    // send a mix of two states. It is checked when packing failed too: an
-    // untracked file removed meanwhile cannot be packed, and is told as the
-    // change it is.
+    // send a mix of two states. It is checked when packing failed otherwise
+    // too: an untracked file removed meanwhile cannot be packed, and is told
+    // as the change it is. A fingerprint that cannot be taken does not hide
+    // why packing failed.
     let unchanged = fingerprint(&checkout.root).map(|now| now == checkout.fingerprint);
     if unchanged != Ok(true) {
         if let Ok(path) = &packed {
@@ -948,6 +954,30 @@ mod tests {
         let c = capture(dir.path()).unwrap();
         fs::remove_file(dir.path().join("notes.txt")).unwrap();
         refused_as_moved(&c);
+    }
+
+    #[test]
+    fn a_bundle_over_the_limit_is_told_as_that_though_the_checkout_changed() {
+        // Running it again would not help: the size is what to tell.
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        fs::write(dir.path().join("a.txt"), "edited\n").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        match build_within(&c, None, out.path(), 10) {
+            Err(BuildError::RepoOverLimit(size)) => assert!(size > 10),
+            other => panic!("{other:?}"),
+        }
+        assert!(!out.path().join("handoff.tar.gz").exists());
+
+        let dir = repo();
+        fs::write(dir.path().join("big.bin"), noise(1024 * 1024)).unwrap();
+        let c = capture(dir.path()).unwrap();
+        fs::write(dir.path().join("a.txt"), "edited\n").unwrap();
+        match build_within(&c, None, out.path(), 16 * 1024) {
+            Err(BuildError::OverLimit(size)) => assert!(size > 16 * 1024),
+            other => panic!("{other:?}"),
+        }
+        assert!(!out.path().join("handoff.tar.gz").exists());
     }
 
     #[test]

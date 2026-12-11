@@ -285,6 +285,25 @@ pub fn strip_userinfo(url: &str) -> String {
     }
 }
 
+/// Whether the repository is a partial clone (`git clone --filter`): one
+/// with a promisor remote, or `extensions.partialClone` set as older git
+/// does. Objects it lacks are fetched from the remote when read, so a
+/// bundle of it could be made only online, after fetching them all into
+/// the repository.
+fn is_partial(root: &Path) -> bool {
+    git_text(root, &["config", "--get", "extensions.partialClone"]).is_some()
+        || git_text(
+            root,
+            &[
+                "config",
+                "--type=bool",
+                "--get-regexp",
+                r"^remote\..*\.promisor$",
+            ],
+        )
+        .is_some_and(|lines| lines.lines().any(|line| line.ends_with(" true")))
+}
+
 /// Why a checkout with conflicts not resolved yet is refused: what is left
 /// to finish, by the operation git is in the middle of.
 fn unresolved(root: &Path) -> String {
@@ -308,17 +327,34 @@ fn unresolved(root: &Path) -> String {
     }
 }
 
-/// Reads the checkout `cwd` is in. Refuses a repository with no commits, with
-/// submodules or with Git LFS: a remote session could not rebuild them. Also
-/// refuses a checkout with conflicts not resolved yet (the state git keeps
-/// of them does not travel) and one with an untracked repository inside it
-/// (packed, it would be an empty folder).
+/// Reads the checkout `cwd` is in. Refuses a repository with no commits, a
+/// shallow or partial clone, and one with submodules or with Git LFS: a
+/// remote session could not rebuild them. Also refuses a checkout with
+/// conflicts not resolved yet (the state git keeps of them does not travel)
+/// and one with an untracked repository inside it (packed, it would be an
+/// empty folder).
 pub fn capture(cwd: &Path) -> Result<Checkout, String> {
     let root =
         git_text(cwd, &["rev-parse", "--show-toplevel"]).ok_or("not inside a git repository")?;
     let root = PathBuf::from(root);
     let head = git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"])
         .ok_or("this repository has no commits yet")?;
+    // Before anything that reads objects: in a partial clone, reading one it
+    // lacks fetches it.
+    if git_text(&root, &["rev-parse", "--is-shallow-repository"]).as_deref() == Some("true") {
+        return Err(
+            "this checkout is a shallow clone, which visdom cannot carry to a remote \
+             session; run `git fetch --unshallow` first"
+                .into(),
+        );
+    }
+    if is_partial(&root) {
+        return Err(
+            "this checkout is a partial clone, which visdom cannot carry to a remote \
+             session; clone the repository again without `--filter`"
+                .into(),
+        );
+    }
     let (tracked, gitlink) = index(&root)?;
     if gitlink || root.join(".gitmodules").exists() {
         return Err(
@@ -582,6 +618,61 @@ pub(super) mod tests {
             capture(dir.path()).unwrap_err(),
             "this repository uses submodules, which visdom cannot carry to a remote session"
         );
+    }
+
+    /// A repository with three versions of `a.txt`, cloned with `flags`
+    /// over `file://` (as over the network: a plain path ignores
+    /// `--depth` and `--filter`).
+    fn cloned(flags: &[&str]) -> (tempfile::TempDir, tempfile::TempDir) {
+        let src = repo();
+        for v in ["v1\n", "v2\n"] {
+            fs::write(src.path().join("a.txt"), v).unwrap();
+            run(src.path(), &["commit", "-q", "-am", v.trim()]);
+        }
+        run(src.path(), &["config", "uploadpack.allowFilter", "true"]);
+        let url = format!("file://{}", src.path().display());
+        let clone = tempfile::tempdir().unwrap();
+        let mut args = vec!["clone", "-q"];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&[&url, "."]);
+        run(clone.path(), &args);
+        (src, clone)
+    }
+
+    const SHALLOW_REFUSAL: &str = "this checkout is a shallow clone, which visdom cannot carry \
+        to a remote session; run `git fetch --unshallow` first";
+    const PARTIAL_REFUSAL: &str = "this checkout is a partial clone, which visdom cannot carry \
+        to a remote session; clone the repository again without `--filter`";
+
+    #[test]
+    fn refuses_a_shallow_clone() {
+        // Its bundle is made and verifies, but a clone of it fails: the
+        // oldest commit's parents are not there.
+        let (_src, clone) = cloned(&["--depth", "1"]);
+        assert_eq!(capture(clone.path()).unwrap_err(), SHALLOW_REFUSAL);
+    }
+
+    #[test]
+    fn refuses_a_partial_clone() {
+        // Its bundle would fetch every missing object from the remote first,
+        // and fails without it.
+        let (_src, clone) = cloned(&["--filter=blob:none"]);
+        assert_eq!(capture(clone.path()).unwrap_err(), PARTIAL_REFUSAL);
+        // Older git marks a partial clone with `extensions.partialClone`.
+        let dir = repo();
+        run(dir.path(), &["config", "core.repositoryFormatVersion", "1"]);
+        run(dir.path(), &["config", "extensions.partialClone", "origin"]);
+        assert_eq!(capture(dir.path()).unwrap_err(), PARTIAL_REFUSAL);
+    }
+
+    #[test]
+    fn a_full_clone_is_read() {
+        let (_src, clone) = cloned(&[]);
+        let c = capture(clone.path()).unwrap();
+        assert_eq!(c.upstream.as_deref(), Some("origin/main"));
+        // A promisor setting turned off is not a partial clone.
+        run(clone.path(), &["config", "remote.origin.promisor", "false"]);
+        assert!(capture(clone.path()).is_ok());
     }
 
     /// A repository whose `main` and branch `other` both changed `a.txt`.
