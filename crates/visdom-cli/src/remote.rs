@@ -1,6 +1,7 @@
-//! `visdom remote ps` and `visdom remote stop`: the developer's remote
-//! sessions (interactive Orchestrator chats, each running Claude Code in a
-//! pod), listed, and one of them stopped.
+//! `visdom remote ps`, `visdom remote stop` and `visdom remote attach`: the
+//! developer's remote sessions (interactive Orchestrator chats, each running
+//! Claude Code in a pod), listed, one of them stopped, and this terminal
+//! attached to one (the relay itself is [`crate::terminal`]).
 //!
 //! A session is named by a unique prefix of an active session's id, as
 //! `visdom remote ps` shows it, or by its full id. A full id is not looked
@@ -250,7 +251,7 @@ pub async fn stop_target(
             )),
             Some(s) if s.status != "Active" => Err(format!(
                 "remote session {wanted} is not active ({}): there is nothing to stop",
-                s.status
+                shown(&s.status)
             )),
             Some(s) => Ok((wanted.to_string(), s.title)),
         };
@@ -392,6 +393,132 @@ pub fn stop(
     }
     runtime.block_on(orchestrator.complete_chat(&id))?;
     Ok(Stopped::Completed(id))
+}
+
+/// `visdom remote attach` (and `--attach`) needs a terminal on standard
+/// input and on standard output (raw mode, and what the session shows, are
+/// for a terminal, not a file); without both it is a usage error, decided
+/// before anything is sent.
+pub fn needs_terminal(terminal: bool) -> Result<(), RemoteError> {
+    if terminal {
+        Ok(())
+    } else {
+        Err(RemoteError::Usage(
+            "attaching needs a terminal on standard input and output, and one of them is not: \
+             run it in a terminal, without redirecting its input or output"
+                .to_string(),
+        ))
+    }
+}
+
+/// What to tell the developer about how attaching to session `id` ended.
+/// `status` is the session's status, looked up when the Orchestrator closed
+/// the connection (`Ok(None)` when it was not, or the Orchestrator has no
+/// such session; `Err` why the lookup failed). A close by the other side is
+/// a failure unless the session ended.
+#[cfg(unix)]
+pub fn ended(
+    id: &str,
+    how: &crate::terminal::Ended,
+    status: Result<Option<&str>, &str>,
+) -> Result<String, RemoteError> {
+    use crate::terminal::Ended;
+    // The id may come from the server (`visdom push --attach`).
+    let id = shown(id);
+    match how {
+        Ended::Detached => Ok(format!(
+            "Detached; remote session {id} keeps running in its pod. Back with: visdom remote \
+             attach {id}"
+        )),
+        Ended::TakenOver => Ok(format!(
+            "Detached: another terminal attached to remote session {id}."
+        )),
+        Ended::LocalOutput(why) => Err(RemoteError::Failed(format!(
+            "the remote session's output could not be written here ({why}); remote session {id} \
+             keeps running in its pod: attach again with `visdom remote attach {id}`"
+        ))),
+        Ended::Closed(_) if status.is_ok_and(|s| s.is_some_and(|s| s != "Active")) => Ok(format!(
+            "Remote session {id} ended ({}).",
+            shown(status.ok().flatten().unwrap_or_default())
+        )),
+        Ended::Closed(why) => {
+            let unknown = match status {
+                Err(lookup) => format!(" (its status could not be looked up: {lookup})"),
+                Ok(_) => String::new(),
+            };
+            Err(RemoteError::Failed(format!(
+                "{why}; remote session {id} may still be running: attach again with `visdom \
+                 remote attach {id}`{unknown}"
+            )))
+        }
+    }
+}
+
+/// What is said as attaching to session `id` begins.
+pub fn connecting(id: &str) -> String {
+    let id = shown(id);
+    format!(
+        "Connecting to remote session {id} (its pod is started first if it is not running)… \
+         Ctrl-\\ detaches."
+    )
+}
+
+/// Attaches this terminal to remote session `id` until the developer
+/// detaches or the session or its connection ends, then says on stderr how
+/// it ended. The way in for `visdom push --attach` and `visdom remote start
+/// --attach` once they have a session: call [`needs_terminal`] before
+/// anything is sent, and this outside `runtime`'s `block_on` (it blocks).
+#[cfg(unix)]
+pub fn attach_session(
+    runtime: &tokio::runtime::Runtime,
+    orchestrator: &Orchestrator,
+    id: &str,
+) -> Result<(), RemoteError> {
+    eprintln!("{}", connecting(id));
+    let how = crate::terminal::attach(orchestrator.base(), orchestrator.token(), id)?;
+    // The token the attach began with may have expired while it lasted:
+    // the status is asked with the login read again.
+    let status = match how {
+        crate::terminal::Ended::Closed(_) => runtime.block_on(async {
+            let again = orchestrator.logged_in_again().await?;
+            again.chat_session(id).await.map(|s| s.map(|s| s.status))
+        }),
+        _ => Ok(None),
+    };
+    let status = match &status {
+        Ok(status) => Ok(status.as_deref()),
+        Err(why) => Err(why.as_str()),
+    };
+    eprintln!("{}", ended(id, &how, status)?);
+    Ok(())
+}
+
+/// Remote sessions are not supported here yet.
+#[cfg(not(unix))]
+pub fn attach_session(
+    _runtime: &tokio::runtime::Runtime,
+    _orchestrator: &Orchestrator,
+    _id: &str,
+) -> Result<(), RemoteError> {
+    Err(RemoteError::Failed(
+        "attaching to a remote session is not supported on Windows yet: use macOS or Linux"
+            .to_string(),
+    ))
+}
+
+/// `visdom remote attach [<wanted>]`: `wanted` as [`session_id`] takes it
+/// (empty: the only active session). `terminal`: whether standard input and
+/// output are terminals.
+pub fn attach(
+    env: &Environment,
+    runtime: &tokio::runtime::Runtime,
+    wanted: &str,
+    terminal: bool,
+) -> Result<(), RemoteError> {
+    needs_terminal(terminal)?;
+    let orchestrator = orchestrator::connect(env, runtime)?;
+    let id = runtime.block_on(session_id(&orchestrator, wanted))?;
+    attach_session(runtime, &orchestrator, &id)
 }
 
 #[cfg(test)]
@@ -536,6 +663,149 @@ mod tests {
         let err = orchestrator.list_interactive().await.unwrap_err();
         assert_eq!(err.lines().count(), 1, "{err}");
         assert!(err.contains("http://127.0.0.1:1"), "{err}");
+    }
+
+    #[test]
+    fn attaching_without_a_terminal_is_a_usage_error() {
+        let err = needs_terminal(false).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.message().contains("needs a terminal"), "{err:?}");
+        assert_eq!(needs_terminal(true), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn how_an_attach_ended_is_said() {
+        use crate::terminal::Ended;
+        let detached = ended(FULL_ID, &Ended::Detached, Ok(None)).unwrap();
+        assert!(
+            detached.contains("keeps running")
+                && detached.ends_with(&format!("visdom remote attach {FULL_ID}")),
+            "{detached}"
+        );
+        assert_eq!(
+            ended(FULL_ID, &Ended::TakenOver, Ok(None)).unwrap(),
+            format!("Detached: another terminal attached to remote session {FULL_ID}.")
+        );
+        let closed = Ended::Closed("the Orchestrator closed the connection".into());
+        assert_eq!(
+            ended(FULL_ID, &closed, Ok(Some("Completed"))).unwrap(),
+            format!("Remote session {FULL_ID} ended (Completed).")
+        );
+        for status in [Some("Active"), None] {
+            let err = ended(FULL_ID, &closed, Ok(status)).unwrap_err();
+            assert_eq!(err.exit_code(), 1);
+            assert!(
+                err.message()
+                    .starts_with("the Orchestrator closed the connection; remote session")
+                    && err.message().contains("attach again"),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// Whether `text` has no control character that could steer a terminal.
+    fn plain(text: &str) -> bool {
+        !text.chars().any(char::is_control)
+    }
+
+    #[test]
+    fn the_id_attaching_begins_with_is_escaped() {
+        assert!(
+            connecting(FULL_ID).starts_with(&format!("Connecting to remote session {FULL_ID} ("))
+        );
+        let said = connecting("x\x1b[2J\r\nfake");
+        assert!(
+            plain(&said) && said.contains(r"\u{1b}[2J\r\nfake"),
+            "{said:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_server_named_is_escaped_when_an_attach_ends() {
+        use crate::terminal::Ended;
+        let said = |id: &str, how: &Ended, status: Result<Option<&str>, &str>| match ended(
+            id, how, status,
+        ) {
+            Ok(text) => text,
+            Err(e) => e.message().to_string(),
+        };
+        let closed = Ended::Closed("the Orchestrator closed the connection".into());
+        let status = "Completed\x1b[31m\r\nRemote session done";
+        let text = said(FULL_ID, &closed, Ok(Some(status)));
+        assert!(plain(&text) && text.contains(r"\u{1b}[31m"), "{text:?}");
+        // An id from the server (`visdom push --attach`), however it ended.
+        let id = "x\x1b[2J\r\nfake";
+        for (how, status) in [
+            (Ended::Detached, Ok(None)),
+            (Ended::TakenOver, Ok(None)),
+            (Ended::LocalOutput("Broken pipe".into()), Ok(None)),
+            (closed.clone(), Ok(Some("Completed"))),
+            (closed.clone(), Ok(None)),
+            (closed, Err("lookup failed")),
+        ] {
+            let text = said(id, &how, status);
+            assert!(plain(&text), "{how:?}: {text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_status_of_a_session_not_to_stop_is_escaped() {
+        let look = format!("GET /api/v1/chat_sessions/{FULL_ID}");
+        let server = MockServer::start(&[(
+            &look,
+            200,
+            r#"{"status":"Completed\u001b[2J\r\nok","title":"t"}"#,
+        )]);
+        let orchestrator = Orchestrator::new(&server.url, "t");
+        let err = stop_target(&orchestrator, FULL_ID).await.unwrap_err();
+        assert!(plain(&err), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_status_that_could_not_be_looked_up_is_said_with_why() {
+        use crate::terminal::Ended;
+        let closed = Ended::Closed("the Orchestrator closed the connection".into());
+        let why = "looking up the remote session: the Orchestrator answered 401";
+        let err = ended(FULL_ID, &closed, Err(why)).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(
+            err.message()
+                .starts_with("the Orchestrator closed the connection; remote session")
+                && err.message().contains("may still be running")
+                && err
+                    .message()
+                    .ends_with(&format!("(its status could not be looked up: {why})"))
+                && err.message().contains("attach again"),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_that_could_not_be_written_is_a_failure_of_its_own() {
+        use crate::terminal::Ended;
+        let how = Ended::LocalOutput("Broken pipe (os error 32)".into());
+        let err = ended(FULL_ID, &how, Ok(None)).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(
+            err.message().starts_with(
+                "the remote session's output could not be written here (Broken pipe (os error \
+                 32)); remote session"
+            ) && err.message().contains("keeps running"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn attaching_needs_standard_input_and_output_on_a_terminal() {
+        let err = needs_terminal(false).unwrap_err();
+        assert!(
+            err.message().contains("standard input and output"),
+            "{err:?}"
+        );
     }
 
     #[test]

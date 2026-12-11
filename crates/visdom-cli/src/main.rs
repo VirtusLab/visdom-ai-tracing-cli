@@ -1456,6 +1456,13 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
                 1
             }
         }),
+        RemoteCommand::Attach { id } => remote::attach(
+            &env,
+            runtime,
+            id.as_deref().unwrap_or_default(),
+            stdin_is_tty() && std::io::stdout().is_terminal(),
+        )
+        .map(|()| 0),
     };
     match done {
         Ok(code) => exit(code),
