@@ -244,11 +244,23 @@ impl Read for Tls {
                     return Err(e);
                 }
             }
-            // At the end of the stream the reader above says how it ended.
-            self.conn.read_tls(&mut self.tcp)?;
+            let got = self.conn.read_tls(&mut self.tcp)?;
             self.conn
                 .process_new_packets()
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            if got == 0 {
+                // The end of the stream, and nothing more to wait for: what
+                // was decrypted before it, then the end itself, clean after
+                // a close_notify and cut short without one. Never a
+                // `WouldBlock`, which would have the caller wait for good.
+                return match self.conn.reader().read(buf) {
+                    Err(e) if would_block(&e) => Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "the connection closed without a TLS close_notify",
+                    )),
+                    done => done,
+                };
+            }
         }
     }
 }
@@ -2181,6 +2193,68 @@ mod tests {
             ),
             Ok(_) => panic!("the handshake should fail"),
         }
+    }
+
+    #[test]
+    fn a_tls_connection_dropped_without_close_notify_ends_the_relay() {
+        // The server's TCP goes away mid-relay, with no TLS close_notify.
+        let base = tls_server(|stream| {
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let _ = ws.read();
+            drop(ws);
+        });
+        let connection = open(&base, "tok", ID, HANDSHAKE_TIMEOUT, Some(test_tls())).unwrap();
+        let (_keys, input) = keys();
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(relay(connection, input, &mut Sink::default(), &mut || {
+                Some((40, 120))
+            }));
+        });
+        match ended.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ended::Closed(why)) => assert!(why.starts_with("the connection broke"), "{why}"),
+            other => panic!("the relay should end on the dropped connection: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refusal_over_tls_without_a_length_ends_where_the_connection_drops() {
+        // No Content-Length: the body is what comes until the connection
+        // ends, here without a TLS close_notify.
+        let base = tls_server(|mut stream| {
+            let mut request = Vec::new();
+            let mut b = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut b).unwrap_or(0) == 1 {
+                request.push(b[0]);
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 409 Conflict\r\nContent-Type: application/problem+json\r\n\r\n",
+            );
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = stream.write_all(br#"{"status":"Failed"}"#);
+            let _ = stream.flush();
+            drop(stream);
+        });
+        let (tx, refused) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(open(&base, "tok", ID, HANDSHAKE_TIMEOUT, Some(test_tls())).err());
+        });
+        let err = refused
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the refusal was never read to its end");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            err,
+            Some(format!(
+                "remote session {ID} is not running (Failed): there is nothing to attach to"
+            ))
+        );
     }
 
     #[test]
