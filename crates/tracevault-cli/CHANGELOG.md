@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.16](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.15...v0.29.16) - 2026-12-09
+
+### Added
+
+- *(check)* send the pushed ranges with the policy check (VIS-1500)
+
+### Fixed
+
+- *(check)* send no partial changed_paths when a pushed range cannot be diffed (VIS-1500)
+
+### Other
+
+- *(check)* cover the path union of a multi-ref push (VIS-1500)
+
 ## [0.29.15](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.14...v0.29.15) - 2026-12-09
 
 ### Added
