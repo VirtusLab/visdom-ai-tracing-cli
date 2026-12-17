@@ -29,6 +29,10 @@ pub struct TokenOutput {
     pub tracing_url: Option<String>,
     /// `"session"` (a Keycloak access token) or `"api_key"`.
     pub kind: &'static str,
+    /// The email of the logged-in user, as `login` saved it; `None` (JSON
+    /// `null`) when the CLI does not know it: for an API key, and for a login
+    /// saved before its email could be read.
+    pub email: Option<String>,
 }
 
 impl TokenOutput {
@@ -51,6 +55,7 @@ impl fmt::Debug for TokenOutput {
             .field("server_url", &self.server_url)
             .field("tracing_url", &self.tracing_url)
             .field("kind", &self.kind)
+            .field("email", &self.email)
             .finish()
     }
 }
@@ -69,6 +74,7 @@ pub async fn token(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, String>
         server_url: tracing_url,
         credential,
         control_plane_url,
+        email,
     } = resolve_login_quiet(&project_root).map_err(|e| e.to_string())?;
     let Some(credential) = credential else {
         return Err(format!(
@@ -100,12 +106,20 @@ pub async fn token(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, String>
         .await
         .map_err(|e| e.to_string())?
         .expect("a client built with a credential has a token");
+    // A refresh takes over the session it finds in the credentials file,
+    // which by then can be another login than the one read above: the email
+    // is the one saved with the session the token is of.
+    let email = match issued.adopted_login_email {
+        Some(adopted) => Some(adopted).filter(|email| !email.is_empty()),
+        None => email,
+    };
     Ok(TokenOutput {
         token: issued.token,
         expires_at: issued.expires_at,
         server_url,
         tracing_url,
         kind,
+        email,
     })
 }
 
@@ -183,6 +197,7 @@ mod tests {
             server_url: "https://example.com".into(),
             tracing_url: Some("https://example.com".into()),
             kind,
+            email: (kind == "session").then(|| "a@b.com".into()),
         }
     }
 
@@ -303,6 +318,90 @@ mod tests {
         assert_eq!(out.kind, "api_key");
         assert_eq!(out.server_url, "https://ci.example.com");
         assert_eq!(out.tracing_url.as_deref(), Some("https://ci.example.com"));
+    }
+
+    /// The session is the saved login's, and so is the email beside it.
+    #[tokio::test]
+    async fn a_session_names_the_logged_in_user() {
+        let m = machine().await;
+        m.write_session("http://127.0.0.1:9", NEVER);
+
+        let out = token(m.cwd.path(), 60).await.unwrap();
+        assert_eq!(out.email.as_deref(), Some("a@b.com"));
+    }
+
+    /// ... also for a login given a Control Plane.
+    #[tokio::test]
+    async fn a_control_plane_session_names_the_logged_in_user() {
+        let m = machine().await;
+        m.write_credentials(&session_file(
+            r#""control_plane_url":"https://cp.example.com","#,
+            "http://127.0.0.1:9",
+            NEVER,
+        ));
+
+        let out = token(m.cwd.path(), 60).await.unwrap();
+        assert_eq!(out.email.as_deref(), Some("a@b.com"));
+    }
+
+    /// ... and after a refresh, which replaces the tokens and nothing else.
+    #[tokio::test]
+    async fn a_refreshed_session_still_names_the_logged_in_user() {
+        let m = machine().await;
+        let (issuer, _rx) = idp(
+            "200 OK",
+            r#"{"access_token":"fresh-at","refresh_token":"fresh-rt","expires_in":300}"#,
+        );
+        m.write_session(&issuer, 1);
+
+        let out = token(m.cwd.path(), 60).await.unwrap();
+        assert_eq!(out.token, "fresh-at");
+        assert_eq!(out.email.as_deref(), Some("a@b.com"));
+    }
+
+    /// `login` saves the credential even when it could not read the email;
+    /// an empty string in the answer would look like an answer.
+    #[tokio::test]
+    async fn a_login_saved_without_an_email_has_a_null_email() {
+        let m = machine().await;
+        for email in [r#""email":"","#, ""] {
+            m.write_credentials(&format!(
+                r#"{{"server_url":"https://example.com",{email}"auth":{{"issuer":"http://127.0.0.1:9","client_id":"visdom-cli","refresh_token":"secret-rt","access_token":"secret-at","access_expires_at":{NEVER}}}}}"#
+            ));
+
+            let out = token(m.cwd.path(), 60).await.unwrap();
+            assert_eq!(out.kind, "session");
+            assert_eq!(out.email, None, "file with {email:?}");
+            let value: serde_json::Value = serde_json::from_str(&out.render(true)).unwrap();
+            assert!(value["email"].is_null(), "present and null: {value}");
+        }
+    }
+
+    /// A key in the file says nothing about who uses it, whatever email an
+    /// earlier login left beside it.
+    #[tokio::test]
+    async fn an_api_key_from_the_file_has_a_null_email() {
+        let m = machine().await;
+        m.write_credentials(
+            r#"{"server_url":"https://example.com","token":"tvk_abc","email":"a@b.com"}"#,
+        );
+
+        let out = token(m.cwd.path(), 60).await.unwrap();
+        assert_eq!(out.kind, "api_key");
+        assert_eq!(out.email, None);
+    }
+
+    /// A key from the environment is not the saved login's: its user is not
+    /// the one in the file.
+    #[tokio::test]
+    async fn an_env_api_key_does_not_borrow_the_saved_logins_email() {
+        let mut m = machine().await;
+        m.write_session("http://127.0.0.1:9", NEVER);
+        m.env.set("TRACEVAULT_API_KEY", "tvk_env");
+
+        let out = token(m.cwd.path(), 60).await.unwrap();
+        assert_eq!(out.kind, "api_key");
+        assert_eq!(out.email, None);
     }
 
     /// No IdP call: the issuer is unreachable, so one would fail the test.
@@ -434,15 +533,17 @@ mod tests {
                 "server_url": "https://example.com",
                 "tracing_url": "https://example.com",
                 "kind": "session",
+                "email": "a@b.com",
             })
         );
         assert!(!rendered.contains('\n'), "one line: {rendered}");
     }
 
-    /// `expires_at` is present and null, not missing: a consumer reading the
-    /// field gets "does not expire" rather than a key error.
+    /// `expires_at` and `email` are present and null, not missing: a consumer
+    /// reading the field gets "does not expire" or "not known" rather than a
+    /// key error.
     #[test]
-    fn render_json_of_an_api_key_has_a_null_expiry() {
+    fn render_json_of_an_api_key_has_a_null_expiry_and_email() {
         let rendered = output("tvk_abc", None, "api_key").render(true);
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(
@@ -453,6 +554,7 @@ mod tests {
                 "server_url": "https://example.com",
                 "tracing_url": "https://example.com",
                 "kind": "api_key",
+                "email": null,
             })
         );
     }

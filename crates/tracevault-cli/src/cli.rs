@@ -243,7 +243,7 @@ pub enum AuthCmd {
     /// as is and does not expire.
     Token {
         /// Print a JSON object (token, expires_at, server_url, tracing_url,
-        /// kind) instead of the bare token.
+        /// kind, email) instead of the bare token.
         #[arg(long)]
         json: bool,
         /// Refresh the token first when it is valid for less than this many
