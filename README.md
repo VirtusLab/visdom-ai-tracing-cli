@@ -882,7 +882,7 @@ second time:
 ```sh
 curl -H "Authorization: Bearer $(visdom auth token)" "$SERVER/api/v1/…"
 visdom auth token --json
-# {"token":"…","expires_at":1796140000,"server_url":"https://…","tracing_url":"https://…","kind":"session"}
+# {"token":"…","expires_at":1796140000,"server_url":"https://…","tracing_url":"https://…","kind":"session","email":"you@example.com"}
 ```
 
 It prints the token the CLI itself would use in the current directory — the same sources in the
@@ -896,9 +896,10 @@ the reason on stderr and exits 1 with stdout empty.
 | `expires_at` | Unix seconds at which the token stops working; `null` when it does not expire |
 | `server_url` | The address the login was given: the Control Plane, or the tracing server for a login made with its address (and for an API key). `GET <server_url>/api/v1/auth/public-config` answers without a token, from either, with where the suite is. |
 | `tracing_url` | The AI Tracing server; `null` when the installation has none. Equal to `server_url` for a login made with the tracing server's address. |
+| `kind` | `session` (a short-lived access token from `visdom login`) or `api_key` (a `tvk_` key, handed out as is) |
+| `email` | The email of the logged-in user, as `visdom login` saved it; `null` when the CLI does not know it: for an API key, and for a login saved before its email could be read. For display and for records: what the token may do is the server's to say. |
 
 Send the token to this installation's services and nowhere else.
-| `kind` | `session` (a short-lived access token from `visdom login`) or `api_key` (a `tvk_` key, handed out as is) |
 
 A session token lives for minutes. Do not store it: run the command again shortly before
 `expires_at`, and the CLI refreshes the login when needed. `--min-ttl <seconds>` (default 60)
