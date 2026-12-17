@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.17](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.16...v0.29.17) - 2026-12-17
+
+### Added
+
+- *(auth)* auth token --json says who is logged in (VIS-1594)
+
+### Fixed
+
+- *(auth)* report the email of the session the token is of (VIS-1594)
+
 ## [0.29.16](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.15...v0.29.16) - 2026-12-09
 
 ### Added
