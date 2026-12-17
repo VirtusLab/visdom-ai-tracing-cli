@@ -106,6 +106,13 @@ pub async fn token(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, String>
         .await
         .map_err(|e| e.to_string())?
         .expect("a client built with a credential has a token");
+    // A refresh takes over the session it finds in the credentials file,
+    // which by then can be another login than the one read above: the email
+    // is the one saved with the session the token is of.
+    let email = match issued.adopted_login_email {
+        Some(adopted) => Some(adopted).filter(|email| !email.is_empty()),
+        None => email,
+    };
     Ok(TokenOutput {
         token: issued.token,
         expires_at: issued.expires_at,
