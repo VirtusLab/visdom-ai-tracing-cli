@@ -30,6 +30,9 @@ pub struct UserConfig {
     /// Control Plane's address, when the server does not publish it.
     #[serde(default)]
     pub control_plane_url: Option<String>,
+    /// Visdom Orchestrator's address, when the server does not publish it.
+    #[serde(default)]
+    pub orchestrator_url: Option<String>,
     /// Per-agent executable overrides.
     #[serde(default)]
     pub agents: AgentCommands,
