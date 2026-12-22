@@ -428,7 +428,7 @@ fn reset(user: bool, session_id: Option<&str>) -> Result<(), Box<dyn std::error:
     let mut state = session_state::load(&id);
     state.active_project = None;
     session_state::save(&id, &state)?;
-    println!("cleared project binding for session {id}");
+    println!("cleared the session's project binding");
     Ok(())
 }
 
