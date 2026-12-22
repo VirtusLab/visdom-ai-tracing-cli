@@ -1,8 +1,12 @@
 //! User-level default repo binding: a session-independent binding any Claude
 //! Code session inherits when nothing more specific resolves. Set by
-//! `tracevault repo switch --user` (or a no-session `repo switch`); read by
+//! `tracevault repo switch --user`; read by
 //! `stream`/`repo status` as the lowest-precedence tier. Lets a container bind
 //! its repo *before* Claude launches — no session id required.
+//!
+//! It applies only on a machine marked as given over to Visdom
+//! ([`crate::machine_wide`], VIS-1621): on a developer's machine it would
+//! attribute every unbound session to this repo, whatever directory it ran in.
 
 use std::path::{Path, PathBuf};
 
@@ -45,8 +49,17 @@ fn clear_at(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Load the user-level default binding; `None` if unset or malformed.
+/// The user-level default binding as every attribution path uses it: the
+/// stored one where user-level defaults apply ([`crate::machine_wide`]),
+/// `None` anywhere else (VIS-1621).
 pub fn load() -> Option<RepoBinding> {
+    crate::machine_wide::enabled().then(stored).flatten()
+}
+
+/// The user-level default binding on disk, applied or not; `None` if unset or
+/// malformed. For the commands that manage it and for `status`, which says
+/// when one is stored and unused. Attribution reads [`load`].
+pub fn stored() -> Option<RepoBinding> {
     let path = default_repo_path()?;
     if !path.exists() {
         if let Some(legacy) = legacy_repo_path() {
@@ -144,15 +157,15 @@ mod tests {
         let legacy = tmp.path().join("tracevault/default_repo.toml");
         save_to(&legacy, &binding("old")).unwrap();
         // Read from the legacy file until one is saved.
-        assert_eq!(load(), Some(binding("old")));
+        assert_eq!(stored(), Some(binding("old")));
         save(&binding("new")).unwrap();
-        assert_eq!(load(), Some(binding("new")));
+        assert_eq!(stored(), Some(binding("new")));
         assert!(legacy.exists());
 
         clear().unwrap();
 
         assert!(!legacy.exists());
         assert!(!tmp.path().join("visdom/default_repo.toml").exists());
-        assert_eq!(load(), None);
+        assert_eq!(stored(), None);
     }
 }

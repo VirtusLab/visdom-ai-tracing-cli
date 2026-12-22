@@ -22,9 +22,11 @@ pub enum ProjectCmd {
         /// Exact, case-sensitive name of a registered project.
         name: String,
         /// Write a session-independent user-level default instead of a
-        /// session binding. Implied when no session id is available. Also
-        /// skips the current-codebase containment check (a user default
-        /// isn't tied to any one checkout).
+        /// session binding. It applies only where
+        /// TRACEVAULT_MACHINE_WIDE_DEFAULTS=1 is set (a machine given over to
+        /// Visdom, such as an agent container). Also skips the
+        /// current-codebase containment check (a user default isn't tied to
+        /// any one checkout).
         #[arg(long)]
         user: bool,
         /// Session to target; defaults to the session id the session-start hook exported (in Amp: $AMP_CURRENT_THREAD_ID).
@@ -54,6 +56,16 @@ pub enum ProjectCmd {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Clear the current session's project binding, or (with --user) the user-level default.
+    #[command(alias = "clear")]
+    Reset {
+        /// Clear the user-level default instead of the session binding.
+        #[arg(long)]
+        user: bool,
+        /// Session to target; defaults to the session id the session-start hook exported (in Amp: $AMP_CURRENT_THREAD_ID).
+        #[arg(long)]
+        session_id: Option<String>,
+    },
 }
 
 pub async fn run(
@@ -82,6 +94,7 @@ pub async fn run(
             session_id,
             project,
         } => status(session_id.as_deref(), project.as_deref(), project_root, cwd).await,
+        ProjectCmd::Reset { user, session_id } => reset(user, session_id.as_deref()),
     }
 }
 
@@ -229,13 +242,13 @@ enum SwitchDest {
     UserDefault,
 }
 
-fn switch_destination(user: bool, session_id: Option<String>) -> SwitchDest {
-    if user {
-        return SwitchDest::UserDefault;
-    }
-    match session_id {
-        Some(id) => SwitchDest::Session(id),
-        None => SwitchDest::UserDefault,
+fn switch_destination(user: bool, session_id: Option<String>) -> Result<SwitchDest, String> {
+    match (user, session_id) {
+        (true, _) => Ok(SwitchDest::UserDefault),
+        (false, Some(id)) => Ok(SwitchDest::Session(id)),
+        (false, None) => Err(crate::machine_wide::no_session_error(
+            "project switch <name>",
+        )),
     }
 }
 
@@ -374,9 +387,9 @@ async fn switch(
     project_root: &Path,
     cwd: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let client = resolve_client(project_root)?;
     let session = crate::commands::repo::resolve_session_id(session_id).ok();
-    let dest = switch_destination(user, session);
+    let dest = switch_destination(user, session)?;
+    let client = resolve_client(project_root)?;
     let explicit = project_attribution == "explicit";
     let check = codebase_check_for(&dest, explicit);
     let (binding, codebase_note) = resolve_switch_project(name, &client, check, cwd).await?;
@@ -395,7 +408,50 @@ async fn switch(
     for line in switch_report(&dest, &binding, codebase_note.as_deref()) {
         println!("{line}");
     }
+    if matches!(dest, SwitchDest::UserDefault) && !crate::machine_wide::enabled() {
+        println!(
+            "{}",
+            crate::machine_wide::unused_default_note(
+                &format!("project {}", binding.project_name),
+                "project reset --user"
+            )
+        );
+    }
     Ok(())
+}
+
+/// `project reset`: drop the session's project binding, or with `--user` the
+/// user-level default (the stored file, and the one an earlier release left).
+fn reset(user: bool, session_id: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    if user {
+        crate::user_project_default::clear()?;
+        println!("cleared user-level default project binding");
+        return Ok(());
+    }
+    let id = crate::commands::repo::resolve_session_id(session_id)?;
+    let mut state = session_state::load(&id);
+    state.active_project = None;
+    session_state::save(&id, &state)?;
+    println!("cleared project binding for session {id}");
+    Ok(())
+}
+
+/// The note for a user-level default project that is stored and not applied
+/// here (VIS-1621); `None` where it applies or none is stored.
+pub(crate) fn unused_user_default_note() -> Option<String> {
+    if crate::machine_wide::enabled() {
+        return None;
+    }
+    let stored = crate::user_project_default::stored()?;
+    let name = if stored.project_name.is_empty() {
+        stored.project_id
+    } else {
+        stored.project_name
+    };
+    Some(crate::machine_wide::unused_default_note(
+        &format!("project {name}"),
+        "project reset --user",
+    ))
 }
 
 /// The project `project status` treats as effective: exactly the capture-time
@@ -704,6 +760,7 @@ async fn status_report(
     );
     report.warnings.extend(invalid_id_warning);
     let effective = enrich_project_name(effective, items.as_deref());
+    report.warnings.extend(unused_user_default_note());
 
     if let Some(notice) = config
         .as_ref()
@@ -786,11 +843,11 @@ mod tests {
     fn switch_destination_user_flag_forces_user_default() {
         assert!(matches!(
             switch_destination(true, Some("sess-1".to_string())),
-            SwitchDest::UserDefault
+            Ok(SwitchDest::UserDefault)
         ));
         assert!(matches!(
             switch_destination(true, None),
-            SwitchDest::UserDefault
+            Ok(SwitchDest::UserDefault)
         ));
     }
 
@@ -798,16 +855,18 @@ mod tests {
     fn switch_destination_session_when_present_and_no_user_flag() {
         assert!(matches!(
             switch_destination(false, Some("sess-1".to_string())),
-            SwitchDest::Session(id) if id == "sess-1"
+            Ok(SwitchDest::Session(id)) if id == "sess-1"
         ));
     }
 
+    /// No session and no `--user`: nothing to bind. It used to fall back to
+    /// the user-level default without saying so (VIS-1621).
     #[test]
-    fn switch_destination_user_default_when_no_session() {
-        assert!(matches!(
-            switch_destination(false, None),
-            SwitchDest::UserDefault
-        ));
+    fn switch_destination_refuses_no_session_without_user_flag() {
+        let err = switch_destination(false, None).unwrap_err();
+        assert!(err.contains("project switch"), "{err}");
+        assert!(err.contains("--user"), "{err}");
+        assert!(err.contains("Nothing was changed"), "{err}");
     }
 
     #[test]
@@ -1715,7 +1774,7 @@ mod tests {
     /// mutates the same var, so both hold `test_helpers::lock_env_mutation()`
     /// for their duration.
     #[tokio::test]
-    async fn switch_without_session_or_user_flag_skips_codebase_check() {
+    async fn switch_without_session_needs_the_user_flag_which_skips_the_codebase_check() {
         let _env_lock = crate::test_helpers::lock_env_mutation().await;
         let tmp = tempfile::tempdir().unwrap();
         crate::test_helpers::init_git_repo(tmp.path());
@@ -1762,22 +1821,35 @@ mod tests {
         let mut _guard = crate::test_helpers::EnvVarGuard::new();
         _guard.remove("TRACEVAULT_SESSION_ID");
         _guard.remove("AMP_CURRENT_THREAD_ID");
+        _guard.remove(crate::machine_wide::VAR);
         _guard.set("XDG_CONFIG_HOME", tmp.path());
         _guard.set("TRACEVAULT_SERVER_URL", &base);
         _guard.set("TRACEVAULT_API_KEY", "tok");
 
-        let result = switch("payments", false, None, "derived", tmp.path(), tmp.path()).await;
+        // No session and no `--user`: refused before any request, and
+        // nothing is written (VIS-1621 — it used to set the user-level
+        // default without saying so).
+        let err = switch("payments", false, None, "derived", tmp.path(), tmp.path())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no session to bind"), "{err}");
+        assert_eq!(crate::user_project_default::stored(), None);
+
+        // `--user` asks for the user-level default: no codebase check, saved.
+        let result = switch("payments", true, None, "derived", tmp.path(), tmp.path()).await;
         assert!(
             result.is_ok(),
-            "expected a no-session, non-`--user` switch to skip the codebase check: {result:?}"
+            "expected a `--user` switch to skip the codebase check: {result:?}"
         );
+        let saved = crate::user_project_default::stored();
+        assert_eq!(saved.map(|b| b.project_name), Some("payments".to_string()),);
+        // Stored, and not applied: this machine is not marked (the guard
+        // below `remove`s the marker for the test's duration).
+        assert_eq!(crate::user_project_default::load(), None);
 
-        let saved = crate::user_project_default::load();
-        assert_eq!(
-            saved.map(|b| b.project_name),
-            Some("payments".to_string()),
-            "no-session switch must fall back to the user-level default binding"
-        );
+        crate::commands::project::reset(true, None).unwrap();
+        assert_eq!(crate::user_project_default::stored(), None);
     }
 
     fn items() -> Vec<ProjectListItem> {
@@ -1867,6 +1939,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut _guard = crate::test_helpers::EnvVarGuard::new();
         _guard.set("XDG_CONFIG_HOME", tmp.path());
+        // The user-level default applies on a marked machine only (VIS-1621).
+        _guard.set(crate::machine_wide::VAR, "1");
         _guard.set("HOME", tmp.path());
 
         let u = uuid::Uuid::from_u128;
@@ -2149,6 +2223,8 @@ mod tests {
         _guard.set("TRACEVAULT_SERVER_URL", &base);
         _guard.set("TRACEVAULT_API_KEY", "tok");
         _guard.set("XDG_CONFIG_HOME", tmp.path());
+        // The user-level default applies on a marked machine only (VIS-1621).
+        _guard.set(crate::machine_wide::VAR, "1");
         _guard.set("HOME", tmp.path());
         _guard.set("XDG_STATE_HOME", tmp.path().join("state"));
         _guard.remove("TRACEVAULT_SESSION_ID");

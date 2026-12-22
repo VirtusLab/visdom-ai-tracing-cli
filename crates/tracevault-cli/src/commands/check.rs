@@ -2046,6 +2046,9 @@ mod pushed_repo_tests {
         let f = fixture(true, &["sess-switched", "sess-default"], responses);
         bind_with_repo_switch("sess-switched", OTHER);
         crate::user_default::save(&binding(OTHER, None)).unwrap();
+        // The user-level default applies on a marked machine only (VIS-1621).
+        let mut guard = crate::test_helpers::EnvVarGuard::new();
+        guard.set(crate::machine_wide::VAR, "1");
         assert_eq!(
             crate::user_default::load().map(|b| b.repo_id),
             Some(OTHER.to_string()),
