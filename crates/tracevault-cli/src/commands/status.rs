@@ -1678,18 +1678,14 @@ pub async fn run_status(project_root: &Path, cwd: &Path, session_id: Option<&str
     // A user-level default stored on a machine that does not apply it
     // (VIS-1621): said here, or the binding looks set and nothing records.
     attribution_v.extend(
-        [
-            crate::commands::project::unused_user_default_note(),
-            crate::commands::repo::unused_user_default_note(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|note| {
-            Check::warn(
-                "User default",
-                note.trim_start_matches("note: ").to_string(),
-            )
-        }),
+        crate::machine_wide::unused_default_notes()
+            .into_iter()
+            .map(|note| {
+                Check::warn(
+                    "User default",
+                    note.trim_start_matches("note: ").to_string(),
+                )
+            }),
     );
 
     // The server target is the repo the hook would attribute this worktree's

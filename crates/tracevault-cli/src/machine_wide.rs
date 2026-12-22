@@ -42,6 +42,28 @@ pub fn unused_default_note(what: &str, reset: &str) -> String {
     )
 }
 
+/// A note for each user-level default — project, repo — that is stored and
+/// not applied here; empty where they apply or none is stored. Every `status`
+/// command prints all of them: a stored repo default explains "recording
+/// nothing" in `project status` as much as a stored project default does.
+pub fn unused_default_notes() -> Vec<String> {
+    if enabled() {
+        return Vec::new();
+    }
+    let project = crate::user_project_default::stored().map(|stored| {
+        let name = if stored.project_name.is_empty() {
+            stored.project_id
+        } else {
+            stored.project_name
+        };
+        unused_default_note(&format!("project {name}"), "project reset --user")
+    });
+    let repo = crate::user_default::stored().map(|stored| {
+        unused_default_note(&format!("repo {}", stored.repo_id), "repo reset --user")
+    });
+    project.into_iter().chain(repo).collect()
+}
+
 /// The error of a `switch` that has no session to bind and was not asked for
 /// the user-level default. It used to write that default without saying so,
 /// which is how a developer's machine came to send every session. `command`

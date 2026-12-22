@@ -408,14 +408,10 @@ async fn switch(
     for line in switch_report(&dest, &binding, codebase_note.as_deref()) {
         println!("{line}");
     }
-    if matches!(dest, SwitchDest::UserDefault) && !crate::machine_wide::enabled() {
-        println!(
-            "{}",
-            crate::machine_wide::unused_default_note(
-                &format!("project {}", binding.project_name),
-                "project reset --user"
-            )
-        );
+    if matches!(dest, SwitchDest::UserDefault) {
+        for note in crate::machine_wide::unused_default_notes() {
+            println!("{note}");
+        }
     }
     Ok(())
 }
@@ -434,24 +430,6 @@ fn reset(user: bool, session_id: Option<&str>) -> Result<(), Box<dyn std::error:
     session_state::save(&id, &state)?;
     println!("cleared project binding for session {id}");
     Ok(())
-}
-
-/// The note for a user-level default project that is stored and not applied
-/// here (VIS-1621); `None` where it applies or none is stored.
-pub(crate) fn unused_user_default_note() -> Option<String> {
-    if crate::machine_wide::enabled() {
-        return None;
-    }
-    let stored = crate::user_project_default::stored()?;
-    let name = if stored.project_name.is_empty() {
-        stored.project_id
-    } else {
-        stored.project_name
-    };
-    Some(crate::machine_wide::unused_default_note(
-        &format!("project {name}"),
-        "project reset --user",
-    ))
 }
 
 /// The project `project status` treats as effective: exactly the capture-time
@@ -760,7 +738,9 @@ async fn status_report(
     );
     report.warnings.extend(invalid_id_warning);
     let effective = enrich_project_name(effective, items.as_deref());
-    report.warnings.extend(unused_user_default_note());
+    report
+        .warnings
+        .extend(crate::machine_wide::unused_default_notes());
 
     if let Some(notice) = config
         .as_ref()
@@ -1848,8 +1828,54 @@ mod tests {
         // below `remove`s the marker for the test's duration).
         assert_eq!(crate::user_project_default::load(), None);
 
-        crate::commands::project::reset(true, None).unwrap();
+        reset(true, None).unwrap();
         assert_eq!(crate::user_project_default::stored(), None);
+    }
+
+    /// `project reset` drops the session's project binding and nothing else:
+    /// the repo binding and where the session keeps its dir stay (`repo
+    /// reset` is the one that clears every binding). Without a session it
+    /// fails and writes nothing.
+    #[test]
+    fn reset_clears_the_sessions_project_binding_only() {
+        let _env_lock = crate::test_helpers::lock_env_mutation_sync();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut _guard = crate::test_helpers::EnvVarGuard::new();
+        _guard.set("XDG_STATE_HOME", tmp.path().join("state"));
+        _guard.set("XDG_CONFIG_HOME", tmp.path().join("config"));
+        _guard.set("HOME", tmp.path());
+        _guard.remove("TRACEVAULT_SESSION_ID");
+        _guard.remove("AMP_CURRENT_THREAD_ID");
+
+        let repo = crate::session_state::RepoBinding {
+            repo_id: "22222222-2222-4222-8222-222222222222".into(),
+            git_url: None,
+            remote_id: None,
+            codebase_name: None,
+            updated_at: "t".into(),
+        };
+        let state = SessionState {
+            active: Some(repo.clone()),
+            active_project: Some(ProjectBinding {
+                project_id: "11111111-1111-4111-8111-111111111111".into(),
+                project_name: "payments".into(),
+                updated_at: "t".into(),
+                forced_until: None,
+            }),
+            storage_root: Some("/somewhere".into()),
+            ..Default::default()
+        };
+        session_state::save("sess-reset", &state).unwrap();
+
+        reset(false, Some("sess-reset")).unwrap();
+
+        let after = session_state::load("sess-reset");
+        assert_eq!(after.active_project, None);
+        assert_eq!(after.active, Some(repo));
+        assert_eq!(after.storage_root, state.storage_root);
+
+        let err = reset(false, None).unwrap_err().to_string();
+        assert!(err.contains("no session id"), "{err}");
     }
 
     fn items() -> Vec<ProjectListItem> {

@@ -103,8 +103,18 @@ impl Fixture {
         }
     }
 
+    /// What `dirs::config_dir()` is for this home: macOS has its own and
+    /// ignores `XDG_CONFIG_HOME`.
+    fn config_root(&self) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            self.home.join("Library").join("Application Support")
+        } else {
+            self.home.join(".config")
+        }
+    }
+
     fn user_dir(&self) -> PathBuf {
-        self.home.join(".config").join("visdom")
+        self.config_root().join("visdom")
     }
 
     /// What `project switch --user` leaves behind.
@@ -265,7 +275,7 @@ fn status_says_a_stored_default_is_not_used_and_reset_removes_it() {
     fx.store_default_project();
     fx.store_default_repo();
     // The file an earlier release kept the default in comes back otherwise.
-    let legacy = fx.home.join(".config").join("tracevault");
+    let legacy = fx.config_root().join("tracevault");
     std::fs::create_dir_all(&legacy).unwrap();
     std::fs::copy(
         fx.user_dir().join("user_project.toml"),
@@ -280,10 +290,16 @@ fn status_says_a_stored_default_is_not_used_and_reset_removes_it() {
     assert!(said.contains("stored but not used"), "{said}");
     assert!(said.contains("project reset --user"), "{said}");
 
+    // Either status names both: a stored repo default explains "recording
+    // nothing" as much as a stored project default does.
+    assert!(said.contains(REPO_ID), "{said}");
+    assert!(said.contains("repo reset --user"), "{said}");
+
     let (_, stdout, stderr) = fx.run(&["repo", "status", "--session-id", SESSION_ID], None);
     let said = format!("{stdout}{stderr}");
     assert!(said.contains(REPO_ID), "{said}");
     assert!(said.contains("repo reset --user"), "{said}");
+    assert!(said.contains("project reset --user"), "{said}");
 
     // On a marked machine the default is simply the binding: no note.
     let (_, stdout, stderr) = fx.run(
@@ -294,10 +310,19 @@ fn status_says_a_stored_default_is_not_used_and_reset_removes_it() {
     assert!(said.contains("payments via user default"), "{said}");
     assert!(!said.contains("stored but not used"), "{said}");
 
-    let (ok, _, stderr) = fx.run(&["project", "reset", "--user"], None);
+    // `clear` is `reset` under the name the remedy is usually asked for.
+    let (ok, _, stderr) = fx.run(&["project", "clear", "--user"], None);
     assert!(ok, "{stderr}");
     assert!(!fx.user_dir().join("user_project.toml").exists());
     assert!(!legacy.join("user_project.toml").exists());
+    // The project default is gone; the repo default is still reported.
+    let (_, stdout, stderr) = fx.run(&["project", "status", "--session-id", SESSION_ID], None);
+    let said = format!("{stdout}{stderr}");
+    assert!(!said.contains("project payments"), "{said}");
+    assert!(said.contains("repo reset --user"), "{said}");
+
+    let (ok, _, stderr) = fx.run(&["repo", "reset", "--user"], None);
+    assert!(ok, "{stderr}");
     let (_, stdout, stderr) = fx.run(&["project", "status", "--session-id", SESSION_ID], None);
     assert!(
         !format!("{stdout}{stderr}").contains("stored but not used"),

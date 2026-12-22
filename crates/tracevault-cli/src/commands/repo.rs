@@ -368,7 +368,7 @@ async fn switch(
                 "set user-level default repo {}; applies to new sessions without their own binding (the current session, if any, is unchanged — omit --user to bind this session)",
                 binding.repo_id
             );
-            if let Some(note) = unused_user_default_note() {
+            for note in crate::machine_wide::unused_default_notes() {
                 println!("{note}");
             }
         }
@@ -571,23 +571,10 @@ async fn status(
             println!("user default: repo {}", ud.repo_id);
         }
     }
-    if let Some(note) = unused_user_default_note() {
+    for note in crate::machine_wide::unused_default_notes() {
         println!("{note}");
     }
     Ok(())
-}
-
-/// The note for a user-level default repo that is stored and not applied here
-/// (VIS-1621); `None` where it applies or none is stored.
-pub(crate) fn unused_user_default_note() -> Option<String> {
-    if crate::machine_wide::enabled() {
-        return None;
-    }
-    let stored = crate::user_default::stored()?;
-    Some(crate::machine_wide::unused_default_note(
-        &format!("repo {}", stored.repo_id),
-        "repo reset --user",
-    ))
 }
 
 #[cfg(test)]
