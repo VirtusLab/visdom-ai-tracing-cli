@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.18](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.17...v0.29.18) - 2026-12-22
+
+### Fixed
+
+- *(repo)* do not print the session id when binding it to a repo (VIS-1621)
+- *(project)* do not print the session id when resetting its project binding (VIS-1621)
+- *(status)* name every stored, unused user-level default; cover session reset (VIS-1621)
+- *(attribution)* user-level defaults apply only on a machine marked for them (VIS-1621)
+
 ## [0.29.17](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.16...v0.29.17) - 2026-12-17
 
 ### Added
