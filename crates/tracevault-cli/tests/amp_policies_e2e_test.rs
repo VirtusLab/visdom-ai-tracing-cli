@@ -299,7 +299,7 @@ fn amp_thread_gets_policies_once_per_repo_and_switches_from_its_shell() {
     let requests: Vec<String> = rx.try_iter().collect();
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}\n{requests:?}");
     assert!(
-        stdout.contains(&format!("bound session {THREAD} to repo {REPO_B}")),
+        stdout.contains(&format!("bound the session to repo {REPO_B}")),
         "{stdout}"
     );
     assert!(

@@ -360,7 +360,7 @@ async fn switch(
             let mut state = session_state::load(&id);
             apply_switch(&mut state, binding.clone());
             session_state::save(&id, &state)?;
-            println!("bound session {id} to repo {}", binding.repo_id);
+            println!("bound the session to repo {}", binding.repo_id);
         }
         SwitchDest::UserDefault => {
             crate::user_default::save(&binding)?;
