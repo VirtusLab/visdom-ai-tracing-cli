@@ -27,6 +27,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::api_client::ApiClient;
+use crate::auto_bind::{within, Late};
 use crate::session_state::{InferredRepo, RepoBinding, SessionState};
 
 /// How long a checkout that resolved to no repo of the project is not asked
@@ -150,19 +151,18 @@ pub(crate) async fn infer_in(
     if let Some(hit) = cached(&state, checkout, project, chrono::Utc::now()) {
         return hit;
     }
-    let budget = LOOKUP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-    if budget.is_zero() {
-        return None;
-    }
-    let lookup = tokio::time::timeout(
-        budget,
+    let lookup = within(
+        deadline,
+        LOOKUP_TIMEOUT,
         crate::resolution::resolve_path_to_project_binding(Path::new(checkout), project, client),
     )
     .await;
     let (repo, ttl) = match lookup {
+        // Not asked, so nothing learned: the next event asks.
+        Err(Late::Spent) => return None,
         Ok(Ok(Some(repo))) => (Some(repo), None),
         Ok(Ok(None)) => (None, Some(NEGATIVE_TTL)),
-        Ok(Err(_)) | Err(_) => (None, Some(FAILURE_TTL)),
+        Ok(Err(_)) | Err(Late::TimedOut) => (None, Some(FAILURE_TTL)),
     };
     let retry_after = ttl.map(|ttl| {
         (chrono::Utc::now() + chrono::Duration::from_std(ttl).unwrap_or_default()).to_rfc3339()
@@ -319,6 +319,29 @@ mod tests {
         let state = crate::session_state::load_from(sessions.path(), SESSION);
         assert!(state.active.is_none(), "inference never binds the session");
         assert_eq!(cached_repo(&state, &top, pid(PROJECT)), first);
+    }
+
+    #[tokio::test]
+    async fn a_spent_deadline_skips_the_lookup_and_records_nothing() {
+        let (_repo, top) = checkout("git@github.com:org/repo.git");
+        let sessions = tempfile::tempdir().unwrap();
+        // A server that never answers: had the lookup started, its connection
+        // would wait here, whatever the timing of the call.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = ApiClient::new(&base, Some("tok"));
+        let spent = Instant::now() - Duration::from_millis(1);
+
+        let got = infer_in(sessions.path(), SESSION, &top, pid(PROJECT), &client, spent).await;
+
+        assert!(got.is_none());
+        // Not a failed lookup: nothing is remembered, so the next event, with
+        // a budget of its own, asks.
+        let state = crate::session_state::load_from(sessions.path(), SESSION);
+        assert!(state.inferred_repos.is_empty());
+        let connected = listener.accept().is_ok();
+        assert!(!connected, "a spent deadline must not even connect");
     }
 
     #[tokio::test]
