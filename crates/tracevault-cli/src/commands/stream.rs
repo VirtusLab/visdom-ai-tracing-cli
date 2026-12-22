@@ -353,9 +353,10 @@ impl Attribution {
 /// only binding a container can establish before the agent session exists and
 /// before the repo is cloned, which is the case this whole path serves.
 /// `resolve_stream_binding` has the same machine-global tier for repos, so the
-/// two sides stay symmetric. Consequence worth knowing: a session started in an
-/// unrelated directory, with no repo and no `.visdom/`, will attribute to
-/// that default project.
+/// two sides stay symmetric. Both tiers exist only on a machine marked as
+/// given over to Visdom ([`crate::machine_wide`], VIS-1621): on any other, a
+/// session started in an unrelated directory, with no repo and no
+/// `.visdom/`, resolves no project here and is not sent.
 pub(crate) fn attribution_for(
     binding: Option<&crate::session_state::RepoBinding>,
     project: Option<uuid::Uuid>,
@@ -3157,7 +3158,19 @@ mod tests {
         // a valid user_project.toml in the isolated config dir is the last tier
         let path = crate::user_project_default::default_project_path().unwrap();
         assert!(path.starts_with(tmp.path()), "not isolated: {path:?}");
+        // ... on a machine marked as given over to Visdom, and only there
+        // (VIS-1621): stored on an unmarked one it attributes nothing, so a
+        // session nothing else binds is not sent.
         crate::user_project_default::save(&pb(&u(3).to_string())).unwrap();
+        _guard.remove(crate::machine_wide::VAR);
+        assert_eq!(capture_project(&SessionState::default(), None, None), None);
+        assert_eq!(
+            attribution_for(None, capture_project(&SessionState::default(), None, None)),
+            None
+        );
+        _guard.set(crate::machine_wide::VAR, "0");
+        assert_eq!(capture_project(&SessionState::default(), None, None), None);
+        _guard.set(crate::machine_wide::VAR, "1");
         assert_eq!(
             capture_project(&SessionState::default(), None, None),
             Some(u(3))

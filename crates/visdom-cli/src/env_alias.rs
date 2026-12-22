@@ -2,13 +2,14 @@
 //! as `TRACEVAULT_*`.
 
 /// The variables that have a `VISDOM_` spelling.
-pub const ALIASED: [&str; 6] = [
+pub const ALIASED: [&str; 7] = [
     "SERVER_URL",
     "API_KEY",
     "SESSION_ID",
     "NO_BROWSER",
     "PROJECT",
     "PROJECT_ATTRIBUTION",
+    "MACHINE_WIDE_DEFAULTS",
 ];
 
 /// `("TRACEVAULT_X", value)` for every `VISDOM_X` that `get` returns.

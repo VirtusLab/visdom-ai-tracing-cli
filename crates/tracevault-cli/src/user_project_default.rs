@@ -1,6 +1,6 @@
 //! User-level default project binding: a session-independent binding any Claude
 //! Code session inherits when nothing more specific resolves. Set by
-//! `tracevault project switch --user` (or a no-session `project switch`); read by
+//! `tracevault project switch --user`; read by
 //! `project status` as the lowest-precedence tier, and by the capture path:
 //! `commands::stream::capture_project` reads it as its last tier, so this
 //! store can decide the project an event is attributed to. Since repo-less
@@ -9,6 +9,11 @@
 //! `commands::stream::attribution_for`). Lets a container bind its project
 //! *before* Claude launches — no session id required, which is exactly why it
 //! is the tier that carries pre-clone runs.
+//!
+//! For the same reason it applies only on a machine marked as given over to
+//! Visdom ([`crate::machine_wide`], VIS-1621). On a developer's machine it
+//! sent every session nothing else bound, including ones in private
+//! directories that had nothing to do with Visdom.
 
 use std::path::{Path, PathBuf};
 
@@ -49,8 +54,17 @@ fn clear_at(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Load the user-level default binding; `None` if unset or malformed.
+/// The user-level default binding as every attribution path uses it: the
+/// stored one where user-level defaults apply ([`crate::machine_wide`]),
+/// `None` anywhere else (VIS-1621).
 pub fn load() -> Option<ProjectBinding> {
+    crate::machine_wide::enabled().then(stored).flatten()
+}
+
+/// The user-level default binding on disk, applied or not; `None` if unset or
+/// malformed. For the commands that manage it and for `status`, which says
+/// when one is stored and unused. Attribution reads [`load`].
+pub fn stored() -> Option<ProjectBinding> {
     let path = default_project_path()?;
     if !path.exists() {
         if let Some(legacy) = legacy_dir() {
@@ -68,7 +82,6 @@ pub fn save(binding: &ProjectBinding) -> Result<(), Box<dyn std::error::Error>> 
 }
 
 /// Remove the user-level default binding (ok if already absent).
-#[allow(dead_code)]
 pub fn clear() -> Result<(), Box<dyn std::error::Error>> {
     let path = default_project_path().ok_or("cannot determine user config dir")?;
     clear_at(&path)?;
@@ -114,7 +127,7 @@ mod tests {
         // `.../user_project.toml/user_project.toml` (passing the file path
         // instead of its parent dir into `load_from`) would be caught.
 
-        // `commands::project`'s `switch_without_session_or_user_flag_skips_
+        // `commands::project`'s `switch_without_session_needs_the_user_flag_which_skips_the_$
         // codebase_check` test also redirects XDG_CONFIG_HOME (to keep its
         // credential resolution off the developer's real config); both hold
         // this process-wide lock for their duration so they can't interleave.
@@ -133,7 +146,7 @@ mod tests {
             forced_until: None,
         };
         save(&pb).unwrap();
-        assert_eq!(load(), Some(pb));
+        assert_eq!(stored(), Some(pb));
     }
 
     /// `forced_until` round-trips through the real `save`/`load` on-disk
@@ -171,14 +184,14 @@ mod tests {
         };
         let legacy = tmp.path().join("tracevault");
         save_in(&legacy, &pb("old")).unwrap();
-        assert_eq!(load(), Some(pb("old")));
+        assert_eq!(stored(), Some(pb("old")));
         save(&pb("new")).unwrap();
-        assert_eq!(load(), Some(pb("new")));
+        assert_eq!(stored(), Some(pb("new")));
 
         clear().unwrap();
 
         assert!(!legacy.join("user_project.toml").exists());
         assert!(!tmp.path().join("visdom/user_project.toml").exists());
-        assert_eq!(load(), None);
+        assert_eq!(stored(), None);
     }
 }

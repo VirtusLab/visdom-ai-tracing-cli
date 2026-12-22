@@ -33,7 +33,8 @@ pub enum RepoCmd {
         #[arg(long, requires = "path")]
         repo_id: Option<uuid::Uuid>,
         /// Write a session-independent user-level default instead of a session
-        /// binding. Implied when no session id is available.
+        /// binding. It applies only where TRACEVAULT_MACHINE_WIDE_DEFAULTS=1 is
+        /// set (a machine given over to Visdom, such as an agent container).
         #[arg(long)]
         user: bool,
         /// Session to target; defaults to the session id the session-start hook exported (in Amp: $AMP_CURRENT_THREAD_ID).
@@ -252,16 +253,16 @@ enum SwitchDest {
     UserDefault,
 }
 
-/// Pure choice of write target for `repo switch`: `--user` (or the absence of
-/// any session id) selects the user-level default; otherwise the resolved
-/// session id selects a session binding. Kept pure so it's unit-testable.
-fn switch_destination(user: bool, session_id: Option<String>) -> SwitchDest {
-    if user {
-        return SwitchDest::UserDefault;
-    }
-    match session_id {
-        Some(id) => SwitchDest::Session(id),
-        None => SwitchDest::UserDefault,
+/// Pure choice of write target for `repo switch`: `--user` selects the
+/// user-level default; otherwise the resolved session id selects a session
+/// binding. With neither there is nothing to bind and the switch is refused:
+/// falling back to the user-level default made a developer's machine send
+/// every session (VIS-1621). Kept pure so it's unit-testable.
+fn switch_destination(user: bool, session_id: Option<String>) -> Result<SwitchDest, String> {
+    match (user, session_id) {
+        (true, _) => Ok(SwitchDest::UserDefault),
+        (false, Some(id)) => Ok(SwitchDest::Session(id)),
+        (false, None) => Err(crate::machine_wide::no_session_error("repo switch <path>")),
     }
 }
 
@@ -284,8 +285,9 @@ fn in_use_repos(dest: &SwitchDest, target: &Path, project_root: &Path) -> Vec<In
             user_default,
         })
         .map(|(b, source)| (b, source.to_string())),
+        // The default being replaced is the stored one, applied here or not.
         SwitchDest::UserDefault => {
-            user_default.map(|b| (b, BindingSource::UserDefault.to_string()))
+            crate::user_default::stored().map(|b| (b, BindingSource::UserDefault.to_string()))
         }
     };
     let mut in_use: Vec<InUse> = current
@@ -321,18 +323,19 @@ async fn switch(
     // network error from the resolution step below.
     let target = switch_target(path, name)?;
 
+    // With a session id (and no --user) the switch binds that session; with
+    // --user it sets the user-level default, which is what lets a container
+    // bind its repo before the agent — and its session — exists. With
+    // neither there is nothing to bind: it fails before any network work and
+    // writes nothing (it used to fall back to the user-level default, VIS-1621).
+    let session = resolve_session_id(session_id).ok();
+    let dest = switch_destination(user, session)?;
+
     let client = resolve_client(project_root)?;
 
     let SwitchTarget::Path(p) = target;
     let target_path = Path::new(p);
     let codebase = resolve_switch_codebase(target_path, &client).await?;
-
-    // A session id is optional now: with one (and no --user) we bind that
-    // session; without one (or with --user) we set the user-level default,
-    // which any new session inherits. This is what lets a container bind its
-    // repo before Claude — and its session — exists.
-    let session = resolve_session_id(session_id).ok();
-    let dest = switch_destination(user, session);
 
     // Resolve the repo BEFORE persisting anything: an ambiguous codebase must
     // not leave a persisted binding behind.
@@ -357,7 +360,7 @@ async fn switch(
             let mut state = session_state::load(&id);
             apply_switch(&mut state, binding.clone());
             session_state::save(&id, &state)?;
-            println!("bound session {id} to repo {}", binding.repo_id);
+            println!("bound the session to repo {}", binding.repo_id);
         }
         SwitchDest::UserDefault => {
             crate::user_default::save(&binding)?;
@@ -365,6 +368,9 @@ async fn switch(
                 "set user-level default repo {}; applies to new sessions without their own binding (the current session, if any, is unchanged — omit --user to bind this session)",
                 binding.repo_id
             );
+            for note in crate::machine_wide::unused_default_notes() {
+                println!("{note}");
+            }
         }
     }
 
@@ -565,6 +571,9 @@ async fn status(
             println!("user default: repo {}", ud.repo_id);
         }
     }
+    for note in crate::machine_wide::unused_default_notes() {
+        println!("{note}");
+    }
     Ok(())
 }
 
@@ -612,11 +621,11 @@ mod tests {
     fn switch_destination_user_flag_forces_user_default() {
         assert!(matches!(
             switch_destination(true, Some("sess-1".to_string())),
-            SwitchDest::UserDefault
+            Ok(SwitchDest::UserDefault)
         ));
         assert!(matches!(
             switch_destination(true, None),
-            SwitchDest::UserDefault
+            Ok(SwitchDest::UserDefault)
         ));
     }
 
@@ -624,16 +633,18 @@ mod tests {
     fn switch_destination_session_when_present_and_no_user_flag() {
         assert!(matches!(
             switch_destination(false, Some("sess-1".to_string())),
-            SwitchDest::Session(id) if id == "sess-1"
+            Ok(SwitchDest::Session(id)) if id == "sess-1"
         ));
     }
 
+    /// No session and no `--user`: nothing to bind. It used to fall back to
+    /// the user-level default without saying so (VIS-1621).
     #[test]
-    fn switch_destination_user_default_when_no_session() {
-        assert!(matches!(
-            switch_destination(false, None),
-            SwitchDest::UserDefault
-        ));
+    fn switch_destination_refuses_no_session_without_user_flag() {
+        let err = switch_destination(false, None).unwrap_err();
+        assert!(err.contains("repo switch"), "{err}");
+        assert!(err.contains("--user"), "{err}");
+        assert!(err.contains("Nothing was changed"), "{err}");
     }
 
     #[test]

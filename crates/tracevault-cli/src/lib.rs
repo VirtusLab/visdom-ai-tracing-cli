@@ -12,6 +12,7 @@ pub mod hooks;
 pub(crate) mod inferred_repo;
 pub mod install_state;
 pub mod layout;
+pub mod machine_wide;
 pub mod oidc;
 pub mod paths;
 pub mod pending_queue;
