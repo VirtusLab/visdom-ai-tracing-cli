@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.1](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/visdom-v1.9.0...visdom-v1.9.1) - 2026-12-22
+
+### Fixed
+
+- *(attribution)* user-level defaults apply only on a machine marked for them (VIS-1621)
+
 ## [1.9.0](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/visdom-v1.8.1...visdom-v1.9.0) - 2026-12-17
 
 ### Added
