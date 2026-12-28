@@ -50,6 +50,17 @@ pub fn load() -> Option<String> {
     load_from(&path()?)
 }
 
+/// The server the next `login` defaults to: the remembered one, else — for a
+/// login made before this was remembered — the address the current
+/// credentials file was given.
+pub fn load_or_current_login() -> Option<String> {
+    load().or_else(|| {
+        crate::credentials::Credentials::load()?
+            .login_url()
+            .map(str::to_string)
+    })
+}
+
 /// Remember `server_url` as the one the next `login` uses by default.
 pub fn save(server_url: &str) -> Result<(), Box<dyn std::error::Error>> {
     let path = path().ok_or("cannot determine user config dir")?;
@@ -62,7 +73,7 @@ pub fn resolve(flag: Option<String>) -> Result<String, String> {
     if let Some(url) = flag {
         return Ok(url);
     }
-    load().ok_or_else(|| {
+    load_or_current_login().ok_or_else(|| {
         format!(
             "no server URL given, and none remembered from an earlier login. \
              Pass it once with `{} login --server-url <URL>` (your Control Plane \
@@ -98,6 +109,25 @@ mod tests {
 
         let err = resolve(None).expect_err("nothing to use");
         assert!(err.contains("--server-url <URL>"), "{err}");
+    }
+
+    /// A login from before the server was remembered still counts.
+    #[tokio::test]
+    async fn an_older_login_without_a_remembered_server_is_used() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut _guard = crate::test_helpers::EnvVarGuard::new();
+        _guard.set("XDG_CONFIG_HOME", dir.path());
+
+        let creds_dir = dir.path().join("visdom");
+        std::fs::create_dir_all(&creds_dir).unwrap();
+        std::fs::write(
+            creds_dir.join("credentials.json"),
+            r#"{"server_url":"https://tv.example.com","control_plane_url":"https://cp.example.com","token":"tvk_abc","email":"a@b.com"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(resolve(None).unwrap(), "https://cp.example.com");
     }
 
     #[tokio::test]

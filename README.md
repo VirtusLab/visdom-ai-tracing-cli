@@ -855,8 +855,9 @@ server's address then.)
 The address is remembered after a successful login, in `last_login.toml` beside the
 credentials file, and `visdom logout` leaves it there: later, `visdom login` alone signs you
 in to the same server again (and says which). Giving `--server-url` picks another server, which
-is then the one remembered. With no flag and nothing remembered, `login` asks for
-`--server-url`.
+is then the one remembered. A login made with an earlier release counts too: its address is
+taken from the credentials file, and kept by `logout`. With no flag and nothing remembered,
+`login` asks for `--server-url`.
 
 An installation need not have AI Tracing. Logging in to its Control Plane still works, and so
 does everything that only needs the login (`visdom auth token`, `visdom endpoints`, the
