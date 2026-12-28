@@ -852,6 +852,12 @@ server itself still works, as it always did, and a login made that way keeps wor
 being repeated. (A Control Plane too old to answer the question says so; give the tracing
 server's address then.)
 
+The address is remembered after a successful login, in `last_login.toml` beside the
+credentials file, and `visdom logout` leaves it there: later, `visdom login` alone signs you
+in to the same server again (and says which). Giving `--server-url` picks another server, which
+is then the one remembered. With no flag and nothing remembered, `login` asks for
+`--server-url`.
+
 An installation need not have AI Tracing. Logging in to its Control Plane still works, and so
 does everything that only needs the login (`visdom auth token`, `visdom endpoints`, the
 gateway); the tracing commands say that there is no AI Tracing instead of asking you to log in
@@ -1402,17 +1408,18 @@ the binary you have installed.
 
 ### Setup
 
-**`visdom login --server-url <URL> [--no-browser]`** — sign in through Keycloak; see
-[`visdom login`](#visdom-login--sign-in-humans). `--server-url` is required: the Control
-Plane's address, or the tracing server's.
+**`visdom login [--server-url <URL>] [--no-browser]`** — sign in through Keycloak; see
+[`visdom login`](#visdom-login--sign-in-humans). `--server-url` is the Control Plane's
+address, or the tracing server's; it may be omitted once a login has been made, and then the
+server of the last login is used (logouts in between included).
 
 | Flag | Meaning |
 |---|---|
-| `--server-url <URL>` | The Visdom server to sign in to (required) |
+| `--server-url <URL>` | The Visdom server to sign in to, remembered for the next `login`. Required only when no earlier login is remembered |
 | `--no-browser` | Only print the verification URL; also implied in CI, containers and Linux sessions without a display |
 
 **`visdom logout`** — revoke the AI Gateway keys `visdom` keeps for you at the console, revoke
-the refresh token at Keycloak (best-effort) and delete the credentials file.
+the refresh token at Keycloak (best-effort) and delete the credentials file. The server URL of the last login is kept, so `visdom login` alone signs in there again.
 
 **`visdom trace init [OPTIONS]`** — set up capture in the current directory, which must be the
 root of a git repository's primary checkout; see
@@ -1651,6 +1658,7 @@ All user-level files live in the Visdom config directory: `~/.config/visdom/` on
 | File | Written by | Holds |
 |---|---|---|
 | `credentials.json` | `login` (mode `0600`) | Server URLs, access and refresh token. Private to the CLI: other programs use `visdom auth token`. |
+| `last_login.toml` | `login` | The server URL of the last login, which a `login` without `--server-url` uses; kept by `logout` |
 | `tracing.toml` | `init --global` | User-level tracing settings (the user context layer) |
 | `config.toml` | `visdom init`, by hand | The `visdom` launcher's settings (agent, tracing mode, gateway) |
 | `context.json` | `context … --user` | The user context layer (default location) |

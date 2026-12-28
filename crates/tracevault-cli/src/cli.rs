@@ -257,9 +257,10 @@ pub enum AuthCmd {
 #[derive(clap::Args)]
 pub struct LoginArgs {
     /// Your Visdom installation's Control Plane URL (the tracing server's
-    /// URL also works)
+    /// URL also works). Remembered after a login, logout included, so it
+    /// can be omitted afterwards; giving it again switches to that server.
     #[arg(long)]
-    pub server_url: String,
+    pub server_url: Option<String>,
     /// Do not try to open a browser; just print the URL.
     /// Useful inside Docker / CI / SSH without X11.
     #[arg(long)]
@@ -956,6 +957,17 @@ pub async fn run(cmd: Command) {
             server_url,
             no_browser,
         }) => {
+            let omitted = server_url.is_none();
+            let server_url = match crate::last_server::resolve(server_url) {
+                Ok(url) => url,
+                Err(e) => {
+                    eprintln!("Login error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if omitted {
+                eprintln!("Using the server from your last login: {server_url}");
+            }
             if let Err(e) = commands::login::login(&server_url, no_browser).await {
                 eprintln!("Login error: {e}");
                 // Non-zero exit matters here: a scripted `tracevault login &&
