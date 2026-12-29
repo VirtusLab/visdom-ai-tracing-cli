@@ -157,6 +157,35 @@ fn the_orchestrator_is_found_in_the_environment_the_config_and_the_server() {
     );
 }
 
+/// What the Orchestrator's own commands refuse as its address is not listed
+/// as one, nor is the server's in its place.
+#[test]
+fn an_orchestrator_override_that_is_not_an_address_is_not_listed() {
+    let server = whole_suite();
+    let sb = Sandbox::new();
+    for set in ["/", "orch.example.com", "ftp://orch.example.com"] {
+        let output = endpoints(&sb, &server.url, &["--json"])
+            .env("VISDOM_ORCHESTRATOR_URL", set)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(
+            stdout(&output).contains("\"orchestrator_url\":null"),
+            "{set}: {}",
+            stdout(&output)
+        );
+        // On its own it is no endpoint at all.
+        let alone = sb
+            .visdom(sb.repo.path())
+            .args(["endpoints", "--json"])
+            .env("VISDOM_ORCHESTRATOR_URL", set)
+            .output()
+            .unwrap();
+        assert_eq!(alone.status.code(), Some(1), "{set}");
+        assert_eq!(stdout(&alone), "", "{set}");
+    }
+}
+
 /// A server that cannot be asked: its last answer stands, and stderr says so.
 #[test]
 fn an_unreachable_server_gives_what_it_said_last_time() {

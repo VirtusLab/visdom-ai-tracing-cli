@@ -7,8 +7,11 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use super::checkout::shown_path;
 
 /// Where Claude Code keeps its sessions: `config_dir` (the value of
 /// `CLAUDE_CONFIG_DIR`) when set and not empty, else `~/.claude`.
@@ -40,16 +43,19 @@ pub struct Transcript {
 }
 
 /// Finds the transcript for `cwd`: the one whose id starts with `wanted`, or
-/// the most recently written one.
+/// the most recently written one. The folder's name does not tell every
+/// directory apart (`/w/a-b` and `/w/a/b` share one), so a session recorded
+/// in another directory is left out.
 pub fn find(claude_dir: &Path, cwd: &Path, wanted: Option<&str>) -> Result<Transcript, String> {
-    let folder = claude_dir.join("projects").join(encode_project_dir(cwd));
+    let encoded = encode_project_dir(cwd);
+    let folder = claude_dir.join("projects").join(&encoded);
     let entries = fs::read_dir(&folder).map_err(|e| {
         format!(
             "no Claude Code sessions found in {} ({e}); run this from the session's directory",
             folder.display()
         )
     })?;
-    let mut found: Vec<(String, SystemTime, u64)> = Vec::new();
+    let mut found: Vec<(String, SystemTime)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -63,7 +69,6 @@ pub fn find(claude_dir: &Path, cwd: &Path, wanted: Option<&str>) -> Result<Trans
             found.push((
                 id.to_string(),
                 meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                meta.len(),
             ));
         }
     }
@@ -73,38 +78,95 @@ pub fn find(claude_dir: &Path, cwd: &Path, wanted: Option<&str>) -> Result<Trans
             folder.display()
         ));
     }
-    let (id, _, size) = match wanted {
-        None => found
-            .into_iter()
-            .max_by_key(|(_, modified, _)| *modified)
-            .expect("not empty"),
-        Some(wanted) => {
-            let mut matches: Vec<_> = found
-                .into_iter()
-                .filter(|(id, _, _)| id.starts_with(wanted))
-                .collect();
-            match matches.len() {
-                0 => {
-                    return Err(format!(
-                        "no session matches {wanted:?} in {}",
-                        folder.display()
-                    ))
-                }
-                1 => matches.remove(0),
-                _ => {
-                    matches.sort();
-                    let ids: Vec<&str> = matches.iter().map(|(id, _, _)| id.as_str()).collect();
-                    return Err(format!(
-                        "{wanted:?} matches more than one session: {}",
-                        ids.join(", ")
-                    ));
-                }
+    if let Some(wanted) = wanted {
+        found.retain(|(id, _)| id.starts_with(wanted));
+        if found.is_empty() {
+            return Err(format!(
+                "no session matches {wanted:?} in {}",
+                folder.display()
+            ));
+        }
+    }
+    found.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
+    let mut elsewhere = None;
+    let mut ours = found.into_iter().map(|(id, _)| id).filter(|id| {
+        match recorded_cwd(&folder.join(format!("{id}.jsonl")), &encoded) {
+            Some(dir) if !same_dir(&dir, cwd) => {
+                elsewhere.get_or_insert(dir);
+                false
             }
+            _ => true,
+        }
+    });
+    let id = match wanted {
+        None => ours.next(),
+        Some(wanted) => {
+            let mut matches: Vec<String> = ours.by_ref().collect();
+            if matches.len() > 1 {
+                matches.sort();
+                return Err(format!(
+                    "{wanted:?} matches more than one session: {}",
+                    matches.join(", ")
+                ));
+            }
+            matches.pop()
         }
     };
+    drop(ours);
+    match id {
+        Some(id) => read(&folder, id),
+        None => Err(format!(
+            "the Claude Code session found in {} was run in {}, not in {}",
+            folder.display(),
+            shown_path(&elsewhere.unwrap_or_default()),
+            shown_path(cwd)
+        )),
+    }
+}
+
+/// The directory the session in `jsonl` was started in: the first `cwd` its
+/// records name that has this folder's name (`encoded`); a session may move
+/// to other directories later. `None` when no record tells.
+fn recorded_cwd(jsonl: &Path, encoded: &str) -> Option<PathBuf> {
+    BufReader::new(fs::File::open(jsonl).ok()?)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .filter(|line| String::from_utf8_lossy(line).contains("\"cwd\""))
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(&line).ok())
+        .filter_map(|record| record["cwd"].as_str().map(PathBuf::from))
+        .find(|dir| encode_project_dir(dir) == encoded)
+}
+
+/// Whether two paths are one directory, a symbolic link to it included.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The transcript `id` in `folder` as it is now. Refuses one that is, or
+/// whose side folder is, a symbolic link: it would lead to files that are
+/// not this session's. Refuses one with no complete record too: there is no
+/// conversation to resume.
+fn read(folder: &Path, id: String) -> Result<Transcript, String> {
     let jsonl = folder.join(format!("{id}.jsonl"));
+    let cannot_read = |e: io::Error| format!("cannot read {}: {e}", jsonl.display());
+    if is_symlink(&jsonl) {
+        return Err(linked(&jsonl));
+    }
     let side = folder.join(&id);
-    let title = fs::read(&jsonl).ok().and_then(|bytes| last_title(&bytes));
+    if is_symlink(&side) {
+        return Err(linked(&side));
+    }
+    let Records {
+        title,
+        size,
+        complete,
+    } = records(fs::File::open(&jsonl).map_err(cannot_read)?).map_err(cannot_read)?;
+    if !complete {
+        return Err(format!(
+            "the Claude Code session {id} has nothing recorded yet ({})",
+            jsonl.display()
+        ));
+    }
     Ok(Transcript {
         side_dir: side.is_dir().then_some(side),
         id,
@@ -112,6 +174,18 @@ pub fn find(claude_dir: &Path, cwd: &Path, wanted: Option<&str>) -> Result<Trans
         title,
         size,
     })
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+}
+
+/// Why a symbolic link in place of a session's files is refused.
+pub(super) fn linked(path: &Path) -> String {
+    format!(
+        "{} is a symbolic link, which visdom does not follow out of the session's folder",
+        shown_path(path)
+    )
 }
 
 /// Whether a transcript's file stem is a session id Claude Code writes (a
@@ -126,16 +200,41 @@ fn is_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The last `ai-title` line's title. Only lines that mention `"ai-title"` are
-/// parsed, from the end.
-fn last_title(bytes: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .rev()
-        .filter(|line| line.contains("\"ai-title\""))
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|v| v["type"] == "ai-title")
-        .find_map(|v| v["aiTitle"].as_str().map(str::to_string))
+/// What one pass over a transcript's records tells.
+#[derive(Debug, Default)]
+struct Records {
+    /// The last `ai-title` record's title.
+    title: Option<String>,
+    size: u64,
+    /// Whether any record is there whole, its newline included.
+    complete: bool,
+}
+
+/// Reads a transcript a line at a time: a long session's is not held in
+/// memory whole. Only lines that mention `"ai-title"` are parsed.
+fn records(transcript: fs::File) -> io::Result<Records> {
+    let mut reader = BufReader::new(transcript);
+    let (mut found, mut line) = (Records::default(), Vec::new());
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(found);
+        }
+        found.size += n as u64;
+        found.complete |= line.ends_with(b"\n") && !line.trim_ascii().is_empty();
+        if !String::from_utf8_lossy(&line).contains("\"ai-title\"") {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if record["type"] == "ai-title" {
+            if let Some(title) = record["aiTitle"].as_str() {
+                found.title = Some(title.to_string());
+            }
+        }
+    }
 }
 
 /// The part of a transcript up to and including its last newline: a session
@@ -249,6 +348,61 @@ mod tests {
             find(d.path(), cwd, None).unwrap().side_dir,
             Some(jsonl.with_extension(""))
         );
+    }
+
+    /// A record as Claude Code writes it, run in `cwd`.
+    fn record(cwd: &str) -> String {
+        format!("{}\n", serde_json::json!({"type": "user", "cwd": cwd}))
+    }
+
+    #[test]
+    fn a_session_of_another_directory_with_the_same_folder_name_is_not_taken() {
+        let d = tempfile::tempdir().unwrap();
+        let (ours, theirs) = (Path::new("/w/foo-bar"), Path::new("/w/foo/bar"));
+        assert_eq!(encode_project_dir(ours), encode_project_dir(theirs));
+        session(d.path(), theirs, "9b-theirs", &record("/w/foo/bar"), 10);
+        // Alone, by default or by its id: refused, naming where it was run.
+        for wanted in [None, Some("9b")] {
+            let err = find(d.path(), ours, wanted).unwrap_err();
+            assert!(err.contains("was run in /w/foo/bar"), "{err}");
+        }
+        // The older one of this directory is the one, though it moved later.
+        let body = format!("{{}}\n{}{}", record("/w/foo-bar"), record("/w/foo/bar"));
+        session(d.path(), ours, "9b-ours", &body, 100);
+        for wanted in [None, Some("9b")] {
+            assert_eq!(find(d.path(), ours, wanted).unwrap().id, "9b-ours");
+        }
+        assert_eq!(find(d.path(), theirs, None).unwrap().id, "9b-theirs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_in_place_of_the_side_folder_or_the_transcript_is_refused() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/w/repo");
+        let private = tempfile::tempdir().unwrap();
+        fs::write(private.path().join("secret"), "{}\n").unwrap();
+        let jsonl = session(d.path(), cwd, "abc", "{}\n", 10);
+        symlink(private.path(), jsonl.with_extension("")).unwrap();
+        let err = find(d.path(), cwd, None).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        fs::remove_file(jsonl.with_extension("")).unwrap();
+        fs::remove_file(&jsonl).unwrap();
+        symlink(private.path().join("secret"), &jsonl).unwrap();
+        let err = read(jsonl.parent().unwrap(), "abc".into()).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+    }
+
+    #[test]
+    fn a_transcript_without_a_complete_record_is_refused() {
+        for body in ["", "\n", "{\"type\":\"user\""] {
+            let d = tempfile::tempdir().unwrap();
+            let cwd = Path::new("/w/repo");
+            session(d.path(), cwd, "abc", body, 10);
+            let err = find(d.path(), cwd, None).unwrap_err();
+            assert!(err.contains("nothing recorded yet"), "{body:?}: {err}");
+        }
     }
 
     #[test]

@@ -60,6 +60,26 @@ impl fmt::Debug for TokenOutput {
     }
 }
 
+/// The credential that resolved in a folder, whatever came of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// No login and no key.
+    Nothing,
+    /// An API key, from the environment or a file.
+    ApiKey,
+    /// A Visdom account login.
+    Account,
+    /// The credentials could not be read.
+    Unknown,
+}
+
+/// Why [`token_or_held`] gave no token, and what it was asked of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoToken {
+    pub held: Held,
+    pub message: String,
+}
+
 /// The bearer token for the credential that resolves in `cwd` — the one
 /// every other command would use there. A session token with less than
 /// `min_ttl_secs` left is refreshed first.
@@ -67,6 +87,15 @@ impl fmt::Debug for TokenOutput {
 /// Resolution is the quiet one: stderr of this command is read by whoever
 /// called it, and a conflict warning there is not theirs to act on.
 pub async fn token(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, String> {
+    token_or_held(cwd, min_ttl_secs)
+        .await
+        .map_err(|e| e.message)
+}
+
+/// [`token`], for a caller that words a failure by the credential it was:
+/// the one this reading found, not one found by reading again.
+pub async fn token_or_held(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, NoToken> {
+    let no_token = |held, message| NoToken { held, message };
     let project_root = crate::paths::resolve_project_root(cwd).root;
     // One reading of the credentials file gives the token and the addresses
     // it is for: a login made meanwhile cannot lend its address to this token.
@@ -75,11 +104,16 @@ pub async fn token(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, String>
         credential,
         control_plane_url,
         email,
-    } = resolve_login_quiet(&project_root).map_err(|e| e.to_string())?;
+    } = resolve_login_quiet(&project_root).map_err(|e| no_token(Held::Unknown, e.to_string()))?;
     let Some(credential) = credential else {
-        return Err(format!(
-            "Not logged in to Visdom. Run `{TOP} login` (or set {ENV}_API_KEY)."
+        return Err(no_token(
+            Held::Nothing,
+            format!("Not logged in to Visdom. Run `{TOP} login` (or set {ENV}_API_KEY)."),
         ));
+    };
+    let (kind, held) = match &credential {
+        Credential::ApiKey(_) => ("api_key", Held::ApiKey),
+        Credential::Keycloak(_) => ("session", Held::Account),
     };
     // A token is only useful together with the server it is for, and a
     // caller left to guess could send it somewhere else.
@@ -88,14 +122,13 @@ pub async fn token(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, String>
     // own: a key named in the environment is a tracing server's, whatever the
     // file says.
     let Some(server_url) = control_plane_url.or_else(|| tracing_url.clone()) else {
-        return Err(format!(
-            "No Visdom server URL is configured for this credential: set {ENV}_SERVER_URL or \
-             run `{TOP} login`."
+        return Err(no_token(
+            held,
+            format!(
+                "No Visdom server URL is configured for this credential: set {ENV}_SERVER_URL or \
+                 run `{TOP} login`."
+            ),
         ));
-    };
-    let kind = match &credential {
-        Credential::ApiKey(_) => "api_key",
-        Credential::Keycloak(_) => "session",
     };
     // Refreshing is between this CLI and the identity provider; the address
     // only says whose login the credentials file must be for the result to be
@@ -104,7 +137,7 @@ pub async fn token(cwd: &Path, min_ttl_secs: i64) -> Result<TokenOutput, String>
     let issued = ApiClient::with_credential(login_of, Some(credential))
         .token_valid_for(min_ttl_secs)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| no_token(held, e.to_string()))?
         .expect("a client built with a credential has a token");
     // A refresh takes over the session it finds in the credentials file,
     // which by then can be another login than the one read above: the email
@@ -472,6 +505,8 @@ mod tests {
         let err = token(m.cwd.path(), 60).await.unwrap_err();
         assert!(err.contains("login"), "{err}");
         assert!(err.contains("_API_KEY"), "{err}");
+        let err = token_or_held(m.cwd.path(), 60).await.unwrap_err();
+        assert_eq!(err.held, Held::Nothing);
     }
 
     /// A key alone does not say which server it is for, and a token handed
@@ -484,6 +519,8 @@ mod tests {
         let err = token(m.cwd.path(), 60).await.unwrap_err();
         assert!(err.contains("SERVER_URL"), "{err}");
         assert!(!err.contains("tvk_env"), "key leaked: {err}");
+        let err = token_or_held(m.cwd.path(), 60).await.unwrap_err();
+        assert_eq!(err.held, Held::ApiKey);
     }
 
     #[tokio::test]
