@@ -1134,7 +1134,8 @@ fn is_timeout(e: &std::io::Error) -> bool {
 /// it was; then raw mode, which is undone however this returns.
 pub fn attach(base: &str, token: &str, id: &str) -> Result<Ended, String> {
     let connection = connect(base, token, id)?;
-    let _raw = RawMode::enter(0);
+    let _raw =
+        RawMode::enter(0).map_err(|e| format!("could not put the terminal in raw mode ({e})"))?;
     run_attached(connection, 0, &mut terminal_output(), &mut || {
         terminal_size(0)
     })
@@ -1486,57 +1487,59 @@ extern "C" fn restore_and_reraise(signal: libc::c_int) {
 /// ends the process while it is on puts the terminal back first.
 pub struct RawMode {
     fd: RawFd,
-    saved: Option<libc::termios>,
+    saved: libc::termios,
     handlers: Vec<(libc::c_int, libc::sigaction)>,
 }
 
 impl RawMode {
-    /// Raw mode on `fd`; nothing changes if it is not a terminal.
-    pub fn enter(fd: RawFd) -> RawMode {
+    /// Raw mode on `fd`; an error, and nothing changed, when it cannot be
+    /// had: Ctrl-\ would not detach, and Ctrl-C would end `visdom`.
+    pub fn enter(fd: RawFd) -> std::io::Result<RawMode> {
         // SAFETY: tcgetattr fills the struct we pass.
         let saved = unsafe {
             let mut t: libc::termios = std::mem::zeroed();
-            (libc::tcgetattr(fd, &mut t) == 0).then_some(t)
+            if libc::tcgetattr(fd, &mut t) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            t
         };
-        let mut handlers = Vec::new();
-        if let Some(settings) = saved {
-            // Never freed: a signal handler may read it at any time.
-            SAVED.store(Box::into_raw(Box::new(settings)), Ordering::SeqCst);
-            SAVED_FD.store(fd, Ordering::SeqCst);
-            for signal in SIGNALS {
-                // SAFETY: a zeroed sigaction with a handler that only calls
-                // async-signal-safe functions; the old one is kept.
-                unsafe {
-                    let mut action: libc::sigaction = std::mem::zeroed();
-                    action.sa_sigaction =
-                        restore_and_reraise as extern "C" fn(libc::c_int) as usize;
-                    libc::sigemptyset(&mut action.sa_mask);
-                    let mut old: libc::sigaction = std::mem::zeroed();
-                    if libc::sigaction(signal, &action, &mut old) == 0 {
-                        handlers.push((signal, old));
-                    }
-                }
-            }
-            let mut raw = settings;
-            // SAFETY: termios calls on the descriptor the settings came from.
-            unsafe {
-                libc::cfmakeraw(&mut raw);
-                libc::tcsetattr(fd, libc::TCSANOW, &raw);
-            }
-        }
-        RawMode {
+        // Never freed: a signal handler may read it at any time.
+        SAVED.store(Box::into_raw(Box::new(saved)), Ordering::SeqCst);
+        SAVED_FD.store(fd, Ordering::SeqCst);
+        let mut entered = RawMode {
             fd,
             saved,
-            handlers,
+            handlers: Vec::new(),
+        };
+        for signal in SIGNALS {
+            // SAFETY: a zeroed sigaction with a handler that only calls
+            // async-signal-safe functions; the old one is kept.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = restore_and_reraise as extern "C" fn(libc::c_int) as usize;
+                libc::sigemptyset(&mut action.sa_mask);
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, &action, &mut old) == 0 {
+                    entered.handlers.push((signal, old));
+                }
+            }
         }
+        let mut raw = saved;
+        // SAFETY: termios calls on the descriptor the settings came from.
+        let set = unsafe {
+            libc::cfmakeraw(&mut raw);
+            libc::tcsetattr(fd, libc::TCSANOW, &raw)
+        };
+        if set != 0 {
+            // Dropping `entered` puts the handlers back.
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(entered)
     }
 }
 
 impl Drop for RawMode {
     fn drop(&mut self) {
-        let Some(saved) = &self.saved else {
-            return;
-        };
         finish_showing(
             &mut terminal_output(),
             TERMINAL_RESET.iter().copied().collect(),
@@ -1545,7 +1548,7 @@ impl Drop for RawMode {
         // SAFETY: restores settings read from the same descriptor, and the
         // handlers that were there before.
         unsafe {
-            libc::tcsetattr(self.fd, libc::TCSANOW, saved);
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
             for (signal, old) in &self.handlers {
                 libc::sigaction(*signal, old, std::ptr::null_mut());
             }
@@ -3523,7 +3526,7 @@ mod tests {
         // Nobody reads the emulator's side of the pseudo-terminal, and the
         // server sends more than it and the connection hold.
         let (_master, slave) = pty();
-        let _raw = RawMode::enter(slave.as_raw_fd());
+        let _raw = RawMode::enter(slave.as_raw_fd()).unwrap();
         let rig = rig(|mut ws| {
             ws.get_mut()
                 .set_write_timeout(Some(Duration::from_millis(500)))
@@ -3666,7 +3669,7 @@ mod tests {
         let before = settings(fd);
         assert_ne!(before.c_lflag & libc::ICANON, 0);
         {
-            let _raw = RawMode::enter(fd);
+            let _raw = RawMode::enter(fd).unwrap();
             let raw = settings(fd);
             assert_eq!(raw.c_lflag & (libc::ICANON | libc::ECHO | libc::ISIG), 0);
         }
@@ -3679,11 +3682,10 @@ mod tests {
     }
 
     #[test]
-    fn raw_mode_on_something_that_is_not_a_terminal_does_nothing() {
+    fn raw_mode_that_cannot_be_had_is_an_error() {
         let (read, _write) = std::io::pipe().unwrap();
         use std::os::fd::AsRawFd;
-        let raw = RawMode::enter(read.as_raw_fd());
-        assert!(raw.saved.is_none() && raw.handlers.is_empty());
+        assert!(RawMode::enter(read.as_raw_fd()).is_err());
     }
 
     #[test]
