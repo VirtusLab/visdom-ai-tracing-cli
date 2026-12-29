@@ -645,6 +645,7 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    #[cfg(unix)]
     #[test]
     fn untracked_names_modes_and_symlinks_survive() {
         use std::os::unix::fs::{symlink, PermissionsExt};
