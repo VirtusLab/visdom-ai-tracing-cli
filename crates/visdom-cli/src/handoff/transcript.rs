@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -142,17 +142,29 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// The transcript `id` in `folder` as it is now.
+/// The transcript `id` in `folder` as it is now. Refuses one with no complete
+/// record: there is no conversation to resume.
 fn read(folder: &Path, id: String) -> Result<Transcript, String> {
     let jsonl = folder.join(format!("{id}.jsonl"));
-    let bytes = fs::read(&jsonl).map_err(|e| format!("cannot read {}: {e}", jsonl.display()))?;
+    let cannot_read = |e: io::Error| format!("cannot read {}: {e}", jsonl.display());
     let side = folder.join(&id);
+    let Records {
+        title,
+        size,
+        complete,
+    } = records(fs::File::open(&jsonl).map_err(cannot_read)?).map_err(cannot_read)?;
+    if !complete {
+        return Err(format!(
+            "the Claude Code session {id} has nothing recorded yet ({})",
+            jsonl.display()
+        ));
+    }
     Ok(Transcript {
         side_dir: side.is_dir().then_some(side),
         id,
         jsonl,
-        title: last_title(&bytes),
-        size: bytes.len() as u64,
+        title,
+        size,
     })
 }
 
@@ -168,16 +180,41 @@ fn is_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The last `ai-title` line's title. Only lines that mention `"ai-title"` are
-/// parsed, from the end.
-fn last_title(bytes: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .rev()
-        .filter(|line| line.contains("\"ai-title\""))
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|v| v["type"] == "ai-title")
-        .find_map(|v| v["aiTitle"].as_str().map(str::to_string))
+/// What one pass over a transcript's records tells.
+#[derive(Debug, Default)]
+struct Records {
+    /// The last `ai-title` record's title.
+    title: Option<String>,
+    size: u64,
+    /// Whether any record is there whole, its newline included.
+    complete: bool,
+}
+
+/// Reads a transcript a line at a time: a long session's is not held in
+/// memory whole. Only lines that mention `"ai-title"` are parsed.
+fn records(transcript: fs::File) -> io::Result<Records> {
+    let mut reader = BufReader::new(transcript);
+    let (mut found, mut line) = (Records::default(), Vec::new());
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(found);
+        }
+        found.size += n as u64;
+        found.complete |= line.ends_with(b"\n") && !line.trim_ascii().is_empty();
+        if !String::from_utf8_lossy(&line).contains("\"ai-title\"") {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if record["type"] == "ai-title" {
+            if let Some(title) = record["aiTitle"].as_str() {
+                found.title = Some(title.to_string());
+            }
+        }
+    }
 }
 
 /// The part of a transcript up to and including its last newline: a session
@@ -316,6 +353,17 @@ mod tests {
             assert_eq!(find(d.path(), ours, wanted).unwrap().id, "9b-ours");
         }
         assert_eq!(find(d.path(), theirs, None).unwrap().id, "9b-theirs");
+    }
+
+    #[test]
+    fn a_transcript_without_a_complete_record_is_refused() {
+        for body in ["", "\n", "{\"type\":\"user\""] {
+            let d = tempfile::tempdir().unwrap();
+            let cwd = Path::new("/w/repo");
+            session(d.path(), cwd, "abc", body, 10);
+            let err = find(d.path(), cwd, None).unwrap_err();
+            assert!(err.contains("nothing recorded yet"), "{body:?}: {err}");
+        }
     }
 
     #[test]
