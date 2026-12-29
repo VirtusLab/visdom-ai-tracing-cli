@@ -465,10 +465,7 @@ pub fn ended(
 /// What is said as attaching to session `id` begins.
 pub fn connecting(id: &str) -> String {
     let id = shown(id);
-    format!(
-        "Connecting to remote session {id} (its pod is started first if it is not running)… \
-         Ctrl-\\ detaches."
-    )
+    format!("Connecting to remote session {id} (its pod is started first if it is not running)…")
 }
 
 /// Attaches this terminal to remote session `id` until the developer

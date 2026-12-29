@@ -45,6 +45,8 @@ use crate::remote::shown;
 
 /// The key that detaches: Ctrl-\.
 pub const DETACH_KEY: u8 = 0x1c;
+/// What is said once [`DETACH_KEY`] works.
+const DETACH_HINT: &str = "Connected. Ctrl-\\ detaches.";
 /// The Orchestrator starts a pod that is not running and waits up to 120 s
 /// for it before it upgrades, so the handshake outlasts that.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(150);
@@ -1136,6 +1138,8 @@ pub fn attach(base: &str, token: &str, id: &str) -> Result<Ended, String> {
     let connection = connect(base, token, id)?;
     let _raw =
         RawMode::enter(0).map_err(|e| format!("could not put the terminal in raw mode ({e})"))?;
+    // Said only now: before raw mode the key would end `visdom`.
+    eprint!("{DETACH_HINT}\r\n");
     run_attached(connection, 0, &mut terminal_output(), &mut || {
         terminal_size(0)
     })

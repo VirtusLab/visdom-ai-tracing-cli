@@ -689,6 +689,18 @@ mod attach {
     }
 
     #[test]
+    fn the_detach_key_is_named_only_once_attached() {
+        let orchestrator = Orchestrator::start(None, |_, _| {});
+        let sb = Sandbox::new();
+        let on = attach_to(&sb, &orchestrator, &[FIRST]);
+        let (_, err) = on.finish();
+        let (before, after) = err.split_once("Connected.").expect("connected");
+        assert!(before.contains("Connecting to remote session"), "{err}");
+        assert!(!before.contains("Ctrl-"), "{err}");
+        assert!(after.starts_with(" Ctrl-\\ detaches."), "{err}");
+    }
+
+    #[test]
     fn attach_without_an_id_takes_the_only_active_session() {
         let only = r#"[{"id":"0195ffff-3333-7000-8000-000000000003","project_slug":"beta","title":"docs","pod_state":"ready","terminal_attached":false,"created_at":"2026-12-08T10:00:00Z"}]"#;
         // The list and the relay on one stand-in: the list is the "session".
