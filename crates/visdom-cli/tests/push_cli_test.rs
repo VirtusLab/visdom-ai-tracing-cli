@@ -15,7 +15,7 @@ use tempfile::TempDir;
 
 const PROJECTS: &str = "GET /api/v1/projects";
 const AGENTS: &str = "GET /api/v1/agents?project_id=P1&mode=agent";
-const UPLOAD: &str = "POST /api/v1/projects/P1/attachments";
+const UPLOAD: &str = "POST /api/v1/projects/P1/attachments?private=true";
 const CREATE: &str = "POST /api/v1/projects/P1/chat_sessions";
 
 const CHAT: &str = "0194aaaa-1111-7000-8000-000000000001";
@@ -41,6 +41,7 @@ fn orchestrator_token() -> String {
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
         .args(["-c", "user.name=Dev", "-c", "user.email=dev@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .current_dir(dir)
         .status()
@@ -98,7 +99,11 @@ fn transcript(sb: &Sandbox, cwd: &Path, id: &str, title: &str) {
 /// An Orchestrator with one project and one Claude Code agent that takes
 /// the upload and answers the chat's creation with `created`.
 fn orchestrator(created: &str) -> MockServer {
-    MockServer::start(&[
+    MockServer::start(&routes(created))
+}
+
+fn routes(created: &str) -> [(&str, u16, &str); 4] {
+    [
         (
             PROJECTS,
             200,
@@ -115,7 +120,7 @@ fn orchestrator(created: &str) -> MockServer {
             r#"{"kind":"file","storage_ref":"ATT1","filename":"handoff.tar.gz"}"#,
         ),
         (CREATE, 201, created),
-    ])
+    ]
 }
 
 fn created() -> String {
@@ -240,6 +245,42 @@ fn push_yes_uploads_the_bundle_and_creates_the_interactive_chat() {
     assert!(
         out.contains(&format!("visdom remote attach {CHAT}")),
         "{out}"
+    );
+}
+
+#[test]
+fn the_upload_and_the_chat_each_carry_the_login_as_it_is_then() {
+    let sb = Sandbox::new();
+    let repo = checkout();
+    let root = repo.path().canonicalize().unwrap();
+    transcript(&sb, &root, SESSION, "Fix the parser");
+    let token = |name: &str| jwt(serde_json::json!({"aud": ["orchestrator"], "jti": name}));
+    // The login renewed by another command while the project is looked up,
+    // and once more during the upload.
+    let saved = sb.config_root().join("visdom/credentials.json");
+    let renewed = |name: &str| {
+        sb.log_in("https://cp.example.com", &token(name));
+        fs::read_to_string(&saved).unwrap()
+    };
+    let (second, third) = (renewed("second"), renewed("third"));
+    let at = saved.clone();
+    let server = MockServer::start_with(&routes(&created()), move |route| match route {
+        PROJECTS => fs::write(&at, &second).unwrap(),
+        UPLOAD => fs::write(&at, &third).unwrap(),
+        _ => {}
+    });
+    let out = push(&sb, &server, &root, &["--yes"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let sent: Vec<_> = server
+        .requests()
+        .iter()
+        .map(|r| r.authorization.clone().unwrap())
+        .collect();
+    let bearer = |t: &str| format!("Bearer {t}");
+    assert_eq!(sent[0], bearer(&orchestrator_token()));
+    assert_eq!(
+        sent[2..],
+        [bearer(&token("second")), bearer(&token("third"))]
     );
 }
 

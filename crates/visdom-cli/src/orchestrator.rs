@@ -12,11 +12,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tracevault_cli::commands::auth::TokenOutput;
+use tracevault_cli::commands::auth::{Held, NoToken, TokenOutput};
 
 use crate::config::{RepoConfig, UserConfig};
 use crate::desktop::percent_encode;
 use crate::doctor::Environment;
+use crate::gateway::account_of;
 use crate::gateway::{parse, pick_named, NamedProject};
 
 /// The audience the Orchestrator requires in a token (its
@@ -36,9 +37,11 @@ pub const API_TIMEOUT: Duration = Duration::from_secs(20);
 /// Uploading a bundle of up to 25 MB.
 pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// A token with less than this left is refreshed first: it has to outlast an
-/// upload and the chat created after it.
-const MIN_TOKEN_SECONDS: i64 = 10 * 60;
+/// A token with less than this left is refreshed first. It has to last for
+/// the call it is read for, not for a whole command: a realm's tokens may live
+/// five minutes only, and asking for more would refresh every one of them.
+/// Before a call made long after, [`Orchestrator::logged_in_again`].
+const MIN_TOKEN_SECONDS: i64 = 60;
 
 /// The Orchestrator's own rules for a session's folder (`workdir`).
 const WORKDIR_MAX_BYTES: usize = 200;
@@ -133,6 +136,9 @@ pub struct ChatStatus {
     /// `Active`, `Completed`, `Failed`, …
     pub status: String,
     pub title: Option<String>,
+    /// Whether it is a remote session, and not a chat on the console's page.
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 fn lenient_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -153,11 +159,13 @@ pub struct Orchestrator {
 }
 
 /// Where [`connect`] read the login, and the Visdom instance (its
-/// `server_url`) that login was for.
+/// `server_url`) and account that login was for.
 #[derive(Clone)]
 struct LoginSource {
     cwd: std::path::PathBuf,
     server_url: String,
+    /// As [`account_of`] tells it; empty when it cannot.
+    account: String,
 }
 
 /// A call that did not succeed: the message, and the status and the
@@ -253,6 +261,8 @@ impl Orchestrator {
     ///
     /// A login made meanwhile to another Visdom instance is refused, and
     /// nothing is sent with it: its token is not this Orchestrator's to see.
+    /// So is one of another account: what was shown and confirmed (the
+    /// session's folder, say) was the first one's.
     pub async fn logged_in_again(&self) -> Result<Orchestrator, String> {
         let Some(from) = &self.login_from else {
             return Ok(Orchestrator::new(&self.base, &self.token));
@@ -260,6 +270,14 @@ impl Orchestrator {
         let login = checked_login(&from.cwd).await?;
         if !tracevault_cli::credentials::same_server(&login.server_url, &from.server_url) {
             return Err(changed_instance(&from.server_url, &login.server_url));
+        }
+        let account = account_of(&login.token);
+        if !from.account.is_empty() && !account.is_empty() && account != from.account {
+            return Err(
+                "your Visdom login changed to another account since this command began: run it \
+                 again to go on as that account"
+                    .to_string(),
+            );
         }
         Ok(Orchestrator {
             login_from: Some(from.clone()),
@@ -390,6 +408,8 @@ impl Orchestrator {
 
     /// Uploads a session bundle (`handoff.tar.gz`) to the project and
     /// returns its `storage_ref`, the `attachment_id` of a [`Handoff`].
+    /// Private: until its session exists only the uploader can open it (an
+    /// Orchestrator that does not know the parameter ignores it).
     pub async fn upload(&self, project_id: &str, bundle: Vec<u8>) -> Result<String, String> {
         #[derive(Deserialize)]
         struct Stored {
@@ -403,7 +423,9 @@ impl Orchestrator {
         let form = reqwest::multipart::Form::new().part("file", part);
         let request = self
             .http
-            .post(self.url(&format!("/api/v1/projects/{project_id}/attachments")))
+            .post(self.url(&format!(
+                "/api/v1/projects/{project_id}/attachments?private=true"
+            )))
             .multipart(form);
         let body = self
             .send(step, UPLOAD_TIMEOUT, request)
@@ -593,55 +615,26 @@ pub fn check_login(login: &TokenOutput) -> Result<(), String> {
 /// the token and the address it is for, from one reading of the
 /// credentials.
 pub async fn checked_login(cwd: &Path) -> Result<TokenOutput, String> {
-    let login = tracevault_cli::commands::auth::token(cwd, MIN_TOKEN_SECONDS)
+    let login = tracevault_cli::commands::auth::token_or_held(cwd, MIN_TOKEN_SECONDS)
         .await
-        .map_err(|why| login_failure(held_credential(cwd), &why))?;
+        .map_err(|e| login_failure(&e))?;
     check_login(&login)?;
     Ok(login)
 }
 
-/// The credential that applies in a folder, as far as the Orchestrator
-/// cares.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Held {
-    /// No login and no key.
-    Nothing,
-    /// An API key (`VISDOM_API_KEY`, `TRACEVAULT_API_KEY` or `api_key` in
-    /// `.visdom/tracing.toml`), which the Orchestrator never takes.
-    ApiKey,
-    /// A Visdom account login.
-    Account,
-    /// The credentials could not be read.
-    Unknown,
-}
-
-/// The credential that applies in `cwd`.
-fn held_credential(cwd: &Path) -> Held {
-    use tracevault_cli::credentials::Credential;
-    let root = tracevault_cli::paths::resolve_project_root(cwd).root;
-    match tracevault_cli::credentials::resolve_login_quiet(&root) {
-        Ok(login) => match login.credential {
-            None => Held::Nothing,
-            Some(Credential::ApiKey(_)) => Held::ApiKey,
-            Some(Credential::Keycloak(_)) => Held::Account,
-        },
-        Err(_) => Held::Unknown,
-    }
-}
-
-/// What to say when the login gives no token, by the credential `held`.
+/// What to say when the login gives no token, by the credential held.
 /// An API key is refused as [`check_login`] refuses it, whatever kept it
 /// from giving a token (a missing server URL, say): setting that would not
 /// help. With nothing, how to log in, and not the tracing commands' "or set
-/// VISDOM_API_KEY": the Orchestrator takes no API key. Otherwise `why`.
-pub fn login_failure(held: Held, why: &str) -> String {
+/// VISDOM_API_KEY": the Orchestrator takes no API key. Otherwise why.
+fn login_failure(NoToken { held, message }: &NoToken) -> String {
     match held {
         Held::ApiKey => API_KEY_REFUSED.to_string(),
         Held::Nothing => "the Orchestrator needs a Visdom account login, and you are not logged \
                           in: run `visdom login --server-url <Control Plane address>`"
             .to_string(),
         Held::Account | Held::Unknown => {
-            format!("the Orchestrator needs a Visdom account login: {why}")
+            format!("the Orchestrator needs a Visdom account login: {message}")
         }
     }
 }
@@ -678,6 +671,7 @@ pub fn connect(
         login_from: Some(LoginSource {
             cwd: env.cwd.clone(),
             server_url: login.server_url.clone(),
+            account: account_of(&login.token),
         }),
         ..Orchestrator::new(&url, &login.token)
     })
@@ -857,7 +851,7 @@ mod tests {
 
     const PROJECTS: &str = "GET /api/v1/projects";
     const AGENTS: &str = "GET /api/v1/agents?project_id=P1&mode=agent";
-    const UPLOAD: &str = "POST /api/v1/projects/P1/attachments";
+    const UPLOAD: &str = "POST /api/v1/projects/P1/attachments?private=true";
     const CREATE: &str = "POST /api/v1/projects/P1/chat_sessions";
     const INTERACTIVE: &str = "GET /api/v1/chat_sessions/interactive";
 
@@ -1236,9 +1230,16 @@ mod tests {
         assert!(!err.contains("error sending request"), "{err}");
     }
 
+    fn failure(held: Held, message: &str) -> String {
+        login_failure(&NoToken {
+            held,
+            message: message.to_string(),
+        })
+    }
+
     #[test]
     fn no_login_at_all_says_how_to_log_in_and_not_to_use_an_api_key() {
-        let err = login_failure(
+        let err = failure(
             Held::Nothing,
             "Not logged in to Visdom. Run `visdom login` (or set X).",
         );
@@ -1251,7 +1252,7 @@ mod tests {
 
     #[test]
     fn an_api_key_that_gives_no_token_is_refused_as_an_api_key() {
-        let err = login_failure(
+        let err = failure(
             Held::ApiKey,
             "No Visdom server URL is configured for this credential: set VISDOM_SERVER_URL",
         );
@@ -1265,7 +1266,7 @@ mod tests {
     #[test]
     fn a_login_that_gives_no_token_says_why() {
         for held in [Held::Account, Held::Unknown] {
-            let err = login_failure(held, "the session ran out");
+            let err = failure(held, "the session ran out");
             assert_eq!(
                 err,
                 "the Orchestrator needs a Visdom account login: the session ran out"
@@ -1357,7 +1358,8 @@ mod tests {
             o.chat_session("C1").await.unwrap(),
             Some(ChatStatus {
                 status: "Completed".into(),
-                title: Some("t".into())
+                title: Some("t".into()),
+                interactive: true,
             })
         );
         // The mock answers 404 for any route it was not given.

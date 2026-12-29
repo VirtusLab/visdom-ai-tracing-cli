@@ -63,8 +63,9 @@ pub fn state(session: &RemoteSession) -> &'static str {
 
 /// Each session's id as `ps` shows it: its first [`SHORT_ID_MIN`]
 /// characters, or as many more as it takes for no other id to start the
-/// same way.
+/// same way, in any case: [`resolve`] tells none apart by case.
 pub fn short_ids(sessions: &[RemoteSession]) -> Vec<String> {
+    let lower: Vec<String> = sessions.iter().map(|s| s.id.to_ascii_lowercase()).collect();
     sessions
         .iter()
         .enumerate()
@@ -73,10 +74,11 @@ pub fn short_ids(sessions: &[RemoteSession]) -> Vec<String> {
             (SHORT_ID_MIN.min(chars.len())..=chars.len())
                 .map(|n| chars[..n].iter().collect::<String>())
                 .find(|prefix| {
-                    sessions
+                    let prefix = prefix.to_ascii_lowercase();
+                    lower
                         .iter()
                         .enumerate()
-                        .all(|(j, other)| j == i || !other.id.starts_with(prefix.as_str()))
+                        .all(|(j, other)| j == i || !other.starts_with(&prefix))
                 })
                 .unwrap_or_else(|| session.id.clone())
         })
@@ -113,13 +115,30 @@ pub fn shown(text: &str) -> String {
     }
 }
 
+/// A session's id as an argument in a command to copy: quoted for the shell
+/// when it holds anything but what an id is made of, for it may come from the
+/// server.
+pub fn as_argument(id: &str) -> String {
+    let id = shown(id);
+    if !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+    {
+        id
+    } else {
+        format!("'{}'", id.replace('\'', r"'\''"))
+    }
+}
+
 /// `visdom remote ps`: one row per session, the title last as it may hold
 /// spaces.
 pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
     if sessions.is_empty() {
         return "No remote sessions.\n".to_string();
     }
-    let ids = short_ids(sessions);
+    let ids: Vec<String> = short_ids(sessions).iter().map(|id| shown(id)).collect();
+    let projects: Vec<String> = sessions.iter().map(|s| shown(&s.project_slug)).collect();
     let ages: Vec<String> = sessions
         .iter()
         .map(|s| age_since(&s.created_at, now))
@@ -127,11 +146,8 @@ pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
     let width = |header: &str, cells: &mut dyn Iterator<Item = usize>| {
         cells.max().unwrap_or(0).max(header.len())
     };
-    let iw = width("ID", &mut ids.iter().map(String::len));
-    let pw = width(
-        "PROJECT",
-        &mut sessions.iter().map(|s| s.project_slug.chars().count()),
-    );
+    let iw = width("ID", &mut ids.iter().map(|id| id.chars().count()));
+    let pw = width("PROJECT", &mut projects.iter().map(|p| p.chars().count()));
     let sw = width("STATE", &mut sessions.iter().map(|s| state(s).len()));
     let aw = width("AGE", &mut ages.iter().map(String::len));
     let row = |id: &str, project: &str, state: &str, attached: &str, age: &str, title: &str| {
@@ -145,7 +161,7 @@ pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
         };
         out.push_str(&row(
             &ids[i],
-            &s.project_slug,
+            &projects[i],
             state(s),
             if s.terminal_attached { "yes" } else { "no" },
             &ages[i],
@@ -185,11 +201,11 @@ pub fn resolve(active: &[RemoteSession], wanted: &str) -> Result<String, String>
     if active.is_empty() {
         return Err("you have no active remote session".to_string());
     }
-    let shown = short_ids(active);
+    let short = short_ids(active);
     let named = |which: &[usize]| {
         which
             .iter()
-            .map(|&i| shown[i].as_str())
+            .map(|&i| shown(&short[i]))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -248,6 +264,9 @@ pub async fn stop_target(
         return match orchestrator.chat_session(wanted).await? {
             None => Err(format!(
                 "the Orchestrator has no remote session {wanted} of yours"
+            )),
+            Some(s) if !s.interactive => Err(format!(
+                "{wanted} is a chat, not a remote session: end it on its page in the Orchestrator"
             )),
             Some(s) if s.status != "Active" => Err(format!(
                 "remote session {wanted} is not active ({}): there is nothing to stop",
@@ -327,6 +346,7 @@ fn stop_question(id: &str, title: Option<&str>) -> String {
         .filter(|t| !t.is_empty())
         .map(|t| format!(" ({})", shown(t)))
         .unwrap_or_default();
+    let id = shown(id);
     format!("Stop remote session {id}{title}? Its pod is stopped and the session ends.")
 }
 
@@ -386,10 +406,14 @@ pub fn stop(
         return Err(RemoteError::Usage(STOP_NEEDS_ID.to_string()));
     }
     let consent = consent(yes, terminal, STOP_NEEDS_TERMINAL)?;
-    let orchestrator = orchestrator::connect(env, runtime)?;
+    let mut orchestrator = orchestrator::connect(env, runtime)?;
     let (id, title) = runtime.block_on(stop_target(&orchestrator, wanted))?;
-    if consent == Consent::Ask && !ask(&id, title.as_deref()) {
-        return Ok(Stopped::Declined);
+    if consent == Consent::Ask {
+        if !ask(&id, title.as_deref()) {
+            return Ok(Stopped::Declined);
+        }
+        // The answer may have come after the token expired.
+        orchestrator = runtime.block_on(orchestrator.logged_in_again())?;
     }
     runtime.block_on(orchestrator.complete_chat(&id))?;
     Ok(Stopped::Completed(id))
@@ -424,18 +448,18 @@ pub fn ended(
 ) -> Result<String, RemoteError> {
     use crate::terminal::Ended;
     // The id may come from the server (`visdom push --attach`).
-    let id = shown(id);
+    let (id, argument) = (shown(id), as_argument(id));
     match how {
         Ended::Detached => Ok(format!(
             "Detached; remote session {id} keeps running in its pod. Back with: visdom remote \
-             attach {id}"
+             attach {argument}"
         )),
         Ended::TakenOver => Ok(format!(
             "Detached: another terminal attached to remote session {id}."
         )),
         Ended::LocalOutput(why) => Err(RemoteError::Failed(format!(
             "the remote session's output could not be written here ({why}); remote session {id} \
-             keeps running in its pod: attach again with `visdom remote attach {id}`"
+             keeps running in its pod: attach again with `visdom remote attach {argument}`"
         ))),
         Ended::Closed(_) if status.is_ok_and(|s| s.is_some_and(|s| s != "Active")) => Ok(format!(
             "Remote session {id} ended ({}).",
@@ -448,7 +472,7 @@ pub fn ended(
             };
             Err(RemoteError::Failed(format!(
                 "{why}; remote session {id} may still be running: attach again with `visdom \
-                 remote attach {id}`{unknown}"
+                 remote attach {argument}`{unknown}"
             )))
         }
     }
@@ -457,10 +481,7 @@ pub fn ended(
 /// What is said as attaching to session `id` begins.
 pub fn connecting(id: &str) -> String {
     let id = shown(id);
-    format!(
-        "Connecting to remote session {id} (its pod is started first if it is not running)… \
-         Ctrl-\\ detaches."
-    )
+    format!("Connecting to remote session {id} (its pod is started first if it is not running)…")
 }
 
 /// Attaches this terminal to remote session `id` until the developer
@@ -628,7 +649,11 @@ mod tests {
     #[tokio::test]
     async fn stopping_a_full_id_that_is_not_active_names_its_status() {
         let look = format!("GET /api/v1/chat_sessions/{FULL_ID}");
-        let server = MockServer::start(&[(&look, 200, r#"{"status":"Completed","title":"t"}"#)]);
+        let server = MockServer::start(&[(
+            &look,
+            200,
+            r#"{"status":"Completed","title":"t","interactive":true}"#,
+        )]);
         let orchestrator = Orchestrator::new(&server.url, "t");
         assert_eq!(
             stop_target(&orchestrator, FULL_ID).await.unwrap_err(),
@@ -639,7 +664,7 @@ mod tests {
         let server = MockServer::start(&[(
             &format!("GET /api/v1/chat_sessions/{FULL_ID}"),
             200,
-            r#"{"status":"Active","title":"fix it"}"#,
+            r#"{"status":"Active","title":"fix it","interactive":true}"#,
         )]);
         let orchestrator = Orchestrator::new(&server.url, "t");
         assert_eq!(
@@ -654,6 +679,20 @@ mod tests {
             stop_target(&orchestrator, FULL_ID).await.unwrap_err(),
             format!("the Orchestrator has no remote session {FULL_ID} of yours")
         );
+    }
+
+    #[tokio::test]
+    async fn a_full_id_of_a_chat_that_is_not_a_remote_session_is_not_stopped() {
+        let look = format!("GET /api/v1/chat_sessions/{FULL_ID}");
+        for body in [
+            r#"{"status":"Active","title":"t","interactive":false}"#,
+            r#"{"status":"Active","title":"t"}"#,
+        ] {
+            let server = MockServer::start(&[(&look, 200, body)]);
+            let orchestrator = Orchestrator::new(&server.url, "t");
+            let err = stop_target(&orchestrator, FULL_ID).await.unwrap_err();
+            assert!(err.contains("not a remote session"), "{err}");
+        }
     }
 
     #[tokio::test]
@@ -719,6 +758,19 @@ mod tests {
             plain(&said) && said.contains(r"\u{1b}[2J\r\nfake"),
             "{said:?}"
         );
+    }
+
+    #[test]
+    fn an_id_in_a_command_to_copy_is_one_word_to_the_shell() {
+        assert_eq!(as_argument(FULL_ID), FULL_ID);
+        for id in ["", "a b", "$(touch x)", "`x`;y", "it's", "\n$(x)", "a\"b"] {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &format!("printf '%s|' {}", as_argument(id))])
+                .output()
+                .unwrap();
+            let words = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(words, format!("{}|", shown(id)), "{id:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -857,6 +909,12 @@ mod tests {
             short_ids(&rows),
             ["0194aaaa-1", "0194aaaa-2", "0195ffff", "abc"]
         );
+        // Told apart as `resolve` does, which takes any case.
+        let cased = [session("0194AAAA-1"), session("0194aaaa-2")];
+        assert_eq!(short_ids(&cased), ["0194AAAA-1", "0194aaaa-2"]);
+        for (short, s) in short_ids(&cased).iter().zip(&cased) {
+            assert_eq!(resolve(&cased, short).unwrap(), s.id);
+        }
         // The same id twice cannot be shortened.
         let twice = [session("0194aaaa-1111"), session("0194aaaa-1111")];
         assert_eq!(short_ids(&twice), ["0194aaaa-1111", "0194aaaa-1111"]);
@@ -928,6 +986,25 @@ mod tests {
             "{}",
             shown("fix the build")
         );
+    }
+
+    #[test]
+    fn ids_and_projects_cannot_steer_the_terminal_or_forge_rows() {
+        let mut forged = session("0194\r\n\x1b[2Jx");
+        forged.project_slug = "al\npha\x1b[H".into();
+        let sessions = [forged, session("0195ffff-1111")];
+        let table = ps_table(&sessions, at("2026-12-08T10:02:05Z"));
+        assert!(!table.contains(['\x1b', '\r']), "{table:?}");
+        assert_eq!(table.lines().count(), 3, "{table}");
+        let said = [
+            resolve(&sessions, "zz").unwrap_err(),
+            stop_question(&sessions[0].id, None),
+        ];
+        for text in said {
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+        }
+        // The id itself is kept for the calls made with it.
+        assert_eq!(resolve(&sessions, "0194").unwrap(), sessions[0].id);
     }
 
     #[test]

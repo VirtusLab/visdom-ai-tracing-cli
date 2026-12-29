@@ -15,7 +15,7 @@ use tempfile::TempDir;
 
 const PROJECTS: &str = "GET /api/v1/projects";
 const AGENTS: &str = "GET /api/v1/agents?project_id=P1&mode=agent";
-const UPLOAD: &str = "POST /api/v1/projects/P1/attachments";
+const UPLOAD: &str = "POST /api/v1/projects/P1/attachments?private=true";
 const CREATE: &str = "POST /api/v1/projects/P1/chat_sessions";
 
 const CHAT: &str = "0194aaaa-1111-7000-8000-000000000002";
@@ -45,6 +45,7 @@ fn token() -> String {
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
         .args(["-c", "user.name=Dev", "-c", "user.email=dev@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .current_dir(dir)
         .status()
@@ -132,6 +133,31 @@ fn uploaded(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
             (name, data)
         })
         .collect()
+}
+
+#[test]
+fn a_login_of_another_account_made_meanwhile_sends_nothing() {
+    let sb = Sandbox::new();
+    let repo = checkout();
+    // Another account on the same instance, logged in while the agent is
+    // looked up.
+    let other = jwt(serde_json::json!({
+        "aud": ["orchestrator"], "preferred_username": "anna", "sub": "9a8b7c6d",
+    }));
+    let saved = sb.config_root().join("visdom/credentials.json");
+    sb.log_in("https://cp.example.com", &other);
+    let login = fs::read_to_string(&saved).unwrap();
+    let server = orchestrator_with(move |route| {
+        if route == AGENTS {
+            fs::write(&saved, &login).unwrap();
+        }
+    });
+    let out = start(&sb, &server, repo.path(), &["--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("another account"), "{}", stderr(&out));
+    assert_eq!(server.routes(), [PROJECTS, AGENTS]);
 }
 
 #[test]

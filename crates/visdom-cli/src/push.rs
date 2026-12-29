@@ -446,10 +446,10 @@ fn built_in(
 /// chat from it. Nothing is uploaded when the folder is refused, the bundle
 /// cannot be built or the answer is no.
 ///
-/// The answer may come long after the login was read, its token expired
-/// by then: once the developer says yes, `orchestrator` becomes one with
-/// the login read again ([`Orchestrator::logged_in_again`]), which the
-/// upload, the chat and whatever follows use.
+/// Packing, the answer and the upload may each take longer than the token
+/// has left: before the upload and before the chat is created,
+/// `orchestrator` becomes one with the login read again
+/// ([`Orchestrator::logged_in_again`]), which whatever follows uses.
 pub fn send(
     runtime: &tokio::runtime::Runtime,
     orchestrator: &mut Orchestrator,
@@ -496,13 +496,12 @@ pub fn send(
         "{}",
         summary(url, &project.slug, &agent, local, &workdir, Some(size))
     );
-    if consent == Consent::Ask {
-        if !ask() {
-            return Ok(Pushed::Declined);
-        }
-        *orchestrator = runtime.block_on(orchestrator.logged_in_again())?;
+    if consent == Consent::Ask && !ask() {
+        return Ok(Pushed::Declined);
     }
+    *orchestrator = runtime.block_on(orchestrator.logged_in_again())?;
     let attachment_id = runtime.block_on(orchestrator.upload(&project.id, bundle))?;
+    *orchestrator = runtime.block_on(orchestrator.logged_in_again())?;
     let handoff = Handoff {
         attachment_id,
         workdir,
@@ -521,17 +520,18 @@ pub fn send(
 pub fn created(base: &str, id: &str) -> String {
     // The page from the id as it is, escaped once as a whole.
     let page = shown(&orchestrator::chat_url(base, id));
-    let id = shown(id);
-    format!("Remote session {id}: {page}\nAttach to it with: visdom remote attach {id}\n")
+    let (id, argument) = (shown(id), remote::as_argument(id));
+    format!("Remote session {id}: {page}\nAttach to it with: visdom remote attach {argument}\n")
 }
 
 /// The error for a chat whose pod did not start.
 pub fn pod_not_started(base: &str, id: &str, why: &str) -> String {
     let page = shown(&orchestrator::chat_url(base, id));
-    let id = shown(id);
+    let (id, argument) = (shown(id), remote::as_argument(id));
     format!(
         "remote session {id} was created, but its pod did not start: {}. Retry from its page \
-         ({page}) or with `visdom remote attach {id}`, or end it with `visdom remote stop {id}`",
+         ({page}) or with `visdom remote attach {argument}`, or end it with `visdom remote stop \
+         {argument}`",
         shown(why),
     )
 }
@@ -1095,7 +1095,7 @@ mod tests {
 
     const PROJECTS: &str = "GET /api/v1/projects";
     const AGENTS: &str = "GET /api/v1/agents?project_id=P1&mode=agent";
-    const UPLOAD: &str = "POST /api/v1/projects/P1/attachments";
+    const UPLOAD: &str = "POST /api/v1/projects/P1/attachments?private=true";
     const CREATE: &str = "POST /api/v1/projects/P1/chat_sessions";
 
     const ROUTES: [(&str, u16, &str); 4] = [
@@ -1440,11 +1440,21 @@ mod tests {
             created("https://o.example.com", forged),
             format!(
                 "Remote session \"C1\\u{{1b}}[2J\": {page}\n\
-                 Attach to it with: visdom remote attach \"C1\\u{{1b}}[2J\"\n"
+                 Attach to it with: visdom remote attach '\"C1\\u{{1b}}[2J\"'\n"
             )
         );
         let msg = pod_not_started("https://o.example.com", forged, "quota exceeded");
         assert!(msg.contains(&format!("({page})")), "{msg}");
+    }
+
+    #[test]
+    fn an_id_the_shell_would_read_is_quoted_in_the_commands_to_copy() {
+        let id = "C1; $(touch x)";
+        let text = created("https://o.example.com", id);
+        assert!(text.ends_with(&format!("remote attach '{id}'\n")), "{text}");
+        let msg = pod_not_started("https://o.example.com", id, "quota exceeded");
+        assert!(msg.contains(&format!("remote attach '{id}'`")), "{msg}");
+        assert!(msg.contains(&format!("remote stop '{id}'`")), "{msg}");
     }
 
     #[test]
