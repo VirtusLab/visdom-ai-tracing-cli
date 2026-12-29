@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
-use super::checkout::{fingerprint, git_run, Checkout};
+use super::checkout::{fingerprint, git_run, is_captured, shown_path, Checkout};
 use super::transcript::{linked, Transcript};
 
 pub const MAX_BUNDLE_BYTES: u64 = 25 * 1024 * 1024;
@@ -377,7 +377,8 @@ impl Write for Capped {
 /// Builds `out_dir/handoff.tar.gz` from the checkout and, for `visdom push`,
 /// the session; `visdom remote start` sends the checkout alone. Refuses a
 /// bundle over `MAX_BUNDLE_BYTES` compressed. The archive is its owner's
-/// alone to read, and is there only once it is whole and checked.
+/// alone to read, and is there only once it is whole and checked. Refuses an
+/// `out_dir` whose files are part of the checkout.
 pub fn build(
     checkout: &Checkout,
     session: Option<Session>,
@@ -410,6 +411,15 @@ fn build_within(
     // relative folder would be taken from there, and the rest from here.
     let out_dir = std::path::absolute(out_dir)
         .map_err(|e| format!("cannot use {}: {e}", out_dir.display()))?;
+    // The archive would be a new file of the checkout, which would then
+    // never be the one that was read.
+    if is_captured(&checkout.root, &out_dir) {
+        return Err(BuildError::Failed(format!(
+            "the bundle cannot be made in {}, which is part of the checkout it is made from: \
+             set TMPDIR to a folder outside it",
+            shown_path(&out_dir)
+        )));
+    }
     let staging = staging(&out_dir)
         .map_err(|e| format!("cannot make a folder in {}: {e}", out_dir.display()))?;
     let packed = pack(checkout, session, staging.path(), limit);
@@ -1138,6 +1148,20 @@ mod tests {
         }
         // Nothing but the archive is added.
         assert_eq!(fs::read_dir(out.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_folder_that_is_part_of_the_checkout_is_refused_and_an_ignored_one_is_not() {
+        let dir = repo();
+        fs::write(dir.path().join(".gitignore"), "ignored/\n").unwrap();
+        for name in ["tmp", "ignored"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let c = capture(dir.path()).unwrap();
+        let err = build(&c, None, &dir.path().join("tmp")).unwrap_err();
+        assert!(err.to_string().contains("set TMPDIR"), "{err}");
+        assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
+        build(&c, None, &dir.path().join("ignored")).unwrap();
     }
 
     #[cfg(unix)]

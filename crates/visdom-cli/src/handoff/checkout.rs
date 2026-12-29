@@ -97,6 +97,27 @@ pub(super) fn fingerprint(root: &Path) -> Result<Fingerprint, String> {
     work_tree(root).map(|tree| tree.fingerprint)
 }
 
+/// Whether a file made in `dir` would be one of the checkout at `root`: `dir`
+/// is inside it and not ignored.
+pub(super) fn is_captured(root: &Path, dir: &Path) -> bool {
+    let (Ok(root), Ok(dir)) = (root.canonicalize(), dir.canonicalize()) else {
+        return false;
+    };
+    // Named as a file in it: a pattern that ends in `/` ignores what is in
+    // the folder.
+    dir.starts_with(&root)
+        && git_run(
+            &root,
+            &[
+                OsStr::new("check-ignore"),
+                "-q".as_ref(),
+                "--".as_ref(),
+                dir.join("handoff").as_os_str(),
+            ],
+        )
+        .is_err()
+}
+
 /// How `git status` lists a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Listed {
