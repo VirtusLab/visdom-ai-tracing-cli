@@ -25,7 +25,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 
 use super::checkout::{fingerprint, git_run, Checkout};
-use super::transcript::Transcript;
+use super::transcript::{linked, Transcript};
 
 pub const MAX_BUNDLE_BYTES: u64 = 25 * 1024 * 1024;
 
@@ -303,7 +303,11 @@ fn untracked_tar(
 
 /// Adds the transcript's side folder as `name`, its `.jsonl` files cut to
 /// complete lines: subagents may still be writing them.
+/// A folder that is a symbolic link is refused: it leads out of the session's.
 fn append_side_dir<W: Write>(tar: &mut tar::Builder<W>, name: &Path, dir: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(dir)?.is_symlink() {
+        return Err(io::Error::other(linked(dir)));
+    }
     tar.append_dir(name, dir)?;
     let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
@@ -1082,6 +1086,22 @@ mod tests {
         }
         let copied = fs::metadata(&written).map_or(0, |m| m.len());
         assert!(copied < 256 * 1024, "{copied} bytes copied");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_side_folder_that_is_a_symlink_is_not_packed() {
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let private = tempfile::tempdir().unwrap();
+        fs::write(private.path().join("secret"), "s").unwrap();
+        let mut t = transcript(out.path(), b"{}\n");
+        let side = out.path().join("sess-1");
+        std::os::unix::fs::symlink(private.path(), &side).unwrap();
+        t.side_dir = Some(side);
+        let err = build(&c, with(&t, dir.path()), out.path()).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
     }
 
     #[test]

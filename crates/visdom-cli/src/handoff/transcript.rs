@@ -142,12 +142,20 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// The transcript `id` in `folder` as it is now. Refuses one with no complete
-/// record: there is no conversation to resume.
+/// The transcript `id` in `folder` as it is now. Refuses one that is, or
+/// whose side folder is, a symbolic link: it would lead to files that are
+/// not this session's. Refuses one with no complete record too: there is no
+/// conversation to resume.
 fn read(folder: &Path, id: String) -> Result<Transcript, String> {
     let jsonl = folder.join(format!("{id}.jsonl"));
     let cannot_read = |e: io::Error| format!("cannot read {}: {e}", jsonl.display());
+    if is_symlink(&jsonl) {
+        return Err(linked(&jsonl));
+    }
     let side = folder.join(&id);
+    if is_symlink(&side) {
+        return Err(linked(&side));
+    }
     let Records {
         title,
         size,
@@ -166,6 +174,18 @@ fn read(folder: &Path, id: String) -> Result<Transcript, String> {
         title,
         size,
     })
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+}
+
+/// Why a symbolic link in place of a session's files is refused.
+pub(super) fn linked(path: &Path) -> String {
+    format!(
+        "{} is a symbolic link, which visdom does not follow out of the session's folder",
+        shown_path(path)
+    )
 }
 
 /// Whether a transcript's file stem is a session id Claude Code writes (a
@@ -353,6 +373,25 @@ mod tests {
             assert_eq!(find(d.path(), ours, wanted).unwrap().id, "9b-ours");
         }
         assert_eq!(find(d.path(), theirs, None).unwrap().id, "9b-theirs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_in_place_of_the_side_folder_or_the_transcript_is_refused() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/w/repo");
+        let private = tempfile::tempdir().unwrap();
+        fs::write(private.path().join("secret"), "{}\n").unwrap();
+        let jsonl = session(d.path(), cwd, "abc", "{}\n", 10);
+        symlink(private.path(), jsonl.with_extension("")).unwrap();
+        let err = find(d.path(), cwd, None).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        fs::remove_file(jsonl.with_extension("")).unwrap();
+        fs::remove_file(&jsonl).unwrap();
+        symlink(private.path().join("secret"), &jsonl).unwrap();
+        let err = read(jsonl.parent().unwrap(), "abc".into()).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
     }
 
     #[test]
