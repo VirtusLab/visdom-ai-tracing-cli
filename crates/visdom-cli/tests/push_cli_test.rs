@@ -15,7 +15,7 @@ use tempfile::TempDir;
 
 const PROJECTS: &str = "GET /api/v1/projects";
 const AGENTS: &str = "GET /api/v1/agents?project_id=P1&mode=agent";
-const UPLOAD: &str = "POST /api/v1/projects/P1/attachments";
+const UPLOAD: &str = "POST /api/v1/projects/P1/attachments?private=true";
 const CREATE: &str = "POST /api/v1/projects/P1/chat_sessions";
 
 const CHAT: &str = "0194aaaa-1111-7000-8000-000000000001";

@@ -183,6 +183,11 @@ impl Sandbox {
     /// Log this sandbox in to the tracing server at `server_url` with a
     /// Visdom account whose access token is `token` (valid for an hour).
     pub fn log_in(&self, server_url: &str, token: &str) {
+        self.log_in_for(server_url, token, 3600);
+    }
+
+    /// [`Sandbox::log_in`], the access token valid for `seconds`.
+    pub fn log_in_for(&self, server_url: &str, token: &str, seconds: u64) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -195,7 +200,7 @@ impl Sandbox {
                 "client_id": "visdom-cli",
                 "refresh_token": "refresh",
                 "access_token": token,
-                "access_expires_at": now + 3600,
+                "access_expires_at": now + seconds,
             },
         });
         let path = self.config_root().join("visdom/credentials.json");

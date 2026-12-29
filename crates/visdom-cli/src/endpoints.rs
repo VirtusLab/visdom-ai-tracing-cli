@@ -45,10 +45,13 @@ impl Endpoints {
                 user.gateway.url.clone(),
                 suite.ai_gateway_url.clone(),
             ]),
-            orchestrator_url: configured_orchestrator(env.orchestrator_url.clone(), user)
-                .map(|(url, _)| url)
-                .or_else(|| suite.orchestrator_url.clone())
-                .map(|url| url.trim_end_matches('/').to_string()),
+            // One set here that is not an address is left out: the commands
+            // that use the Orchestrator refuse it.
+            orchestrator_url: match configured_orchestrator(env.orchestrator_url.clone(), user) {
+                Some((url, _)) => Some(url).filter(|url| is_http_url(url)),
+                None => suite.orchestrator_url.clone(),
+            }
+            .map(|url| url.trim_end_matches('/').to_string()),
             bazaar_mcp_url: resolve_bazaar_url(env.bazaar_url.clone(), user, &Ok(suite))
                 .ok()
                 .flatten(),

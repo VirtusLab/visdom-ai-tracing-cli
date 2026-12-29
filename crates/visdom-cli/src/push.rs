@@ -914,7 +914,7 @@ mod tests {
 
     const PROJECTS: &str = "GET /api/v1/projects";
     const AGENTS: &str = "GET /api/v1/agents?project_id=P1&mode=agent";
-    const UPLOAD: &str = "POST /api/v1/projects/P1/attachments";
+    const UPLOAD: &str = "POST /api/v1/projects/P1/attachments?private=true";
     const CREATE: &str = "POST /api/v1/projects/P1/chat_sessions";
 
     const ROUTES: [(&str, u16, &str); 4] = [

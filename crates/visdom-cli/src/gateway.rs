@@ -501,6 +501,15 @@ pub fn pick_project(configured: Option<&str>, open: &[OpenProject]) -> Result<Op
     )
 }
 
+/// What to save so that [`pick_project`] finds `project` among `open` again:
+/// its slug, or its id when the slug names another one (as its id).
+pub fn saved_project<'a>(project: &'a OpenProject, open: &[OpenProject]) -> &'a str {
+    match pick_project(Some(&project.slug), open) {
+        Ok(found) if found.id == project.id => &project.slug,
+        _ => &project.id,
+    }
+}
+
 /// The model alias an agent should ask for: the configured one, else the
 /// first alias that looks made for that agent, else none (the agent's own
 /// default, which the project must then allow).
@@ -1157,6 +1166,18 @@ mod tests {
             err.contains("`Team`") && err.contains("three, four"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn the_project_saved_is_the_one_found_again() {
+        // The first one's slug is the second one's id.
+        let open = [project("p-1", "p-2"), project("p-2", "beta")];
+        assert_eq!(saved_project(&open[0], &open), "p-1");
+        assert_eq!(saved_project(&open[1], &open), "beta");
+        for chosen in &open {
+            let saved = saved_project(chosen, &open);
+            assert_eq!(pick_project(Some(saved), &open).unwrap().id, chosen.id);
+        }
     }
 
     #[test]
