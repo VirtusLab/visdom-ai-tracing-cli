@@ -384,7 +384,10 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
             shown_path(nested)
         ));
     }
-    let branch = git_text(&root, &["symbolic-ref", "--short", "-q", "HEAD"]);
+    // Whole, not `--short`: that says `heads/<branch>` when a tag has the
+    // branch's name.
+    let branch = git_text(&root, &["symbolic-ref", "-q", "HEAD"])
+        .and_then(|head| head.strip_prefix("refs/heads/").map(str::to_string));
     let upstream = git_text(
         &root,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
@@ -589,6 +592,21 @@ pub(super) mod tests {
                 "branch remote {remote:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_branch_with_a_tag_of_its_name_keeps_its_name() {
+        let dir = repo();
+        let p = dir.path();
+        run(p, &["remote", "add", "up", "git@github.com:o/up.git"]);
+        run(p, &["checkout", "-q", "-b", "release"]);
+        run(p, &["config", "branch.release.remote", "up"]);
+        run(p, &["tag", "release"]);
+        let c = capture(p).unwrap();
+        assert_eq!(c.branch.as_deref(), Some("release"));
+        assert_eq!(c.remote_url.as_deref(), Some("git@github.com:o/up.git"));
+        let out = tempfile::tempdir().unwrap();
+        super::super::bundle::build(&c, None, out.path()).unwrap();
     }
 
     #[test]
