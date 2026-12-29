@@ -239,6 +239,7 @@ fn auth_token_json_prints_only_the_object() {
             "server_url": "https://ci.example.com",
             "tracing_url": "https://ci.example.com",
             "kind": "api_key",
+            "email": null,
         })
     );
 }
