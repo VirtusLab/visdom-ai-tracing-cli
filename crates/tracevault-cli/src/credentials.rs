@@ -658,8 +658,8 @@ pub fn resolve_credentials_quiet(
 
 #[allow(clippy::type_complexity)]
 /// What a command runs with, from one reading of the credentials file: the
-/// tracing server, the credential for it, and the Control Plane of the login
-/// the credential came from.
+/// tracing server, the credential for it, and the Control Plane and the user
+/// of the login the credential came from.
 #[derive(Debug)]
 pub struct ResolvedLogin {
     pub server_url: Option<String>,
@@ -668,6 +668,11 @@ pub struct ResolvedLogin {
     /// credential is not that login's (a key from the environment or a
     /// repo's config) and for a login given a tracing server.
     pub control_plane_url: Option<String>,
+    /// Who the credential's login is, as `login` saved it. `None` unless the
+    /// credential is the saved login's session: a key says nothing about who
+    /// uses it, wherever it comes from, and a login can be saved before its
+    /// email is known.
+    pub email: Option<String>,
 }
 
 impl ResolvedLogin {
@@ -745,6 +750,7 @@ fn resolve_login_inner(
     // Resolve server URL: env > creds > config
     let mut server_url = pick_server_url(creds.as_ref(), config_server_url);
     let mut control_plane_url = None;
+    let mut email = None;
 
     // Resolve the credential: env api key > credentials file > config api key
     let credential = match env_key {
@@ -793,6 +799,14 @@ fn resolve_login_inner(
                     }
                 }
                 control_plane_url = creds.as_ref().and_then(|c| c.control_plane_url.clone());
+                // The email was saved by the login that got the session. A
+                // key left in the file is not known to be that user's.
+                if matches!(from_file, Some(Credential::Keycloak(_))) {
+                    email = creds
+                        .as_ref()
+                        .map(|c| c.email.clone())
+                        .filter(|email| !email.is_empty());
+                }
             }
             // A `config.toml` `api_key` is NOT guarded: committing a key to a
             // project config, next to that config's own `server_url`, is as
@@ -806,6 +820,7 @@ fn resolve_login_inner(
         server_url,
         credential,
         control_plane_url,
+        email,
     })
 }
 
