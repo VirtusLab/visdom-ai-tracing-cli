@@ -97,6 +97,27 @@ pub(super) fn fingerprint(root: &Path) -> Result<Fingerprint, String> {
     work_tree(root).map(|tree| tree.fingerprint)
 }
 
+/// Whether a file made in `dir` would be one of the checkout at `root`: `dir`
+/// is inside it and not ignored.
+pub(super) fn is_captured(root: &Path, dir: &Path) -> bool {
+    let (Ok(root), Ok(dir)) = (root.canonicalize(), dir.canonicalize()) else {
+        return false;
+    };
+    // Named as a file in it: a pattern that ends in `/` ignores what is in
+    // the folder.
+    dir.starts_with(&root)
+        && git_run(
+            &root,
+            &[
+                OsStr::new("check-ignore"),
+                "-q".as_ref(),
+                "--".as_ref(),
+                dir.join("handoff").as_os_str(),
+            ],
+        )
+        .is_err()
+}
+
 /// How `git status` lists a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Listed {
@@ -384,7 +405,10 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
             shown_path(nested)
         ));
     }
-    let branch = git_text(&root, &["symbolic-ref", "--short", "-q", "HEAD"]);
+    // Whole, not `--short`: that says `heads/<branch>` when a tag has the
+    // branch's name.
+    let branch = git_text(&root, &["symbolic-ref", "-q", "HEAD"])
+        .and_then(|head| head.strip_prefix("refs/heads/").map(str::to_string));
     let upstream = git_text(
         &root,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
@@ -589,6 +613,21 @@ pub(super) mod tests {
                 "branch remote {remote:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_branch_with_a_tag_of_its_name_keeps_its_name() {
+        let dir = repo();
+        let p = dir.path();
+        run(p, &["remote", "add", "up", "git@github.com:o/up.git"]);
+        run(p, &["checkout", "-q", "-b", "release"]);
+        run(p, &["config", "branch.release.remote", "up"]);
+        run(p, &["tag", "release"]);
+        let c = capture(p).unwrap();
+        assert_eq!(c.branch.as_deref(), Some("release"));
+        assert_eq!(c.remote_url.as_deref(), Some("git@github.com:o/up.git"));
+        let out = tempfile::tempdir().unwrap();
+        super::super::bundle::build(&c, None, out.path()).unwrap();
     }
 
     #[test]
