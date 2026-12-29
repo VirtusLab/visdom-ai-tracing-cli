@@ -36,9 +36,11 @@ pub const API_TIMEOUT: Duration = Duration::from_secs(20);
 /// Uploading a bundle of up to 25 MB.
 pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// A token with less than this left is refreshed first: it has to outlast an
-/// upload and the chat created after it.
-const MIN_TOKEN_SECONDS: i64 = 10 * 60;
+/// A token with less than this left is refreshed first. It has to last for
+/// the call it is read for, not for a whole command: a realm's tokens may live
+/// five minutes only, and asking for more would refresh every one of them.
+/// Before a call made long after, [`Orchestrator::logged_in_again`].
+const MIN_TOKEN_SECONDS: i64 = 60;
 
 /// The Orchestrator's own rules for a session's folder (`workdir`).
 const WORKDIR_MAX_BYTES: usize = 200;
@@ -147,6 +149,17 @@ pub struct Orchestrator {
     base: String,
     token: String,
     http: reqwest::Client,
+    /// Where the login was read ([`connect`]) and the instance it was for,
+    /// to read it again.
+    login_from: Option<LoginSource>,
+}
+
+/// Where [`connect`] read the login, and the Visdom instance (its
+/// `server_url`) that login was for.
+#[derive(Clone)]
+struct LoginSource {
+    cwd: std::path::PathBuf,
+    server_url: String,
 }
 
 /// A call that did not succeed: the message, and the status and the
@@ -230,7 +243,29 @@ impl Orchestrator {
             base: base.trim_end_matches('/').to_string(),
             token: token.to_string(),
             http,
+            login_from: None,
         }
+    }
+
+    /// This Orchestrator with the developer's login read again, as
+    /// [`connect`] reads it (refreshed when it is about to expire): for a
+    /// call made long after connecting, when the token it began with may
+    /// have expired. One not made by [`connect`] keeps its token.
+    ///
+    /// A login made meanwhile to another Visdom instance is refused, and
+    /// nothing is sent with it: its token is not this Orchestrator's to see.
+    pub async fn logged_in_again(&self) -> Result<Orchestrator, String> {
+        let Some(from) = &self.login_from else {
+            return Ok(Orchestrator::new(&self.base, &self.token));
+        };
+        let login = checked_login(&from.cwd).await?;
+        if !tracevault_cli::credentials::same_server(&login.server_url, &from.server_url) {
+            return Err(changed_instance(&from.server_url, &login.server_url));
+        }
+        Ok(Orchestrator {
+            login_from: Some(from.clone()),
+            ..Orchestrator::new(&self.base, &login.token)
+        })
     }
 
     fn url(&self, path: &str) -> String {
@@ -588,6 +623,16 @@ fn login_failure(NoToken { held, message }: &NoToken) -> String {
     }
 }
 
+/// What a developer whose login moved to another Visdom instance (`now`)
+/// while a command for `began` ran is told.
+fn changed_instance(began: &str, now: &str) -> String {
+    format!(
+        "your Visdom login changed to another Visdom instance ({now}) since this command began \
+         with {began}, and its token is not sent to this Orchestrator: log back in with `visdom \
+         login --server-url {began}`"
+    )
+}
+
 /// The Orchestrator, at its address and with the developer's checked login.
 /// The login is read once: when the suite has to be asked where the
 /// Orchestrator is, it is asked at the address that login is for.
@@ -606,7 +651,13 @@ pub fn connect(
         Some(login) => login,
         None => runtime.block_on(checked_login(&env.cwd))?,
     };
-    Ok(Orchestrator::new(&url, &login.token))
+    Ok(Orchestrator {
+        login_from: Some(LoginSource {
+            cwd: env.cwd.clone(),
+            server_url: login.server_url.clone(),
+        }),
+        ..Orchestrator::new(&url, &login.token)
+    })
 }
 
 /// The project somebody chose: `--project`, then `project` under
