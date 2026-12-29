@@ -97,6 +97,27 @@ pub(super) fn fingerprint(root: &Path) -> Result<Fingerprint, String> {
     work_tree(root).map(|tree| tree.fingerprint)
 }
 
+/// Whether a file made in `dir` would be one of the checkout at `root`: `dir`
+/// is inside it and not ignored.
+pub(super) fn is_captured(root: &Path, dir: &Path) -> bool {
+    let (Ok(root), Ok(dir)) = (root.canonicalize(), dir.canonicalize()) else {
+        return false;
+    };
+    // Named as a file in it: a pattern that ends in `/` ignores what is in
+    // the folder.
+    dir.starts_with(&root)
+        && git_run(
+            &root,
+            &[
+                OsStr::new("check-ignore"),
+                "-q".as_ref(),
+                "--".as_ref(),
+                dir.join("handoff").as_os_str(),
+            ],
+        )
+        .is_err()
+}
+
 /// How `git status` lists a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Listed {
@@ -356,18 +377,24 @@ pub fn open(cwd: &Path) -> Result<Repo, String> {
                 .into(),
         );
     }
-    let (tracked, gitlink) = index(&root)?;
+    refuse_unsupported(&root)?;
+    Ok(Repo { root })
+}
+
+/// Refuses submodules and Git LFS, by what is checked out now.
+fn refuse_unsupported(root: &Path) -> Result<(), String> {
+    let (tracked, gitlink) = index(root)?;
     if gitlink || root.join(".gitmodules").exists() {
         return Err(
             "this repository uses submodules, which visdom cannot carry to a remote session".into(),
         );
     }
-    if uses_lfs(&root, &tracked)? {
+    if uses_lfs(root, &tracked)? {
         return Err(
             "this repository uses Git LFS, which visdom cannot carry to a remote session".into(),
         );
     }
-    Ok(Repo { root })
+    Ok(())
 }
 
 /// Reads the checkout `cwd` is in: [`open`], then [`Repo::capture`].
@@ -394,6 +421,8 @@ impl Repo {
         if unmerged {
             return Err(unresolved(&root));
         }
+        // Another branch may have been checked out since `open`.
+        refuse_unsupported(&root)?;
         if let Some(nested) = nested.first() {
             return Err(format!(
                 "{} is a git repository inside this one, which visdom cannot carry to a remote \
@@ -402,7 +431,10 @@ impl Repo {
             ));
         }
         let head = git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"]).ok_or(NO_COMMITS)?;
-        let branch = git_text(&root, &["symbolic-ref", "--short", "-q", "HEAD"]);
+        // Whole, not `--short`: that says `heads/<branch>` when a tag has the
+        // branch's name.
+        let branch = git_text(&root, &["symbolic-ref", "-q", "HEAD"])
+            .and_then(|head| head.strip_prefix("refs/heads/").map(str::to_string));
         let upstream = git_text(
             &root,
             &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
@@ -611,6 +643,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_branch_with_a_tag_of_its_name_keeps_its_name() {
+        let dir = repo();
+        let p = dir.path();
+        run(p, &["remote", "add", "up", "git@github.com:o/up.git"]);
+        run(p, &["checkout", "-q", "-b", "release"]);
+        run(p, &["config", "branch.release.remote", "up"]);
+        run(p, &["tag", "release"]);
+        let c = capture(p).unwrap();
+        assert_eq!(c.branch.as_deref(), Some("release"));
+        assert_eq!(c.remote_url.as_deref(), Some("git@github.com:o/up.git"));
+        let out = tempfile::tempdir().unwrap();
+        super::super::bundle::build(&c, None, out.path()).unwrap();
+    }
+
+    #[test]
     fn detached_head_has_no_branch() {
         let dir = repo();
         run(dir.path(), &["checkout", "-q", "--detach"]);
@@ -794,6 +841,21 @@ pub(crate) mod tests {
             capture(p).unwrap_err(),
             "this repository uses submodules, which visdom cannot carry to a remote session"
         );
+    }
+
+    #[test]
+    fn what_was_checked_out_since_it_was_opened_is_refused_too() {
+        let dir = repo();
+        let opened = open(dir.path()).unwrap();
+        fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        fs::write(dir.path().join("a.bin"), "x").unwrap();
+        run(dir.path(), &["-c", "filter.lfs.clean=cat", "add", "."]);
+        assert_eq!(opened.capture().unwrap_err(), LFS_REFUSAL);
+        run(dir.path(), &["rm", "-q", "-f", ".gitattributes", "a.bin"]);
+        opened.capture().unwrap();
+        fs::write(dir.path().join(".gitmodules"), "[submodule \"s\"]\n").unwrap();
+        let err = opened.capture().unwrap_err();
+        assert!(err.contains("uses submodules"), "{err}");
     }
 
     const LFS_REFUSAL: &str =

@@ -19,13 +19,14 @@
 //! keyboard is read on a thread of its own into a bounded queue, and that
 //! thread is stopped and joined before the relay returns. Sending is
 //! bounded: a connection that takes nothing for [`SEND_TIMEOUT`] ends the
-//! relay. The terminal is in raw mode for the relay and is put back however
+//! relay, and so does one that brings nothing for [`SILENCE_TIMEOUT`]. The terminal is in raw mode for the relay and is put back however
 //! it ends: detached, an error, a panic or a signal. Ctrl-\ ([`DETACH_KEY`])
 //! detaches and leaves the session running.
 //!
 //! The upgrade request is made here rather than by tungstenite, so that a
 //! refusal's body is read whole, however it is split on the way.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
@@ -44,6 +45,8 @@ use crate::remote::shown;
 
 /// The key that detaches: Ctrl-\.
 pub const DETACH_KEY: u8 = 0x1c;
+/// What is said once [`DETACH_KEY`] works.
+const DETACH_HINT: &str = "Connected. Ctrl-\\ detaches.";
 /// The Orchestrator starts a pod that is not running and waits up to 120 s
 /// for it before it upgrades, so the handshake outlasts that.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(150);
@@ -65,6 +68,9 @@ const DEFAULT_SIZE: (u16, u16) = (24, 80);
 /// How long the connection may accept nothing of what is sent before the
 /// relay gives up on it.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long nothing may arrive before the connection counts as lost: the
+/// Orchestrator pings every minute, and drops a client after two.
+pub const SILENCE_TIMEOUT: Duration = Duration::from_secs(150);
 /// How long closing the connection may take when the relay ends from this
 /// side.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -78,12 +84,19 @@ const MAX_HELD: usize = 32;
 /// relay; past that the keyboard is held back, and the terminal holds what
 /// is typed.
 const KEY_QUEUE: usize = 16;
-/// How much of what was typed one pass of the relay sends before it looks
-/// at the connection again.
+/// How much of what was typed one pass of the relay reads, and sends, before
+/// it looks at the connection again.
 const KEY_BUDGET: usize = 64 * 1024;
+/// How much of what was typed may wait here for the connection, so that a
+/// Ctrl-\ behind a large paste is still seen; past that the keyboard is held
+/// back.
+const MAX_TYPED_AHEAD: usize = 16 * 1024 * 1024;
 /// How much of what arrived (bytes of its frames) one pass of the relay takes
 /// before it looks at the keyboard again.
 const OUTPUT_BUDGET: usize = 64 * 1024;
+/// How often the relay looks again whether the terminal takes output, when
+/// it did not.
+const OUTPUT_RETRY: Duration = Duration::from_millis(10);
 /// How often a keyboard reader whose queue is full looks again.
 const QUEUE_RETRY: Duration = Duration::from_millis(10);
 
@@ -191,10 +204,12 @@ enum Transport {
     Tls(Box<Tls>),
 }
 
-/// A TCP stream that counts what the connection took of what was sent.
+/// A TCP stream that counts what the connection took of what was sent, and
+/// what it brought.
 struct Tcp {
     stream: TcpStream,
     sent: u64,
+    received: u64,
     /// While set (until the upgrade is answered), every read and write
     /// waits only for what is left until then, and fails with `TimedOut`
     /// once it has passed: a peer that drips a byte at a time cannot
@@ -230,7 +245,9 @@ impl Tcp {
 
 impl Read for Tcp {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.by_deadline(TcpStream::set_read_timeout, |s| s.read(buf))
+        let n = self.by_deadline(TcpStream::set_read_timeout, |s| s.read(buf))?;
+        self.received += n as u64;
+        Ok(n)
     }
 }
 
@@ -388,6 +405,8 @@ pub struct Connection {
     socket: Socket,
     /// How long the connection may accept nothing of what is sent.
     send_timeout: Duration,
+    /// How long the connection may bring nothing.
+    silence_timeout: Duration,
 }
 
 /// Opens the relay to session `id` of the Orchestrator at `base`. A refusal
@@ -496,6 +515,7 @@ fn open(
     let tcp = Tcp {
         stream: tcp,
         sent: 0,
+        received: 0,
         deadline: Some(deadline),
     };
     let mut transport = if secure {
@@ -538,6 +558,7 @@ fn open(
             None,
         ),
         send_timeout: SEND_TIMEOUT,
+        silence_timeout: SILENCE_TIMEOUT,
     })
 }
 
@@ -741,6 +762,12 @@ fn accepts(head: &Head, accept: &str) -> Result<(), WsError> {
             ),
         ));
     }
+    // Nor an extension: none was offered, and its frames could not be read.
+    if head.has("sec-websocket-extensions") {
+        return Err(WsError::Protocol(ProtocolError::InvalidHeader(Box::new(
+            tungstenite::http::header::SEC_WEBSOCKET_EXTENSIONS,
+        ))));
+    }
     Ok(())
 }
 
@@ -749,8 +776,11 @@ fn accepts(head: &Head, accept: &str) -> Result<(), WsError> {
 /// was typed, notices a new window size, flushes, and waits for the
 /// connection or the keyboard. Each pass takes a bounded share of both, and
 /// what was typed is sent only once what was sent before has gone; until
-/// then up to [`KEY_BUDGET`] of it is read ahead and held, so that Ctrl-\ or
-/// the end of standard input still detaches at once. `size` is the
+/// then up to [`MAX_TYPED_AHEAD`] of it is read ahead and held, so that Ctrl-\
+/// or the end of standard input still detaches at once. An `out` that does not
+/// block (`WouldBlock`) is tried again on a later pass, and no more is read
+/// from the connection meanwhile than [`OUTPUT_BUDGET`]: a terminal that
+/// stopped taking output holds up neither Ctrl-\ nor the timeouts. `size` is the
 /// terminal's (rows, columns).
 pub fn relay(
     connection: Connection,
@@ -761,6 +791,7 @@ pub fn relay(
     let Connection {
         mut socket,
         send_timeout,
+        silence_timeout,
     } = connection;
     let closed = |e: WsError| {
         Ended::Closed(match e {
@@ -791,37 +822,47 @@ pub fn relay(
     let mut held_since: Option<Instant> = None;
     // Whether some of what was sent waits for the connection to take it.
     let mut unsent = false;
-    // What was typed while that waits, in order, not yet sent: at most
-    // about KEY_BUDGET, so that a Ctrl-\ or the end of standard input is
-    // still seen however slow the connection is. Past that the keyboard
-    // is held back, as when the queue is full.
-    let mut typed_ahead: Vec<u8> = Vec::new();
+    // What was typed and not yet sent, in order: a Ctrl-\ or the end of
+    // standard input is seen when it is read, however slow the connection
+    // is to take what came before it.
+    let mut typed_ahead: VecDeque<u8> = VecDeque::new();
+    // What arrived and the terminal has not taken yet.
+    let mut unshown: VecDeque<u8> = VecDeque::new();
     // What the connection had taken, and since when it took no more.
     let mut progress = (socket.get_ref().sent(), Instant::now());
+    // What it had brought, and since when it brought no more.
+    let mut heard = (socket.get_ref().tcp().received, Instant::now());
     loop {
         // What arrived, as far as it is there now and up to a pass's worth.
         let mut taken = 0;
         let mut more_arrived = false;
-        loop {
+        if let Err(e) = show(out, &mut unshown) {
+            close(&mut socket);
+            return Ended::LocalOutput(e.to_string());
+        }
+        while unshown.len() < OUTPUT_BUDGET {
             if taken >= OUTPUT_BUDGET {
                 more_arrived = true;
                 break;
             }
             match socket.read() {
                 Ok(Message::Binary(bytes)) => {
-                    if let Err(e) = out.write_all(&bytes).and_then(|()| out.flush()) {
+                    unshown.extend(bytes.iter());
+                    if let Err(e) = show(out, &mut unshown) {
                         close(&mut socket);
                         return Ended::LocalOutput(e.to_string());
                     }
                     taken += bytes.len();
                 }
                 Ok(Message::Text(text)) if text.as_str().trim() == TAKEOVER_MESSAGE => {
+                    finish_showing(out, unshown, CLOSE_TIMEOUT);
                     close(&mut socket);
                     return Ended::TakenOver;
                 }
                 Ok(Message::Close(frame)) => {
                     // The answer to the close, briefly.
                     finish_sending(&mut socket, CLOSE_TIMEOUT);
+                    finish_showing(out, unshown, CLOSE_TIMEOUT);
                     let why = frame
                         .map(|f| f.reason.to_string())
                         .filter(|r| !r.trim().is_empty());
@@ -838,26 +879,20 @@ pub fn relay(
                 // keeps what it has of it.
                 Err(WsError::Io(e)) if would_block(&e) => break,
                 Err(WsError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return closed(e),
+                Err(e) => {
+                    finish_showing(out, unshown, CLOSE_TIMEOUT);
+                    return closed(e);
+                }
             }
         }
-        // What was typed: sent once what was sent before has gone, and
-        // read meanwhile only into `typed_ahead`, as far as it has room, to
-        // see a detach.
+        // What was typed, read as far as there is room for it.
         let mut more_typed = false;
         // Whether all that was typed has been read.
         let mut all_read = false;
         let mut typed = 0;
-        if !unsent && !typed_ahead.is_empty() {
-            let ahead = std::mem::take(&mut typed_ahead);
-            typed += ahead.len();
-            if let Err(e) = send_keys(&mut socket, ahead) {
-                return closed(e);
-            }
-        }
         keys.drain_wake();
-        loop {
-            if (if unsent { typed_ahead.len() } else { typed }) >= KEY_BUDGET {
+        while typed_ahead.len() < MAX_TYPED_AHEAD {
+            if typed >= KEY_BUDGET {
                 more_typed = true;
                 break;
             }
@@ -865,15 +900,11 @@ pub fn relay(
                 Ok(chunk) => {
                     typed += chunk.len();
                     let (bytes, detached) = scanner.feed(&chunk);
-                    typed_ahead.extend_from_slice(&bytes);
-                    // On a detach, what was typed before it goes too, as
-                    // far as closing gets it out.
-                    if !unsent || detached {
-                        if let Err(e) = send_keys(&mut socket, std::mem::take(&mut typed_ahead)) {
-                            return closed(e);
-                        }
-                    }
+                    typed_ahead.extend(bytes);
+                    // What was typed before it goes too, as far as closing
+                    // gets it out.
                     if detached {
+                        let _ = send_keys(&mut socket, typed_ahead.into());
                         close(&mut socket);
                         return Ended::Detached;
                     }
@@ -886,8 +917,8 @@ pub fn relay(
                 // Standard input ended: nothing more can be typed, so
                 // leave the session running.
                 Err(TryRecvError::Disconnected) => {
-                    typed_ahead.extend_from_slice(&scanner.take_held());
-                    let _ = send_keys(&mut socket, typed_ahead);
+                    typed_ahead.extend(scanner.take_held());
+                    let _ = send_keys(&mut socket, typed_ahead.into());
                     close(&mut socket);
                     return Ended::Detached;
                 }
@@ -901,7 +932,12 @@ pub fn relay(
         // The rest of an escape sequence did not come: it is what was typed.
         if !unsent && all_read && held_since.is_some_and(|since| since.elapsed() >= ESCAPE_WAIT) {
             held_since = None;
-            if let Err(e) = send_keys(&mut socket, scanner.take_held()) {
+            typed_ahead.extend(scanner.take_held());
+        }
+        // Sent a pass's worth at a time, once what was sent before has gone.
+        if !unsent {
+            let now = typed_ahead.len().min(KEY_BUDGET);
+            if let Err(e) = send_keys(&mut socket, typed_ahead.drain(..now).collect()) {
                 return closed(e);
             }
         }
@@ -930,9 +966,18 @@ pub fn relay(
         } else if progress.1.elapsed() >= send_timeout {
             return stalled();
         }
-        // Whether the keyboard is read on the next pass: always once what
-        // was sent has gone, and meanwhile while there is room for it.
-        let reading = !unsent || typed_ahead.len() < KEY_BUDGET;
+        // Silence counts only while there is room to listen.
+        let received = socket.get_ref().tcp().received;
+        if received != heard.0 || unshown.len() >= OUTPUT_BUDGET {
+            heard = (received, Instant::now());
+        } else if heard.1.elapsed() >= silence_timeout {
+            return Ended::Closed(format!(
+                "the connection was lost: nothing came from the Orchestrator for {} s",
+                silence_timeout.as_secs()
+            ));
+        }
+        // Whether the keyboard is read on the next pass.
+        let reading = typed_ahead.len() < MAX_TYPED_AHEAD;
         // Until there is something to do.
         let mut wait = SIZE_POLL.saturating_sub(last_size_check.elapsed());
         if let Some(since) = held_since.filter(|_| !unsent) {
@@ -944,8 +989,72 @@ pub fn relay(
         if more_arrived || (more_typed && reading) || (!unsent && !typed_ahead.is_empty()) {
             wait = Duration::ZERO;
         }
-        let events = libc::POLLIN | if unsent { libc::POLLOUT } else { 0 };
+        // The connection is read only while there is room for what it brings.
+        let mut events = if unsent { libc::POLLOUT } else { 0 };
+        if unshown.len() < OUTPUT_BUDGET {
+            events |= libc::POLLIN;
+        }
+        if !unshown.is_empty() {
+            wait = wait.min(OUTPUT_RETRY);
+        }
+        // A negative descriptor is left out: one closed at the other end is
+        // always ready, whatever is asked of it.
+        let fd = if events == 0 { -1 } else { fd };
         wait_ready(fd, events, reading.then(|| keys.fd()), wait);
+    }
+}
+
+/// Writes as much of `unshown` to the terminal as it takes now.
+fn show(out: &mut dyn Write, unshown: &mut VecDeque<u8>) -> std::io::Result<()> {
+    if unshown.is_empty() {
+        return Ok(());
+    }
+    while !unshown.is_empty() {
+        match out.write(unshown.as_slices().0) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => drop(unshown.drain(..n)),
+            Err(e) if would_block(&e) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    out.flush()
+}
+
+/// Writes what is left of `unshown`, for at most `within`.
+fn finish_showing(out: &mut dyn Write, mut unshown: VecDeque<u8>, within: Duration) {
+    let end = Instant::now() + within;
+    while show(out, &mut unshown).is_ok() && !unshown.is_empty() && Instant::now() < end {
+        std::thread::sleep(OUTPUT_RETRY);
+    }
+}
+
+/// The terminal that `fd` is, opened anew so that a write to it does not
+/// block: set on `fd` itself, that would hold for the shell's use of the
+/// terminal too. `None` when `fd` is no terminal or it cannot be opened.
+fn unblocking_terminal(fd: RawFd) -> Option<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut name = [0; 1024];
+    // SAFETY: fills a buffer we own, at most its length, NUL included.
+    if unsafe { libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) } != 0 {
+        return None;
+    }
+    // SAFETY: ttyname_r ended the name with a NUL.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    std::fs::File::options()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+        .ok()
+}
+
+/// Standard output, as the relay writes to it: without blocking when it is
+/// a terminal that can be opened for it.
+fn terminal_output() -> Box<dyn Write> {
+    match unblocking_terminal(1) {
+        Some(terminal) => Box::new(terminal),
+        None => Box::new(std::io::stdout()),
     }
 }
 
@@ -1033,9 +1142,13 @@ fn is_timeout(e: &std::io::Error) -> bool {
 /// it was; then raw mode, which is undone however this returns.
 pub fn attach(base: &str, token: &str, id: &str) -> Result<Ended, String> {
     let connection = connect(base, token, id)?;
-    let _raw = RawMode::enter(0);
-    let mut stdout = std::io::stdout();
-    run_attached(connection, 0, &mut stdout, &mut || terminal_size(0))
+    let _raw =
+        RawMode::enter(0).map_err(|e| format!("could not put the terminal in raw mode ({e})"))?;
+    // Said only now: before raw mode the key would end `visdom`.
+    eprint!("{DETACH_HINT}\r\n");
+    run_attached(connection, 0, &mut terminal_output(), &mut || {
+        terminal_size(0)
+    })
 }
 
 /// The relay with the keys read from `fd`, on a thread that is stopped and
@@ -1384,64 +1497,68 @@ extern "C" fn restore_and_reraise(signal: libc::c_int) {
 /// ends the process while it is on puts the terminal back first.
 pub struct RawMode {
     fd: RawFd,
-    saved: Option<libc::termios>,
+    saved: libc::termios,
     handlers: Vec<(libc::c_int, libc::sigaction)>,
 }
 
 impl RawMode {
-    /// Raw mode on `fd`; nothing changes if it is not a terminal.
-    pub fn enter(fd: RawFd) -> RawMode {
+    /// Raw mode on `fd`; an error, and nothing changed, when it cannot be
+    /// had: Ctrl-\ would not detach, and Ctrl-C would end `visdom`.
+    pub fn enter(fd: RawFd) -> std::io::Result<RawMode> {
         // SAFETY: tcgetattr fills the struct we pass.
         let saved = unsafe {
             let mut t: libc::termios = std::mem::zeroed();
-            (libc::tcgetattr(fd, &mut t) == 0).then_some(t)
+            if libc::tcgetattr(fd, &mut t) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            t
         };
-        let mut handlers = Vec::new();
-        if let Some(settings) = saved {
-            // Never freed: a signal handler may read it at any time.
-            SAVED.store(Box::into_raw(Box::new(settings)), Ordering::SeqCst);
-            SAVED_FD.store(fd, Ordering::SeqCst);
-            for signal in SIGNALS {
-                // SAFETY: a zeroed sigaction with a handler that only calls
-                // async-signal-safe functions; the old one is kept.
-                unsafe {
-                    let mut action: libc::sigaction = std::mem::zeroed();
-                    action.sa_sigaction =
-                        restore_and_reraise as extern "C" fn(libc::c_int) as usize;
-                    libc::sigemptyset(&mut action.sa_mask);
-                    let mut old: libc::sigaction = std::mem::zeroed();
-                    if libc::sigaction(signal, &action, &mut old) == 0 {
-                        handlers.push((signal, old));
-                    }
-                }
-            }
-            let mut raw = settings;
-            // SAFETY: termios calls on the descriptor the settings came from.
-            unsafe {
-                libc::cfmakeraw(&mut raw);
-                libc::tcsetattr(fd, libc::TCSANOW, &raw);
-            }
-        }
-        RawMode {
+        // Never freed: a signal handler may read it at any time.
+        SAVED.store(Box::into_raw(Box::new(saved)), Ordering::SeqCst);
+        SAVED_FD.store(fd, Ordering::SeqCst);
+        let mut entered = RawMode {
             fd,
             saved,
-            handlers,
+            handlers: Vec::new(),
+        };
+        for signal in SIGNALS {
+            // SAFETY: a zeroed sigaction with a handler that only calls
+            // async-signal-safe functions; the old one is kept.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = restore_and_reraise as extern "C" fn(libc::c_int) as usize;
+                libc::sigemptyset(&mut action.sa_mask);
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, &action, &mut old) == 0 {
+                    entered.handlers.push((signal, old));
+                }
+            }
         }
+        let mut raw = saved;
+        // SAFETY: termios calls on the descriptor the settings came from.
+        let set = unsafe {
+            libc::cfmakeraw(&mut raw);
+            libc::tcsetattr(fd, libc::TCSANOW, &raw)
+        };
+        if set != 0 {
+            // Dropping `entered` puts the handlers back.
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(entered)
     }
 }
 
 impl Drop for RawMode {
     fn drop(&mut self) {
-        let Some(saved) = &self.saved else {
-            return;
-        };
-        let mut stdout = std::io::stdout();
-        let _ = stdout.write_all(TERMINAL_RESET);
-        let _ = stdout.flush();
+        finish_showing(
+            &mut terminal_output(),
+            TERMINAL_RESET.iter().copied().collect(),
+            CLOSE_TIMEOUT,
+        );
         // SAFETY: restores settings read from the same descriptor, and the
         // handlers that were there before.
         unsafe {
-            libc::tcsetattr(self.fd, libc::TCSANOW, saved);
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
             for (signal, old) in &self.handlers {
                 libc::sigaction(*signal, old, std::ptr::null_mut());
             }
@@ -2463,6 +2580,19 @@ mod tests {
     }
 
     #[test]
+    fn an_upgrade_with_an_extension_nobody_asked_for_is_refused() {
+        let e = upgrade_error(|accept| {
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\
+                 Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+            )
+            .into_bytes()
+        });
+        assert!(e.contains("sec-websocket-extensions"), "{e}");
+    }
+
+    #[test]
     fn an_answer_that_is_not_http_is_refused() {
         let e = upgrade_error(|_| b"SSH-2.0-OpenSSH_9.6\r\n\r\n".to_vec());
         assert!(e.contains("the answer to the upgrade is not HTTP"), "{e}");
@@ -3000,6 +3130,18 @@ mod tests {
     }
 
     #[test]
+    fn the_detach_key_behind_a_paste_detaches_while_a_send_is_backed_up() {
+        // As the keyboard is read: 4 KiB at a time, with the key right after
+        // the paste. Sent from here: a queue that stays full would hold it.
+        detaches_while_backed_up(b"", |keys| {
+            for _ in 0..(1 << 20) / 4096 {
+                keys.send(vec![b'a'; 4096]).unwrap();
+            }
+            keys.send(vec![DETACH_KEY]).unwrap();
+        });
+    }
+
+    #[test]
     fn a_split_detach_sequence_detaches_while_a_send_is_backed_up() {
         detaches_while_backed_up(b"\x1b[92", |keys| keys.send(b";5u".to_vec()).unwrap());
     }
@@ -3170,6 +3312,36 @@ mod tests {
             ),
             other => panic!("the relay should give up on the connection: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_connection_that_falls_silent_ends_the_relay_and_pings_keep_it() {
+        // Four pings, each well within the time allowed, then nothing on a
+        // connection that stays open.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let rig = rig(move |mut ws| {
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(400));
+                ws.send(Message::Ping(b"hb".to_vec().into())).unwrap();
+            }
+            let _ = held.recv_timeout(Duration::from_secs(30));
+            vec![]
+        });
+        let (_keys, input) = keys();
+        let mut connection = connect(&rig.base, "tok", ID).unwrap();
+        connection.silence_timeout = Duration::from_secs(1);
+        let start = Instant::now();
+        let ended = relay(connection, input, &mut Sink::default(), &mut || None);
+        let took = start.elapsed();
+        let _ = release.send(());
+        match ended {
+            Ended::Closed(why) => assert!(why.contains("the connection was lost"), "{why}"),
+            other => panic!("the relay should give up on the connection: {other:?}"),
+        }
+        assert!(
+            took >= Duration::from_millis(2500),
+            "gave up after {took:?}"
+        );
     }
 
     #[test]
@@ -3372,6 +3544,77 @@ mod tests {
     }
 
     #[test]
+    fn the_detach_key_detaches_while_the_terminal_takes_no_output() {
+        use std::os::fd::AsRawFd;
+        // Nobody reads the emulator's side of the pseudo-terminal, and the
+        // server sends more than it and the connection hold.
+        let (_master, slave) = pty();
+        let _raw = RawMode::enter(slave.as_raw_fd()).unwrap();
+        let rig = rig(|mut ws| {
+            ws.get_mut()
+                .set_write_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            for _ in 0..1024 {
+                let some = Message::Binary(vec![b'x'; 16 * 1024].into());
+                if ws.send(some).is_err() {
+                    break;
+                }
+            }
+            vec![]
+        });
+        let (keys, input) = keys();
+        let (tx, ended) = std::sync::mpsc::channel();
+        let base = rig.base.clone();
+        let mut out = unblocking_terminal(slave.as_raw_fd()).unwrap();
+        std::thread::spawn(move || {
+            let connection = connect(&base, "tok", ID).unwrap();
+            let _ = tx.send(relay(connection, input, &mut out, &mut || None));
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        keys.send(vec![DETACH_KEY]).unwrap();
+        assert_eq!(
+            ended.recv_timeout(CLOSE_TIMEOUT + Duration::from_secs(2)),
+            Ok(Ended::Detached),
+            "Ctrl-\\ waited for the terminal"
+        );
+        rig.server.join().unwrap();
+    }
+
+    #[test]
+    fn output_a_terminal_takes_slowly_is_shown_whole_and_in_order() {
+        /// Takes a little, then nothing, in turn.
+        struct Slow(Sink, bool);
+        impl Write for Slow {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                self.0.write(&b[..b.len().min(8 * 1024)])
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sent: Vec<u8> = (0..400 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let frames = sent.clone();
+        let rig = rig(move |mut ws| {
+            for frame in frames.chunks(50_000) {
+                ws.send(Message::Binary(frame.to_vec().into())).unwrap();
+            }
+            finish(&mut ws);
+            vec![]
+        });
+        let (_keys, input) = keys();
+        let sink = Sink::default();
+        let connection = connect(&rig.base, "tok", ID).unwrap();
+        let mut out = Slow(sink.clone(), false);
+        let ended = relay(connection, input, &mut out, &mut || None);
+        assert!(matches!(ended, Ended::Closed(_)), "{ended:?}");
+        assert!(*sink.0.lock().unwrap() == sent, "output lost or reordered");
+    }
+
+    #[test]
     fn attach_returns_with_its_keyboard_reader_stopped() {
         use std::os::fd::AsRawFd;
         let rig = rig(|mut ws| {
@@ -3449,7 +3692,7 @@ mod tests {
         let before = settings(fd);
         assert_ne!(before.c_lflag & libc::ICANON, 0);
         {
-            let _raw = RawMode::enter(fd);
+            let _raw = RawMode::enter(fd).unwrap();
             let raw = settings(fd);
             assert_eq!(raw.c_lflag & (libc::ICANON | libc::ECHO | libc::ISIG), 0);
         }
@@ -3462,11 +3705,10 @@ mod tests {
     }
 
     #[test]
-    fn raw_mode_on_something_that_is_not_a_terminal_does_nothing() {
+    fn raw_mode_that_cannot_be_had_is_an_error() {
         let (read, _write) = std::io::pipe().unwrap();
         use std::os::fd::AsRawFd;
-        let raw = RawMode::enter(read.as_raw_fd());
-        assert!(raw.saved.is_none() && raw.handlers.is_empty());
+        assert!(RawMode::enter(read.as_raw_fd()).is_err());
     }
 
     #[test]

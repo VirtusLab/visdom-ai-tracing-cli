@@ -118,6 +118,20 @@ fn ps_json_prints_only_the_rows_as_json() {
     assert_eq!(rows[2]["state"], "stopped");
 }
 
+/// A realm may issue tokens that live five minutes: one of those is taken as
+/// it is, without the identity provider (which cannot be reached here) and
+/// without a warning.
+#[test]
+fn a_five_minute_token_is_not_refreshed_for_a_listing() {
+    let server = MockServer::start(&[(LIST, 200, THREE_SESSIONS)]);
+    let sb = Sandbox::new();
+    let mut ps = remote(&sb, &server, &["ps"]);
+    sb.log_in_for("https://cp.example.com", &orchestrator_token(), 290);
+    let output = ps.output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+}
+
 #[test]
 fn ps_with_no_session_says_so_and_json_is_an_empty_list() {
     let server = MockServer::start(&[(LIST, 200, "[]")]);
@@ -167,7 +181,11 @@ fn stop_yes_on_a_full_id_asks_the_orchestrator_about_that_session_only() {
     let look = format!("GET /api/v1/chat_sessions/{FIRST}");
     let complete = format!("POST /api/v1/chat_sessions/{FIRST}/complete");
     let server = MockServer::start(&[
-        (&look, 200, r#"{"status":"Active","title":"fix the build"}"#),
+        (
+            &look,
+            200,
+            r#"{"status":"Active","title":"fix the build","interactive":true}"#,
+        ),
         (&complete, 200, "{}"),
     ]);
     let sb = Sandbox::new();
@@ -181,7 +199,11 @@ fn stop_yes_on_a_full_id_asks_the_orchestrator_about_that_session_only() {
 #[test]
 fn stop_on_a_full_id_that_is_not_active_names_its_status() {
     let look = format!("GET /api/v1/chat_sessions/{FIRST}");
-    let server = MockServer::start(&[(&look, 200, r#"{"status":"Completed","title":null}"#)]);
+    let server = MockServer::start(&[(
+        &look,
+        200,
+        r#"{"status":"Completed","title":null,"interactive":true}"#,
+    )]);
     let sb = Sandbox::new();
     let output = remote(&sb, &server, &["stop", FIRST, "--yes"])
         .output()
@@ -664,6 +686,18 @@ mod attach {
                 "close".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn the_detach_key_is_named_only_once_attached() {
+        let orchestrator = Orchestrator::start(None, |_, _| {});
+        let sb = Sandbox::new();
+        let on = attach_to(&sb, &orchestrator, &[FIRST]);
+        let (_, err) = on.finish();
+        let (before, after) = err.split_once("Connected.").expect("connected");
+        assert!(before.contains("Connecting to remote session"), "{err}");
+        assert!(!before.contains("Ctrl-"), "{err}");
+        assert!(after.starts_with(" Ctrl-\\ detaches."), "{err}");
     }
 
     #[test]

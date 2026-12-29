@@ -1178,8 +1178,8 @@ fn init_gateway(
     let inherited_billing = (for_workspace
         && session.billing.source == billing::BillingSource::Repo)
         .then_some(session.billing.billing);
-    let save_project = |slug: &str| {
-        save_gateway(project_file, "project", slug);
+    let save_project = |project: &str| {
+        save_gateway(project_file, "project", project);
         if let Some(inherited) = inherited_billing {
             save_gateway(project_file, "billing", inherited.name());
         }
@@ -1204,7 +1204,7 @@ fn init_gateway(
             if let Some(i) =
                 interactive::ask_choice("Which AI Gateway project is this for?", &names)
             {
-                save_project(&open[i].slug);
+                save_project(visdom_cli::gateway::saved_project(&open[i], &open));
                 session = gather(&env, Some(agent), flag, billing_flag, runtime);
             }
         }
@@ -1449,7 +1449,7 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
             )
             .map(|stopped| match stopped {
                 remote::Stopped::Completed(id) => {
-                    println!("Stopped remote session {id}.");
+                    println!("Stopped remote session {}.", remote::shown(&id));
                     0
                 }
                 remote::Stopped::Declined => {
