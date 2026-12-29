@@ -115,6 +115,22 @@ pub fn shown(text: &str) -> String {
     }
 }
 
+/// A session's id as an argument in a command to copy: quoted for the shell
+/// when it holds anything but what an id is made of, for it may come from the
+/// server.
+pub fn as_argument(id: &str) -> String {
+    let id = shown(id);
+    if !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+    {
+        id
+    } else {
+        format!("'{}'", id.replace('\'', r"'\''"))
+    }
+}
+
 /// `visdom remote ps`: one row per session, the title last as it may hold
 /// spaces.
 pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
@@ -432,18 +448,18 @@ pub fn ended(
 ) -> Result<String, RemoteError> {
     use crate::terminal::Ended;
     // The id may come from the server (`visdom push --attach`).
-    let id = shown(id);
+    let (id, argument) = (shown(id), as_argument(id));
     match how {
         Ended::Detached => Ok(format!(
             "Detached; remote session {id} keeps running in its pod. Back with: visdom remote \
-             attach {id}"
+             attach {argument}"
         )),
         Ended::TakenOver => Ok(format!(
             "Detached: another terminal attached to remote session {id}."
         )),
         Ended::LocalOutput(why) => Err(RemoteError::Failed(format!(
             "the remote session's output could not be written here ({why}); remote session {id} \
-             keeps running in its pod: attach again with `visdom remote attach {id}`"
+             keeps running in its pod: attach again with `visdom remote attach {argument}`"
         ))),
         Ended::Closed(_) if status.is_ok_and(|s| s.is_some_and(|s| s != "Active")) => Ok(format!(
             "Remote session {id} ended ({}).",
@@ -456,7 +472,7 @@ pub fn ended(
             };
             Err(RemoteError::Failed(format!(
                 "{why}; remote session {id} may still be running: attach again with `visdom \
-                 remote attach {id}`{unknown}"
+                 remote attach {argument}`{unknown}"
             )))
         }
     }
@@ -742,6 +758,19 @@ mod tests {
             plain(&said) && said.contains(r"\u{1b}[2J\r\nfake"),
             "{said:?}"
         );
+    }
+
+    #[test]
+    fn an_id_in_a_command_to_copy_is_one_word_to_the_shell() {
+        assert_eq!(as_argument(FULL_ID), FULL_ID);
+        for id in ["", "a b", "$(touch x)", "`x`;y", "it's", "\n$(x)", "a\"b"] {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &format!("printf '%s|' {}", as_argument(id))])
+                .output()
+                .unwrap();
+            let words = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(words, format!("{}|", shown(id)), "{id:?}");
+        }
     }
 
     #[cfg(unix)]
