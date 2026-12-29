@@ -762,6 +762,12 @@ fn accepts(head: &Head, accept: &str) -> Result<(), WsError> {
             ),
         ));
     }
+    // Nor an extension: none was offered, and its frames could not be read.
+    if head.has("sec-websocket-extensions") {
+        return Err(WsError::Protocol(ProtocolError::InvalidHeader(Box::new(
+            tungstenite::http::header::SEC_WEBSOCKET_EXTENSIONS,
+        ))));
+    }
     Ok(())
 }
 
@@ -2571,6 +2577,19 @@ mod tests {
                 "{e}"
             );
         }
+    }
+
+    #[test]
+    fn an_upgrade_with_an_extension_nobody_asked_for_is_refused() {
+        let e = upgrade_error(|accept| {
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\
+                 Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+            )
+            .into_bytes()
+        });
+        assert!(e.contains("sec-websocket-extensions"), "{e}");
     }
 
     #[test]
