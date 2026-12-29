@@ -352,6 +352,23 @@ fn an_api_key_is_refused_before_the_orchestrator_is_asked() {
 }
 
 #[test]
+fn a_tracing_config_that_cannot_be_read_is_warned_about_once() {
+    let sb = Sandbox::new();
+    let config = sb.repo.path().join(".visdom/tracing.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "not = [toml").unwrap();
+    let output = sb
+        .visdom(sb.repo.path())
+        .args(["remote", "ps"])
+        .env("VISDOM_ORCHESTRATOR_URL", "http://127.0.0.1:1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert_eq!(err.matches("malformed tracing config").count(), 1, "{err}");
+}
+
+#[test]
 fn an_api_key_without_a_tracing_server_is_refused_as_an_api_key() {
     // The key alone: no server URL to use it with. The Orchestrator would
     // not take it with one either, so setting VISDOM_SERVER_URL is not the
