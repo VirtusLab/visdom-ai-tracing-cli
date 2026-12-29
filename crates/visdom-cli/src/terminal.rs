@@ -89,6 +89,9 @@ const MAX_TYPED_AHEAD: usize = 16 * 1024 * 1024;
 /// How much of what arrived (bytes of its frames) one pass of the relay takes
 /// before it looks at the keyboard again.
 const OUTPUT_BUDGET: usize = 64 * 1024;
+/// How often the relay looks again whether the terminal takes output, when
+/// it did not.
+const OUTPUT_RETRY: Duration = Duration::from_millis(10);
 /// How often a keyboard reader whose queue is full looks again.
 const QUEUE_RETRY: Duration = Duration::from_millis(10);
 
@@ -755,7 +758,10 @@ fn accepts(head: &Head, accept: &str) -> Result<(), WsError> {
 /// connection or the keyboard. Each pass takes a bounded share of both, and
 /// what was typed is sent only once what was sent before has gone; until
 /// then up to [`MAX_TYPED_AHEAD`] of it is read ahead and held, so that Ctrl-\
-/// or the end of standard input still detaches at once. `size` is the
+/// or the end of standard input still detaches at once. An `out` that does not
+/// block (`WouldBlock`) is tried again on a later pass, and no more is read
+/// from the connection meanwhile than [`OUTPUT_BUDGET`]: a terminal that
+/// stopped taking output holds up neither Ctrl-\ nor the timeouts. `size` is the
 /// terminal's (rows, columns).
 pub fn relay(
     connection: Connection,
@@ -800,32 +806,41 @@ pub fn relay(
     // standard input is seen when it is read, however slow the connection
     // is to take what came before it.
     let mut typed_ahead: VecDeque<u8> = VecDeque::new();
+    // What arrived and the terminal has not taken yet.
+    let mut unshown: VecDeque<u8> = VecDeque::new();
     // What the connection had taken, and since when it took no more.
     let mut progress = (socket.get_ref().sent(), Instant::now());
     loop {
         // What arrived, as far as it is there now and up to a pass's worth.
         let mut taken = 0;
         let mut more_arrived = false;
-        loop {
+        if let Err(e) = show(out, &mut unshown) {
+            close(&mut socket);
+            return Ended::LocalOutput(e.to_string());
+        }
+        while unshown.len() < OUTPUT_BUDGET {
             if taken >= OUTPUT_BUDGET {
                 more_arrived = true;
                 break;
             }
             match socket.read() {
                 Ok(Message::Binary(bytes)) => {
-                    if let Err(e) = out.write_all(&bytes).and_then(|()| out.flush()) {
+                    unshown.extend(bytes.iter());
+                    if let Err(e) = show(out, &mut unshown) {
                         close(&mut socket);
                         return Ended::LocalOutput(e.to_string());
                     }
                     taken += bytes.len();
                 }
                 Ok(Message::Text(text)) if text.as_str().trim() == TAKEOVER_MESSAGE => {
+                    finish_showing(out, unshown, CLOSE_TIMEOUT);
                     close(&mut socket);
                     return Ended::TakenOver;
                 }
                 Ok(Message::Close(frame)) => {
                     // The answer to the close, briefly.
                     finish_sending(&mut socket, CLOSE_TIMEOUT);
+                    finish_showing(out, unshown, CLOSE_TIMEOUT);
                     let why = frame
                         .map(|f| f.reason.to_string())
                         .filter(|r| !r.trim().is_empty());
@@ -842,7 +857,10 @@ pub fn relay(
                 // keeps what it has of it.
                 Err(WsError::Io(e)) if would_block(&e) => break,
                 Err(WsError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return closed(e),
+                Err(e) => {
+                    finish_showing(out, unshown, CLOSE_TIMEOUT);
+                    return closed(e);
+                }
             }
         }
         // What was typed, read as far as there is room for it.
@@ -939,8 +957,72 @@ pub fn relay(
         if more_arrived || (more_typed && reading) || (!unsent && !typed_ahead.is_empty()) {
             wait = Duration::ZERO;
         }
-        let events = libc::POLLIN | if unsent { libc::POLLOUT } else { 0 };
+        // The connection is read only while there is room for what it brings.
+        let mut events = if unsent { libc::POLLOUT } else { 0 };
+        if unshown.len() < OUTPUT_BUDGET {
+            events |= libc::POLLIN;
+        }
+        if !unshown.is_empty() {
+            wait = wait.min(OUTPUT_RETRY);
+        }
+        // A negative descriptor is left out: one closed at the other end is
+        // always ready, whatever is asked of it.
+        let fd = if events == 0 { -1 } else { fd };
         wait_ready(fd, events, reading.then(|| keys.fd()), wait);
+    }
+}
+
+/// Writes as much of `unshown` to the terminal as it takes now.
+fn show(out: &mut dyn Write, unshown: &mut VecDeque<u8>) -> std::io::Result<()> {
+    if unshown.is_empty() {
+        return Ok(());
+    }
+    while !unshown.is_empty() {
+        match out.write(unshown.as_slices().0) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => drop(unshown.drain(..n)),
+            Err(e) if would_block(&e) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    out.flush()
+}
+
+/// Writes what is left of `unshown`, for at most `within`.
+fn finish_showing(out: &mut dyn Write, mut unshown: VecDeque<u8>, within: Duration) {
+    let end = Instant::now() + within;
+    while show(out, &mut unshown).is_ok() && !unshown.is_empty() && Instant::now() < end {
+        std::thread::sleep(OUTPUT_RETRY);
+    }
+}
+
+/// The terminal that `fd` is, opened anew so that a write to it does not
+/// block: set on `fd` itself, that would hold for the shell's use of the
+/// terminal too. `None` when `fd` is no terminal or it cannot be opened.
+fn unblocking_terminal(fd: RawFd) -> Option<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut name = [0; 1024];
+    // SAFETY: fills a buffer we own, at most its length, NUL included.
+    if unsafe { libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) } != 0 {
+        return None;
+    }
+    // SAFETY: ttyname_r ended the name with a NUL.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    std::fs::File::options()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+        .ok()
+}
+
+/// Standard output, as the relay writes to it: without blocking when it is
+/// a terminal that can be opened for it.
+fn terminal_output() -> Box<dyn Write> {
+    match unblocking_terminal(1) {
+        Some(terminal) => Box::new(terminal),
+        None => Box::new(std::io::stdout()),
     }
 }
 
@@ -1029,8 +1111,9 @@ fn is_timeout(e: &std::io::Error) -> bool {
 pub fn attach(base: &str, token: &str, id: &str) -> Result<Ended, String> {
     let connection = connect(base, token, id)?;
     let _raw = RawMode::enter(0);
-    let mut stdout = std::io::stdout();
-    run_attached(connection, 0, &mut stdout, &mut || terminal_size(0))
+    run_attached(connection, 0, &mut terminal_output(), &mut || {
+        terminal_size(0)
+    })
 }
 
 /// The relay with the keys read from `fd`, on a thread that is stopped and
@@ -1430,9 +1513,11 @@ impl Drop for RawMode {
         let Some(saved) = &self.saved else {
             return;
         };
-        let mut stdout = std::io::stdout();
-        let _ = stdout.write_all(TERMINAL_RESET);
-        let _ = stdout.flush();
+        finish_showing(
+            &mut terminal_output(),
+            TERMINAL_RESET.iter().copied().collect(),
+            CLOSE_TIMEOUT,
+        );
         // SAFETY: restores settings read from the same descriptor, and the
         // handlers that were there before.
         unsafe {
@@ -3376,6 +3461,77 @@ mod tests {
             other => panic!("the relay should end on its output: {other:?}"),
         }
         rig.server.join().unwrap();
+    }
+
+    #[test]
+    fn the_detach_key_detaches_while_the_terminal_takes_no_output() {
+        use std::os::fd::AsRawFd;
+        // Nobody reads the emulator's side of the pseudo-terminal, and the
+        // server sends more than it and the connection hold.
+        let (_master, slave) = pty();
+        let _raw = RawMode::enter(slave.as_raw_fd());
+        let rig = rig(|mut ws| {
+            ws.get_mut()
+                .set_write_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            for _ in 0..1024 {
+                let some = Message::Binary(vec![b'x'; 16 * 1024].into());
+                if ws.send(some).is_err() {
+                    break;
+                }
+            }
+            vec![]
+        });
+        let (keys, input) = keys();
+        let (tx, ended) = std::sync::mpsc::channel();
+        let base = rig.base.clone();
+        let mut out = unblocking_terminal(slave.as_raw_fd()).unwrap();
+        std::thread::spawn(move || {
+            let connection = connect(&base, "tok", ID).unwrap();
+            let _ = tx.send(relay(connection, input, &mut out, &mut || None));
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        keys.send(vec![DETACH_KEY]).unwrap();
+        assert_eq!(
+            ended.recv_timeout(CLOSE_TIMEOUT + Duration::from_secs(2)),
+            Ok(Ended::Detached),
+            "Ctrl-\\ waited for the terminal"
+        );
+        rig.server.join().unwrap();
+    }
+
+    #[test]
+    fn output_a_terminal_takes_slowly_is_shown_whole_and_in_order() {
+        /// Takes a little, then nothing, in turn.
+        struct Slow(Sink, bool);
+        impl Write for Slow {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                self.0.write(&b[..b.len().min(8 * 1024)])
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sent: Vec<u8> = (0..400 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let frames = sent.clone();
+        let rig = rig(move |mut ws| {
+            for frame in frames.chunks(50_000) {
+                ws.send(Message::Binary(frame.to_vec().into())).unwrap();
+            }
+            finish(&mut ws);
+            vec![]
+        });
+        let (_keys, input) = keys();
+        let sink = Sink::default();
+        let connection = connect(&rig.base, "tok", ID).unwrap();
+        let mut out = Slow(sink.clone(), false);
+        let ended = relay(connection, input, &mut out, &mut || None);
+        assert!(matches!(ended, Ended::Closed(_)), "{ended:?}");
+        assert!(*sink.0.lock().unwrap() == sent, "output lost or reordered");
     }
 
     #[test]
