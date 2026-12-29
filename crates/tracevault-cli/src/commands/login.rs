@@ -230,6 +230,12 @@ where
         session.clone(),
     );
     creds.save()?;
+    // The login is real from here on: remember where it was made, apart from
+    // the credential, so the next `login` (after a logout too) can omit the
+    // URL. Failing to remember is not worth failing a login over.
+    if let Err(e) = crate::last_server::save(server_url) {
+        eprintln!("Warning: could not remember the server URL for the next login: {e}");
+    }
 
     // A suite without AI Tracing: Control Plane is who there is to ask.
     let Some(tracing_url) = tracing_url else {
@@ -435,6 +441,72 @@ mod tests {
         assert_eq!(auth.refresh_token, "the-rt");
         assert_eq!(auth.access_token, "the-at");
         assert_eq!(auth.client_id, "tracing-cli");
+    }
+
+    fn me_alice() -> String {
+        http_json(
+            "200 OK",
+            r#"{"user_id":"11111111-1111-4111-8111-111111111111","email":"alice@example.com","name":"Alice","role":"ai-tracing-admin"}"#,
+        )
+    }
+
+    /// A whole login against a fresh fake server, in whatever config dir the
+    /// caller set. Returns the server's address.
+    async fn login_to_fresh_server() -> String {
+        let (base, _rx) = spawn_seq_with(|base| login_responses(base, me_alice()));
+        super::login_with(&base, true, |_| std::future::ready(()))
+            .await
+            .expect("a complete flow must succeed");
+        base
+    }
+
+    /// VIS-1373: the server a login was given outlives a logout, and the
+    /// next login without `--server-url` goes there.
+    #[tokio::test]
+    async fn the_last_server_survives_logout_and_is_reused() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut _guard = crate::test_helpers::EnvVarGuard::new();
+        _guard.set("XDG_CONFIG_HOME", dir.path());
+
+        let base = login_to_fresh_server().await;
+        crate::commands::logout::logout()
+            .await
+            .expect("logout must succeed");
+        assert!(Credentials::load().is_none(), "logout drops the credential");
+
+        assert_eq!(crate::last_server::resolve(None).unwrap(), base);
+    }
+
+    /// VIS-1373: an explicit `--server-url` picks another server, and that
+    /// one becomes the remembered default.
+    #[tokio::test]
+    async fn an_explicit_server_becomes_the_new_remembered_one() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut _guard = crate::test_helpers::EnvVarGuard::new();
+        _guard.set("XDG_CONFIG_HOME", dir.path());
+
+        let first = login_to_fresh_server().await;
+        let second = login_to_fresh_server().await;
+        assert_ne!(first, second);
+        assert_eq!(crate::last_server::resolve(None).unwrap(), second);
+    }
+
+    /// A login that never got a session remembers nothing either.
+    #[tokio::test]
+    async fn a_server_without_keycloak_is_not_remembered() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut _guard = crate::test_helpers::EnvVarGuard::new();
+        _guard.set("XDG_CONFIG_HOME", dir.path());
+
+        let (base, _rx) =
+            spawn_seq_with(|_| vec![http_json("200 OK", r#"{"oidc_enabled":false}"#)]);
+        super::login_with(&base, true, |_| std::future::ready(()))
+            .await
+            .expect_err("no Keycloak, no login");
+        assert_eq!(crate::last_server::load(), None);
     }
 
     /// What a Control Plane answers `public-config` with; `tracing` is the
