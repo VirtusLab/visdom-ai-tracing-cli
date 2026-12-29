@@ -376,10 +376,10 @@ fn built_in(
 /// uploads the bundle and creates the chat from it. Nothing is uploaded
 /// when the bundle cannot be built or the answer is no.
 ///
-/// The answer may come long after the login was read, its token expired
-/// by then: once the developer says yes, `orchestrator` becomes one with
-/// the login read again ([`Orchestrator::logged_in_again`]), which the
-/// upload, the chat and whatever follows use.
+/// Packing, the answer and the upload may each take longer than the token
+/// has left: before the upload and before the chat is created,
+/// `orchestrator` becomes one with the login read again
+/// ([`Orchestrator::logged_in_again`]), which whatever follows uses.
 pub fn send(
     runtime: &tokio::runtime::Runtime,
     orchestrator: &mut Orchestrator,
@@ -421,13 +421,12 @@ pub fn send(
         "{}",
         summary(url, &project.slug, &agent, local, Some(size))
     );
-    if consent == Consent::Ask {
-        if !ask() {
-            return Ok(Pushed::Declined);
-        }
-        *orchestrator = runtime.block_on(orchestrator.logged_in_again())?;
+    if consent == Consent::Ask && !ask() {
+        return Ok(Pushed::Declined);
     }
+    *orchestrator = runtime.block_on(orchestrator.logged_in_again())?;
     let attachment_id = runtime.block_on(orchestrator.upload(&project.id, bundle))?;
+    *orchestrator = runtime.block_on(orchestrator.logged_in_again())?;
     let handoff = Handoff {
         attachment_id,
         workdir: local.workdir.clone(),
