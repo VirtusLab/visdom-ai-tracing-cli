@@ -389,10 +389,14 @@ pub fn stop(
         return Err(RemoteError::Usage(STOP_NEEDS_ID.to_string()));
     }
     let consent = consent(yes, terminal, STOP_NEEDS_TERMINAL)?;
-    let orchestrator = orchestrator::connect(env, runtime)?;
+    let mut orchestrator = orchestrator::connect(env, runtime)?;
     let (id, title) = runtime.block_on(stop_target(&orchestrator, wanted))?;
-    if consent == Consent::Ask && !ask(&id, title.as_deref()) {
-        return Ok(Stopped::Declined);
+    if consent == Consent::Ask {
+        if !ask(&id, title.as_deref()) {
+            return Ok(Stopped::Declined);
+        }
+        // The answer may have come after the token expired.
+        orchestrator = runtime.block_on(orchestrator.logged_in_again())?;
     }
     runtime.block_on(orchestrator.complete_chat(&id))?;
     Ok(Stopped::Completed(id))
