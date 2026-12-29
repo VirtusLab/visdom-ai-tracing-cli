@@ -377,18 +377,24 @@ pub fn open(cwd: &Path) -> Result<Repo, String> {
                 .into(),
         );
     }
-    let (tracked, gitlink) = index(&root)?;
+    refuse_unsupported(&root)?;
+    Ok(Repo { root })
+}
+
+/// Refuses submodules and Git LFS, by what is checked out now.
+fn refuse_unsupported(root: &Path) -> Result<(), String> {
+    let (tracked, gitlink) = index(root)?;
     if gitlink || root.join(".gitmodules").exists() {
         return Err(
             "this repository uses submodules, which visdom cannot carry to a remote session".into(),
         );
     }
-    if uses_lfs(&root, &tracked)? {
+    if uses_lfs(root, &tracked)? {
         return Err(
             "this repository uses Git LFS, which visdom cannot carry to a remote session".into(),
         );
     }
-    Ok(Repo { root })
+    Ok(())
 }
 
 /// Reads the checkout `cwd` is in: [`open`], then [`Repo::capture`].
@@ -415,6 +421,8 @@ impl Repo {
         if unmerged {
             return Err(unresolved(&root));
         }
+        // Another branch may have been checked out since `open`.
+        refuse_unsupported(&root)?;
         if let Some(nested) = nested.first() {
             return Err(format!(
                 "{} is a git repository inside this one, which visdom cannot carry to a remote \
@@ -833,6 +841,21 @@ pub(crate) mod tests {
             capture(p).unwrap_err(),
             "this repository uses submodules, which visdom cannot carry to a remote session"
         );
+    }
+
+    #[test]
+    fn what_was_checked_out_since_it_was_opened_is_refused_too() {
+        let dir = repo();
+        let opened = open(dir.path()).unwrap();
+        fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        fs::write(dir.path().join("a.bin"), "x").unwrap();
+        run(dir.path(), &["-c", "filter.lfs.clean=cat", "add", "."]);
+        assert_eq!(opened.capture().unwrap_err(), LFS_REFUSAL);
+        run(dir.path(), &["rm", "-q", "-f", ".gitattributes", "a.bin"]);
+        opened.capture().unwrap();
+        fs::write(dir.path().join(".gitmodules"), "[submodule \"s\"]\n").unwrap();
+        let err = opened.capture().unwrap_err();
+        assert!(err.contains("uses submodules"), "{err}");
     }
 
     const LFS_REFUSAL: &str =
