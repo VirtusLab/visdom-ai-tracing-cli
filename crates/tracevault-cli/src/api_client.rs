@@ -16,6 +16,10 @@ pub struct ApiClient {
     /// it; tests override it so the boundary is deterministic instead of
     /// depending on wall-clock time.
     now: fn() -> i64,
+    /// The `email` of the credentials file whose session replaced the one
+    /// this client was built with (see `refresh_locked`); `None` while the
+    /// session is still that one. Written with the session lock held.
+    adopted_email: std::sync::Mutex<Option<String>>,
 }
 
 /// A [`Credential`] prepared for use by a client.
@@ -36,6 +40,12 @@ pub struct IssuedToken {
     pub token: String,
     /// Unix seconds; `None` for an API key, which does not expire.
     pub expires_at: Option<i64>,
+    /// `Some` when the token is not of the session the client was built
+    /// with, but of one found in the credentials file while refreshing:
+    /// another login may have been saved there meanwhile. It is that file's
+    /// `email` (empty when it has none), so whoever reports the token's user
+    /// names the one whose token this is.
+    pub adopted_login_email: Option<String>,
 }
 
 /// Hand-written so no `{:?}` can leak the token.
@@ -44,6 +54,7 @@ impl fmt::Debug for IssuedToken {
         f.debug_struct("IssuedToken")
             .field("token", &"<redacted>")
             .field("expires_at", &self.expires_at)
+            .field("adopted_login_email", &self.adopted_login_email)
             .finish()
     }
 }
@@ -380,6 +391,7 @@ impl ApiClient {
                 .build()
                 .unwrap_or_default(),
             now: now_unix,
+            adopted_email: std::sync::Mutex::new(None),
         }
     }
 
@@ -462,11 +474,17 @@ impl ApiClient {
                 Ok(Some(IssuedToken {
                     token: guard.access_token.clone(),
                     expires_at: Some(guard.access_expires_at),
+                    adopted_login_email: self
+                        .adopted_email
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
                 }))
             }
             _ => Ok(self.bearer().await?.map(|token| IssuedToken {
                 token,
                 expires_at: None,
+                adopted_login_email: None,
             })),
         }
     }
@@ -543,15 +561,17 @@ impl ApiClient {
         // 401 retry tests, which fail if it always adopts.
         //
         // ... and only from a file that is still this server's (see above).
-        if let Some(disk) = Credentials::load()
+        if let Some((disk, disk_email)) = Credentials::load()
             .filter(|c| c.is_for(&self.base_url))
-            .and_then(|c| c.auth)
+            .and_then(|c| Some((c.auth?, c.email)))
         {
             let disk_is_newer = disk.access_expires_at > session.access_expires_at;
             let ours_superseded = disk.refresh_token != session.refresh_token;
             if disk_is_newer || ours_superseded {
                 let disk_needs_refresh = disk.needs_refresh(now);
                 *session = disk;
+                // The file may be another login by now, of another user.
+                *self.adopted_email.lock().unwrap_or_else(|e| e.into_inner()) = Some(disk_email);
                 if !disk_needs_refresh {
                     return Ok(());
                 }
@@ -1359,6 +1379,7 @@ mod tests {
             IssuedToken {
                 token: "secret".into(),
                 expires_at: Some(1),
+                adopted_login_email: None,
             }
         );
         assert!(!dbg.contains("secret"), "token leaked: {dbg}");
@@ -1408,6 +1429,73 @@ mod tests {
             .expect("adopting the on-disk session must not require the IdP");
         assert_eq!(token.as_deref(), Some("other-process-at"));
     }
+    /// Another terminal logged in as someone else to the same server while
+    /// this client held a session about to run out: the token handed out is
+    /// the new login's, and so must be the email reported with it.
+    #[tokio::test]
+    async fn token_valid_for_names_the_login_an_adopted_session_came_from() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut _guard = crate::test_helpers::EnvVarGuard::new();
+        _guard.set("XDG_CONFIG_HOME", dir.path());
+        let creds_dir = dir.path().join("visdom");
+        std::fs::create_dir_all(&creds_dir).unwrap();
+        std::fs::write(
+            creds_dir.join("credentials.json"),
+            format!(
+                r#"{{"server_url":"https://example.com","email":"bob@b.com","auth":{{"issuer":"http://127.0.0.1:1","client_id":"tracing-cli","refresh_token":"bob-rt","access_token":"bob-at","access_expires_at":{}}}}}"#,
+                NOW + 3600
+            ),
+        )
+        .unwrap();
+
+        let client = ApiClient::with_credential(
+            "https://example.com",
+            Some(Credential::Keycloak(session(
+                "http://127.0.0.1:1",
+                NOW + 10,
+            ))),
+        )
+        .with_now(fixed_now);
+
+        let issued = client.token_valid_for(60).await.unwrap().unwrap();
+        assert_eq!(issued.token, "bob-at");
+        assert_eq!(issued.adopted_login_email.as_deref(), Some("bob@b.com"));
+    }
+
+    /// The session the client was built with, kept or refreshed, is still
+    /// the login its caller read: nothing was adopted.
+    #[tokio::test]
+    async fn token_valid_for_reports_no_adoption_for_its_own_session() {
+        let _env_lock = crate::test_helpers::lock_env_mutation().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut _guard = crate::test_helpers::EnvVarGuard::new();
+        _guard.set("XDG_CONFIG_HOME", dir.path());
+        let (issuer, _rx) = crate::test_helpers::spawn_seq_with(|base| {
+            vec![
+                crate::test_helpers::http_json(
+                    "200 OK",
+                    &format!(r#"{{"issuer":"{base}","token_endpoint":"{base}/token"}}"#),
+                ),
+                crate::test_helpers::http_json(
+                    "200 OK",
+                    r#"{"access_token":"fresh-at","refresh_token":"fresh-rt","expires_in":300}"#,
+                ),
+            ]
+        });
+        write_keycloak_file(dir.path(), "https://example.com", &issuer, NOW + 10);
+
+        let client = ApiClient::with_credential(
+            "https://example.com",
+            Some(Credential::Keycloak(session(&issuer, NOW + 10))),
+        )
+        .with_now(fixed_now);
+
+        let issued = client.token_valid_for(60).await.unwrap().unwrap();
+        assert_eq!(issued.token, "fresh-at");
+        assert_eq!(issued.adopted_login_email, None);
+    }
+
     /// There is one credentials file but a machine can target several
     /// Visdom instances. A file belonging to instance B must NOT be adopted
     /// by a client talking to instance A (that would send B's token to A), and
