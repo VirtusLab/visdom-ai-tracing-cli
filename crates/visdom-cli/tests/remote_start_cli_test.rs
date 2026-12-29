@@ -135,6 +135,31 @@ fn uploaded(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
 }
 
 #[test]
+fn a_login_of_another_account_made_meanwhile_sends_nothing() {
+    let sb = Sandbox::new();
+    let repo = checkout();
+    // Another account on the same instance, logged in while the agent is
+    // looked up.
+    let other = jwt(serde_json::json!({
+        "aud": ["orchestrator"], "preferred_username": "anna", "sub": "9a8b7c6d",
+    }));
+    let saved = sb.config_root().join("visdom/credentials.json");
+    sb.log_in("https://cp.example.com", &other);
+    let login = fs::read_to_string(&saved).unwrap();
+    let server = orchestrator_with(move |route| {
+        if route == AGENTS {
+            fs::write(&saved, &login).unwrap();
+        }
+    });
+    let out = start(&sb, &server, repo.path(), &["--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("another account"), "{}", stderr(&out));
+    assert_eq!(server.routes(), [PROJECTS, AGENTS]);
+}
+
+#[test]
 fn remote_start_yes_sends_the_checkout_without_a_conversation_into_the_fixed_folder() {
     let sb = Sandbox::new();
     let repo = checkout();
