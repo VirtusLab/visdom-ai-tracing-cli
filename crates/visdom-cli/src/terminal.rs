@@ -26,6 +26,7 @@
 //! The upgrade request is made here rather than by tungstenite, so that a
 //! refusal's body is read whole, however it is split on the way.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
@@ -78,9 +79,13 @@ const MAX_HELD: usize = 32;
 /// relay; past that the keyboard is held back, and the terminal holds what
 /// is typed.
 const KEY_QUEUE: usize = 16;
-/// How much of what was typed one pass of the relay sends before it looks
-/// at the connection again.
+/// How much of what was typed one pass of the relay reads, and sends, before
+/// it looks at the connection again.
 const KEY_BUDGET: usize = 64 * 1024;
+/// How much of what was typed may wait here for the connection, so that a
+/// Ctrl-\ behind a large paste is still seen; past that the keyboard is held
+/// back.
+const MAX_TYPED_AHEAD: usize = 16 * 1024 * 1024;
 /// How much of what arrived (bytes of its frames) one pass of the relay takes
 /// before it looks at the keyboard again.
 const OUTPUT_BUDGET: usize = 64 * 1024;
@@ -749,8 +754,8 @@ fn accepts(head: &Head, accept: &str) -> Result<(), WsError> {
 /// was typed, notices a new window size, flushes, and waits for the
 /// connection or the keyboard. Each pass takes a bounded share of both, and
 /// what was typed is sent only once what was sent before has gone; until
-/// then up to [`KEY_BUDGET`] of it is read ahead and held, so that Ctrl-\ or
-/// the end of standard input still detaches at once. `size` is the
+/// then up to [`MAX_TYPED_AHEAD`] of it is read ahead and held, so that Ctrl-\
+/// or the end of standard input still detaches at once. `size` is the
 /// terminal's (rows, columns).
 pub fn relay(
     connection: Connection,
@@ -791,11 +796,10 @@ pub fn relay(
     let mut held_since: Option<Instant> = None;
     // Whether some of what was sent waits for the connection to take it.
     let mut unsent = false;
-    // What was typed while that waits, in order, not yet sent: at most
-    // about KEY_BUDGET, so that a Ctrl-\ or the end of standard input is
-    // still seen however slow the connection is. Past that the keyboard
-    // is held back, as when the queue is full.
-    let mut typed_ahead: Vec<u8> = Vec::new();
+    // What was typed and not yet sent, in order: a Ctrl-\ or the end of
+    // standard input is seen when it is read, however slow the connection
+    // is to take what came before it.
+    let mut typed_ahead: VecDeque<u8> = VecDeque::new();
     // What the connection had taken, and since when it took no more.
     let mut progress = (socket.get_ref().sent(), Instant::now());
     loop {
@@ -841,23 +845,14 @@ pub fn relay(
                 Err(e) => return closed(e),
             }
         }
-        // What was typed: sent once what was sent before has gone, and
-        // read meanwhile only into `typed_ahead`, as far as it has room, to
-        // see a detach.
+        // What was typed, read as far as there is room for it.
         let mut more_typed = false;
         // Whether all that was typed has been read.
         let mut all_read = false;
         let mut typed = 0;
-        if !unsent && !typed_ahead.is_empty() {
-            let ahead = std::mem::take(&mut typed_ahead);
-            typed += ahead.len();
-            if let Err(e) = send_keys(&mut socket, ahead) {
-                return closed(e);
-            }
-        }
         keys.drain_wake();
-        loop {
-            if (if unsent { typed_ahead.len() } else { typed }) >= KEY_BUDGET {
+        while typed_ahead.len() < MAX_TYPED_AHEAD {
+            if typed >= KEY_BUDGET {
                 more_typed = true;
                 break;
             }
@@ -865,15 +860,11 @@ pub fn relay(
                 Ok(chunk) => {
                     typed += chunk.len();
                     let (bytes, detached) = scanner.feed(&chunk);
-                    typed_ahead.extend_from_slice(&bytes);
-                    // On a detach, what was typed before it goes too, as
-                    // far as closing gets it out.
-                    if !unsent || detached {
-                        if let Err(e) = send_keys(&mut socket, std::mem::take(&mut typed_ahead)) {
-                            return closed(e);
-                        }
-                    }
+                    typed_ahead.extend(bytes);
+                    // What was typed before it goes too, as far as closing
+                    // gets it out.
                     if detached {
+                        let _ = send_keys(&mut socket, typed_ahead.into());
                         close(&mut socket);
                         return Ended::Detached;
                     }
@@ -886,8 +877,8 @@ pub fn relay(
                 // Standard input ended: nothing more can be typed, so
                 // leave the session running.
                 Err(TryRecvError::Disconnected) => {
-                    typed_ahead.extend_from_slice(&scanner.take_held());
-                    let _ = send_keys(&mut socket, typed_ahead);
+                    typed_ahead.extend(scanner.take_held());
+                    let _ = send_keys(&mut socket, typed_ahead.into());
                     close(&mut socket);
                     return Ended::Detached;
                 }
@@ -901,7 +892,12 @@ pub fn relay(
         // The rest of an escape sequence did not come: it is what was typed.
         if !unsent && all_read && held_since.is_some_and(|since| since.elapsed() >= ESCAPE_WAIT) {
             held_since = None;
-            if let Err(e) = send_keys(&mut socket, scanner.take_held()) {
+            typed_ahead.extend(scanner.take_held());
+        }
+        // Sent a pass's worth at a time, once what was sent before has gone.
+        if !unsent {
+            let now = typed_ahead.len().min(KEY_BUDGET);
+            if let Err(e) = send_keys(&mut socket, typed_ahead.drain(..now).collect()) {
                 return closed(e);
             }
         }
@@ -930,9 +926,8 @@ pub fn relay(
         } else if progress.1.elapsed() >= send_timeout {
             return stalled();
         }
-        // Whether the keyboard is read on the next pass: always once what
-        // was sent has gone, and meanwhile while there is room for it.
-        let reading = !unsent || typed_ahead.len() < KEY_BUDGET;
+        // Whether the keyboard is read on the next pass.
+        let reading = typed_ahead.len() < MAX_TYPED_AHEAD;
         // Until there is something to do.
         let mut wait = SIZE_POLL.saturating_sub(last_size_check.elapsed());
         if let Some(since) = held_since.filter(|_| !unsent) {
@@ -2997,6 +2992,18 @@ mod tests {
     #[test]
     fn the_detach_key_detaches_while_a_send_is_backed_up() {
         detaches_while_backed_up(b"", |keys| keys.send(vec![DETACH_KEY]).unwrap());
+    }
+
+    #[test]
+    fn the_detach_key_behind_a_paste_detaches_while_a_send_is_backed_up() {
+        // As the keyboard is read: 4 KiB at a time, with the key right after
+        // the paste. Sent from here: a queue that stays full would hold it.
+        detaches_while_backed_up(b"", |keys| {
+            for _ in 0..(1 << 20) / 4096 {
+                keys.send(vec![b'a'; 4096]).unwrap();
+            }
+            keys.send(vec![DETACH_KEY]).unwrap();
+        });
     }
 
     #[test]
