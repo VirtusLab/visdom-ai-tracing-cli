@@ -135,6 +135,9 @@ pub struct ChatStatus {
     /// `Active`, `Completed`, `Failed`, …
     pub status: String,
     pub title: Option<String>,
+    /// Whether it is a remote session, and not a chat on the console's page.
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 fn lenient_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -1334,7 +1337,8 @@ mod tests {
             o.chat_session("C1").await.unwrap(),
             Some(ChatStatus {
                 status: "Completed".into(),
-                title: Some("t".into())
+                title: Some("t".into()),
+                interactive: true,
             })
         );
         // The mock answers 404 for any route it was not given.

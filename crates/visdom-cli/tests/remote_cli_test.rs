@@ -167,7 +167,11 @@ fn stop_yes_on_a_full_id_asks_the_orchestrator_about_that_session_only() {
     let look = format!("GET /api/v1/chat_sessions/{FIRST}");
     let complete = format!("POST /api/v1/chat_sessions/{FIRST}/complete");
     let server = MockServer::start(&[
-        (&look, 200, r#"{"status":"Active","title":"fix the build"}"#),
+        (
+            &look,
+            200,
+            r#"{"status":"Active","title":"fix the build","interactive":true}"#,
+        ),
         (&complete, 200, "{}"),
     ]);
     let sb = Sandbox::new();
@@ -181,7 +185,11 @@ fn stop_yes_on_a_full_id_asks_the_orchestrator_about_that_session_only() {
 #[test]
 fn stop_on_a_full_id_that_is_not_active_names_its_status() {
     let look = format!("GET /api/v1/chat_sessions/{FIRST}");
-    let server = MockServer::start(&[(&look, 200, r#"{"status":"Completed","title":null}"#)]);
+    let server = MockServer::start(&[(
+        &look,
+        200,
+        r#"{"status":"Completed","title":null,"interactive":true}"#,
+    )]);
     let sb = Sandbox::new();
     let output = remote(&sb, &server, &["stop", FIRST, "--yes"])
         .output()

@@ -248,6 +248,9 @@ pub async fn stop_target(
             None => Err(format!(
                 "the Orchestrator has no remote session {wanted} of yours"
             )),
+            Some(s) if !s.interactive => Err(format!(
+                "{wanted} is a chat, not a remote session: end it on its page in the Orchestrator"
+            )),
             Some(s) if s.status != "Active" => Err(format!(
                 "remote session {wanted} is not active ({}): there is nothing to stop",
                 s.status
@@ -501,7 +504,11 @@ mod tests {
     #[tokio::test]
     async fn stopping_a_full_id_that_is_not_active_names_its_status() {
         let look = format!("GET /api/v1/chat_sessions/{FULL_ID}");
-        let server = MockServer::start(&[(&look, 200, r#"{"status":"Completed","title":"t"}"#)]);
+        let server = MockServer::start(&[(
+            &look,
+            200,
+            r#"{"status":"Completed","title":"t","interactive":true}"#,
+        )]);
         let orchestrator = Orchestrator::new(&server.url, "t");
         assert_eq!(
             stop_target(&orchestrator, FULL_ID).await.unwrap_err(),
@@ -512,7 +519,7 @@ mod tests {
         let server = MockServer::start(&[(
             &format!("GET /api/v1/chat_sessions/{FULL_ID}"),
             200,
-            r#"{"status":"Active","title":"fix it"}"#,
+            r#"{"status":"Active","title":"fix it","interactive":true}"#,
         )]);
         let orchestrator = Orchestrator::new(&server.url, "t");
         assert_eq!(
@@ -527,6 +534,20 @@ mod tests {
             stop_target(&orchestrator, FULL_ID).await.unwrap_err(),
             format!("the Orchestrator has no remote session {FULL_ID} of yours")
         );
+    }
+
+    #[tokio::test]
+    async fn a_full_id_of_a_chat_that_is_not_a_remote_session_is_not_stopped() {
+        let look = format!("GET /api/v1/chat_sessions/{FULL_ID}");
+        for body in [
+            r#"{"status":"Active","title":"t","interactive":false}"#,
+            r#"{"status":"Active","title":"t"}"#,
+        ] {
+            let server = MockServer::start(&[(&look, 200, body)]);
+            let orchestrator = Orchestrator::new(&server.url, "t");
+            let err = stop_target(&orchestrator, FULL_ID).await.unwrap_err();
+            assert!(err.contains("not a remote session"), "{err}");
+        }
     }
 
     #[tokio::test]
