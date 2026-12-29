@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.19](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.18...v0.29.19) - 2026-12-29
+
+### Added
+
+- *(login)* reuse the last server URL when --server-url is omitted (VIS-1373)
+
+### Fixed
+
+- *(login)* fall back to an existing login's server and keep it on logout (VIS-1373)
+
 ## [0.29.18](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.17...v0.29.18) - 2026-12-22
 
 ### Fixed
