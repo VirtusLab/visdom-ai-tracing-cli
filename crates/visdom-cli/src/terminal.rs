@@ -8,7 +8,8 @@
 //! `{"resize":{"rows":R,"cols":C}}` from here resizes the pod's TTY (the
 //! first one is what lets herdr attach: a fresh exec TTY is 0x0); the
 //! server's text frame [`TAKEOVER_MESSAGE`] says another terminal took
-//! over, and a close without it that the relay ended on the server's side.
+//! over, [`REVOKED_MESSAGE`] that the user lost access, and a close without
+//! either that the relay ended on the server's side.
 //! The server pings every minute and drops a client it has not heard from
 //! for two, so the relay answers pings while nobody types.
 //!
@@ -63,6 +64,9 @@ const SIZE_POLL: Duration = Duration::from_millis(200);
 /// What the Orchestrator sends a terminal before closing it, once another
 /// terminal attached (its `chat_terminal::TAKEOVER_MESSAGE`).
 pub const TAKEOVER_MESSAGE: &str = "detached: another terminal attached";
+/// What it sends before closing a terminal whose user may no longer use the
+/// session (its `chat_terminal::REVOKED_MESSAGE`).
+pub const REVOKED_MESSAGE: &str = "detached: you no longer have access to this session";
 /// The size sent when the terminal's own cannot be read.
 const DEFAULT_SIZE: (u16, u16) = (24, 80);
 /// How long the connection may accept nothing of what is sent before the
@@ -108,6 +112,8 @@ pub enum Ended {
     Detached,
     /// Another terminal attached to the session.
     TakenOver,
+    /// The user may no longer use the session.
+    AccessLost,
     /// The Orchestrator closed the connection, or it dropped; the text says
     /// how.
     Closed(String),
@@ -854,10 +860,18 @@ pub fn relay(
                     }
                     taken += bytes.len();
                 }
-                Ok(Message::Text(text)) if text.as_str().trim() == TAKEOVER_MESSAGE => {
+                Ok(Message::Text(text)) => {
+                    let how = match text.as_str().trim() {
+                        TAKEOVER_MESSAGE => Ended::TakenOver,
+                        REVOKED_MESSAGE => Ended::AccessLost,
+                        _ => {
+                            taken += text.len().max(1);
+                            continue;
+                        }
+                    };
                     finish_showing(out, unshown, CLOSE_TIMEOUT);
                     close(&mut socket);
-                    return Ended::TakenOver;
+                    return how;
                 }
                 Ok(Message::Close(frame)) => {
                     // The answer to the close, briefly.
@@ -873,7 +887,7 @@ pub fn relay(
                         None => "the Orchestrator closed the connection".into(),
                     });
                 }
-                // Pings (their Pong is queued), and other text.
+                // Pings (their Pong is queued).
                 Ok(other) => taken += other.len().max(1),
                 // The rest of a frame, if it started, comes later: tungstenite
                 // keeps what it has of it.
@@ -1972,18 +1986,20 @@ mod tests {
     }
 
     #[test]
-    fn the_takeover_message_ends_with_taken_over() {
-        let rig = rig(|mut ws| {
-            ws.send(Message::Text(TAKEOVER_MESSAGE.into())).unwrap();
-            finish(&mut ws);
-            vec![]
-        });
-        let (_keys, input) = keys();
-        let ended = client(&rig.base, input, Sink::default());
-        assert_eq!(
-            ended.recv_timeout(Duration::from_secs(10)).unwrap(),
-            Ended::TakenOver
-        );
+    fn the_servers_last_message_says_how_it_ended() {
+        for (message, how) in [
+            (TAKEOVER_MESSAGE, Ended::TakenOver),
+            (REVOKED_MESSAGE, Ended::AccessLost),
+        ] {
+            let rig = rig(move |mut ws| {
+                ws.send(Message::Text(message.into())).unwrap();
+                finish(&mut ws);
+                vec![]
+            });
+            let (_keys, input) = keys();
+            let ended = client(&rig.base, input, Sink::default());
+            assert_eq!(ended.recv_timeout(Duration::from_secs(10)).unwrap(), how);
+        }
     }
 
     #[test]
