@@ -355,6 +355,8 @@ impl Orchestrator {
 
     /// Uploads a session bundle (`handoff.tar.gz`) to the project and
     /// returns its `storage_ref`, the `attachment_id` of a [`Handoff`].
+    /// Private: until its session exists only the uploader can open it (an
+    /// Orchestrator that does not know the parameter ignores it).
     pub async fn upload(&self, project_id: &str, file: &Path) -> Result<String, String> {
         #[derive(Deserialize)]
         struct Stored {
@@ -370,7 +372,9 @@ impl Orchestrator {
         let form = reqwest::multipart::Form::new().part("file", part);
         let request = self
             .http
-            .post(self.url(&format!("/api/v1/projects/{project_id}/attachments")))
+            .post(self.url(&format!(
+                "/api/v1/projects/{project_id}/attachments?private=true"
+            )))
             .multipart(form);
         let body = self
             .send(step, UPLOAD_TIMEOUT, request)
@@ -742,7 +746,7 @@ mod tests {
 
     const PROJECTS: &str = "GET /api/v1/projects";
     const AGENTS: &str = "GET /api/v1/agents?project_id=P1&mode=agent";
-    const UPLOAD: &str = "POST /api/v1/projects/P1/attachments";
+    const UPLOAD: &str = "POST /api/v1/projects/P1/attachments?private=true";
     const CREATE: &str = "POST /api/v1/projects/P1/chat_sessions";
     const INTERACTIVE: &str = "GET /api/v1/chat_sessions/interactive";
 
