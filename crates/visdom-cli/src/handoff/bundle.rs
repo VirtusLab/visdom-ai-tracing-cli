@@ -24,8 +24,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
-use super::checkout::{fingerprint, git_run, Checkout};
-use super::transcript::Transcript;
+use super::checkout::{fingerprint, git_run, is_captured, shown_path, Checkout};
+use super::transcript::{linked, Transcript};
 
 pub const MAX_BUNDLE_BYTES: u64 = 25 * 1024 * 1024;
 
@@ -71,12 +71,15 @@ impl std::fmt::Display for BuildError {
 
 impl std::error::Error for BuildError {}
 
+/// The archive's file name.
+const ARCHIVE: &str = "handoff.tar.gz";
+
 /// Why a bundle is refused when the repository's HEAD or branch no longer
 /// points at the commit that was read, or the work tree is not the one that
 /// was read.
 const MOVED: &str = "the checkout changed while it was being packed; run the command again";
 
-/// A file in the build's scratch directory, removed when this is dropped.
+/// A file in the build's staging folder, removed when this is dropped.
 #[derive(Debug)]
 struct Scratch(PathBuf);
 
@@ -91,8 +94,8 @@ impl Drop for Scratch {
 /// read. The refs are bundled as they are now, so a bundle whose heads are
 /// not the captured commit (a commit or a switch since) is refused: the
 /// manifest and the patch describe that commit.
-fn repo_bundle(checkout: &Checkout, out_dir: &Path, limit: u64) -> Result<Scratch, BuildError> {
-    let file = Scratch(out_dir.join("repo.bundle.tmp"));
+fn repo_bundle(checkout: &Checkout, staging: &Path, limit: u64) -> Result<Scratch, BuildError> {
+    let file = Scratch(staging.join("repo.bundle.tmp"));
     let mut args: Vec<OsString> = vec![
         "bundle".into(),
         "create".into(),
@@ -303,7 +306,11 @@ fn untracked_tar(
 
 /// Adds the transcript's side folder as `name`, its `.jsonl` files cut to
 /// complete lines: subagents may still be writing them.
+/// A folder that is a symbolic link is refused: it leads out of the session's.
 fn append_side_dir<W: Write>(tar: &mut tar::Builder<W>, name: &Path, dir: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(dir)?.is_symlink() {
+        return Err(io::Error::other(linked(dir)));
+    }
     tar.append_dir(name, dir)?;
     let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
@@ -369,13 +376,29 @@ impl Write for Capped {
 
 /// Builds `out_dir/handoff.tar.gz` from the checkout and, for `visdom push`,
 /// the session; `visdom remote start` sends the checkout alone. Refuses a
-/// bundle over `MAX_BUNDLE_BYTES` compressed, leaving no archive behind.
+/// bundle over `MAX_BUNDLE_BYTES` compressed. The archive is its owner's
+/// alone to read, and is there only once it is whole and checked. Refuses an
+/// `out_dir` whose files are part of the checkout.
 pub fn build(
     checkout: &Checkout,
     session: Option<Session>,
     out_dir: &Path,
 ) -> Result<PathBuf, BuildError> {
     build_within(checkout, session, out_dir, MAX_BUNDLE_BYTES)
+}
+
+/// A new folder in `out_dir` that only its owner can look into, for the
+/// archive and the files it is made of while they are written: git makes its
+/// bundle readable to everybody. Gone when dropped.
+fn staging(out_dir: &Path) -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".visdom-handoff-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(out_dir)
 }
 
 fn build_within(
@@ -388,9 +411,20 @@ fn build_within(
     // relative folder would be taken from there, and the rest from here.
     let out_dir = std::path::absolute(out_dir)
         .map_err(|e| format!("cannot use {}: {e}", out_dir.display()))?;
-    let packed = pack(checkout, session, &out_dir, limit);
+    // The archive would be a new file of the checkout, which would then
+    // never be the one that was read.
+    if is_captured(&checkout.root, &out_dir) {
+        return Err(BuildError::Failed(format!(
+            "the bundle cannot be made in {}, which is part of the checkout it is made from: \
+             set TMPDIR to a folder outside it",
+            shown_path(&out_dir)
+        )));
+    }
+    let staging = staging(&out_dir)
+        .map_err(|e| format!("cannot make a folder in {}: {e}", out_dir.display()))?;
+    let packed = pack(checkout, session, staging.path(), limit);
     // A bundle over the limit is told as that, whatever changed meanwhile:
-    // running the command again would not help. `pack` left no archive.
+    // running the command again would not help.
     if let Err(e @ (BuildError::OverLimit(_) | BuildError::RepoOverLimit(_))) = packed {
         return Err(e);
     }
@@ -402,23 +436,19 @@ fn build_within(
     // why packing failed.
     let unchanged = fingerprint(&checkout.root).map(|now| now == checkout.fingerprint);
     if unchanged != Ok(true) {
-        if let Ok(path) = &packed {
-            let _ = fs::remove_file(path);
-        }
         return Err(match (unchanged, packed) {
             (Ok(_), _) => BuildError::Failed(MOVED.to_string()),
             (Err(_), Err(e)) => e,
             (Err(e), Ok(_)) => e.into(),
         });
     }
-    let path = packed?;
-    let size = file_size(&path).inspect_err(|_| {
-        let _ = fs::remove_file(&path);
-    })?;
+    let packed = packed?;
+    let size = file_size(&packed)?;
     if size > limit {
-        let _ = fs::remove_file(&path);
         return Err(BuildError::OverLimit(size));
     }
+    let path = out_dir.join(ARCHIVE);
+    fs::rename(&packed, &path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -445,16 +475,26 @@ fn manifest(checkout: &Checkout, session: Option<Session>) -> serde_json::Value 
     manifest
 }
 
+/// Creates the archive, for its owner alone to read and write.
+fn create_private(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Writes the archive, and the files it is made of, in `staging`.
 fn pack(
     checkout: &Checkout,
     session: Option<Session>,
-    out_dir: &Path,
+    staging: &Path,
     limit: u64,
 ) -> Result<PathBuf, BuildError> {
     let manifest = manifest(checkout, session);
-    let path = out_dir.join("handoff.tar.gz");
+    let path = staging.join(ARCHIVE);
     let file =
-        fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        create_private(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     let written = Rc::new(Cell::new(0));
     let file = Capped {
         file,
@@ -473,14 +513,14 @@ fn pack(
     let entries = (|| -> Result<(), BuildError> {
         let manifest = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
         add_file(&mut tar, "manifest.json", &manifest)?;
-        let bundle = repo_bundle(checkout, out_dir, limit)?;
+        let bundle = repo_bundle(checkout, staging, limit)?;
         add_scratch(&mut tar, "git/repo.bundle", &bundle)?;
         drop(bundle);
         if let Some(patch) = &checkout.patch {
             add_file(&mut tar, "git/worktree.patch", patch)?;
         }
         if !checkout.untracked.is_empty() {
-            let inner = Scratch(out_dir.join("untracked.tar.tmp"));
+            let inner = Scratch(staging.join("untracked.tar.tmp"));
             untracked_tar(checkout, &inner.0, written.get(), limit)?;
             add_scratch(&mut tar, "git/untracked.tar", &inner)?;
         }
@@ -505,11 +545,7 @@ fn pack(
             .map_err(failed)?;
         Ok(file.file.sync_all().map_err(|e| e.to_string())?)
     });
-    if let Err(e) = packed {
-        let _ = fs::remove_file(&path);
-        return Err(e);
-    }
-    Ok(path)
+    packed.map(|()| path)
 }
 
 #[cfg(test)]
@@ -609,6 +645,7 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    #[cfg(unix)]
     #[test]
     fn untracked_names_modes_and_symlinks_survive() {
         use std::os::unix::fs::{symlink, PermissionsExt};
@@ -1064,24 +1101,84 @@ mod tests {
         assert!(in_repo.is_empty(), "{in_repo:?}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_untracked_file_over_the_limit_is_not_copied_whole_to_the_scratch_folder() {
         let dir = repo();
         fs::write(dir.path().join("big.bin"), noise(2 * 1024 * 1024)).unwrap();
         let c = capture(dir.path()).unwrap();
         let out = tempfile::tempdir().unwrap();
-        // The scratch tar's name leads to a file that stays once the build
-        // removes the name, to see how much was written to it.
-        let spy = tempfile::tempdir().unwrap();
-        let written = spy.path().join("untracked.tar");
-        std::os::unix::fs::symlink(&written, out.path().join("untracked.tar.tmp")).unwrap();
-        match build_within(&c, None, out.path(), 16 * 1024) {
+        let written = out.path().join("untracked.tar");
+        match untracked_tar(&c, &written, 0, 16 * 1024) {
             Err(BuildError::OverLimit(size)) => assert!(size > 16 * 1024, "{size}"),
             other => panic!("{other:?}"),
         }
         let copied = fs::metadata(&written).map_or(0, |m| m.len());
         assert!(copied < 256 * 1024, "{copied} bytes copied");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_archive_and_what_it_is_made_of_are_their_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        fs::set_permissions(out.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(mode(staging(out.path()).unwrap().path()), 0o700);
+        // One already there does not lend the archive its permissions.
+        fs::write(out.path().join(ARCHIVE), "old").unwrap();
+        let built = build(&c, None, out.path()).unwrap();
+        assert_eq!(mode(&built), 0o600);
+        assert_eq!(names(&unpack(&built))[0], "manifest.json");
+    }
+
+    #[test]
+    fn files_already_in_the_folder_are_left_alone() {
+        let dir = repo();
+        fs::write(dir.path().join("new.txt"), "new").unwrap();
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let theirs = ["repo.bundle.tmp", "untracked.tar.tmp"].map(|n| out.path().join(n));
+        for file in &theirs {
+            fs::write(file, "theirs").unwrap();
+        }
+        build(&c, None, out.path()).unwrap();
+        for file in &theirs {
+            assert_eq!(fs::read_to_string(file).unwrap(), "theirs");
+        }
+        // Nothing but the archive is added.
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_folder_that_is_part_of_the_checkout_is_refused_and_an_ignored_one_is_not() {
+        let dir = repo();
+        fs::write(dir.path().join(".gitignore"), "ignored/\n").unwrap();
+        for name in ["tmp", "ignored"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let c = capture(dir.path()).unwrap();
+        let err = build(&c, None, &dir.path().join("tmp")).unwrap_err();
+        assert!(err.to_string().contains("set TMPDIR"), "{err}");
+        assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
+        build(&c, None, &dir.path().join("ignored")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_side_folder_that_is_a_symlink_is_not_packed() {
+        let dir = repo();
+        let c = capture(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let private = tempfile::tempdir().unwrap();
+        fs::write(private.path().join("secret"), "s").unwrap();
+        let mut t = transcript(out.path(), b"{}\n");
+        let side = out.path().join("sess-1");
+        std::os::unix::fs::symlink(private.path(), &side).unwrap();
+        t.side_dir = Some(side);
+        let err = build(&c, with(&t, dir.path()), out.path()).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
     }
 
     #[test]
