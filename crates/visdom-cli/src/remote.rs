@@ -62,8 +62,9 @@ pub fn state(session: &RemoteSession) -> &'static str {
 
 /// Each session's id as `ps` shows it: its first [`SHORT_ID_MIN`]
 /// characters, or as many more as it takes for no other id to start the
-/// same way.
+/// same way, in any case: [`resolve`] tells none apart by case.
 pub fn short_ids(sessions: &[RemoteSession]) -> Vec<String> {
+    let lower: Vec<String> = sessions.iter().map(|s| s.id.to_ascii_lowercase()).collect();
     sessions
         .iter()
         .enumerate()
@@ -72,10 +73,11 @@ pub fn short_ids(sessions: &[RemoteSession]) -> Vec<String> {
             (SHORT_ID_MIN.min(chars.len())..=chars.len())
                 .map(|n| chars[..n].iter().collect::<String>())
                 .find(|prefix| {
-                    sessions
+                    let prefix = prefix.to_ascii_lowercase();
+                    lower
                         .iter()
                         .enumerate()
-                        .all(|(j, other)| j == i || !other.id.starts_with(prefix.as_str()))
+                        .all(|(j, other)| j == i || !other.starts_with(&prefix))
                 })
                 .unwrap_or_else(|| session.id.clone())
         })
@@ -607,6 +609,12 @@ mod tests {
             short_ids(&rows),
             ["0194aaaa-1", "0194aaaa-2", "0195ffff", "abc"]
         );
+        // Told apart as `resolve` does, which takes any case.
+        let cased = [session("0194AAAA-1"), session("0194aaaa-2")];
+        assert_eq!(short_ids(&cased), ["0194AAAA-1", "0194aaaa-2"]);
+        for (short, s) in short_ids(&cased).iter().zip(&cased) {
+            assert_eq!(resolve(&cased, short).unwrap(), s.id);
+        }
         // The same id twice cannot be shortened.
         let twice = [session("0194aaaa-1111"), session("0194aaaa-1111")];
         assert_eq!(short_ids(&twice), ["0194aaaa-1111", "0194aaaa-1111"]);
