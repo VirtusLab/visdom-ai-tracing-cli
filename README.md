@@ -1059,7 +1059,8 @@ detaches and leaves the session running:
 
 ```sh
 visdom remote attach 0194
-# Connecting to remote session 0194aaaa-… (its pod is started first if it is not running)… Ctrl-\ detaches.
+# Connecting to remote session 0194aaaa-… (its pod is started first if it is not running)…
+# Connected. Ctrl-\ detaches.
 # … Claude Code …
 # Detached; remote session 0194aaaa-… keeps running in its pod. Back with: visdom remote attach 0194aaaa-…
 ```
