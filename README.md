@@ -423,7 +423,8 @@ Settings:
 - The Orchestrator: `VISDOM_ORCHESTRATOR_URL`, then `orchestrator_url` in the user config, then
   the tracing server's `public-config` (`orchestrator_url`, when it publishes one).
 - The tracing variables are `VISDOM_SERVER_URL`, `VISDOM_API_KEY`, `VISDOM_SESSION_ID`,
-  `VISDOM_NO_BROWSER`, `VISDOM_PROJECT` and `VISDOM_PROJECT_ATTRIBUTION`. `visdom` also takes
+  `VISDOM_NO_BROWSER`, `VISDOM_PROJECT`, `VISDOM_PROJECT_ATTRIBUTION` and
+  `VISDOM_MACHINE_WIDE_DEFAULTS`. `visdom` also takes
   the `TRACEVAULT_*` spelling of each, which an earlier release used; the `VISDOM_*` one wins.
 
 `tracevault` keeps working during the transition and both binaries share one login
@@ -755,23 +756,41 @@ a session is bound to a repo by:
    it when it does. The command reads the session id from `$VISDOM_SESSION_ID`, which the
    session-start hook exports into Claude Code's shell (through Claude Code's
    `CLAUDE_ENV_FILE`; other agents do not get it, so pass `--session-id <id>` there). Run
-   without a session id, it sets the user-level default (point 3) instead. The automatic
+   without a session id it fails and changes nothing. The automatic
    binding is stored the same way, so a later `repo switch` replaces it, and `repo reset`
    clears it for good (the session is not bound automatically again).
 2. **The repo has its own `visdom trace init`** (a `.visdom/tracing.toml` with a `repo_id`):
    sessions started in it are recorded as with the per-repo setup.
-3. **A user-level default: `visdom trace repo switch --user <path>`.** Every session not bound
-   by points 1–2 is then attributed to that one repo, whatever directory it runs in — the
-   automatic binding never applies while a user-level default is set.
+3. **A user-level default: `visdom trace repo switch --user <path>`**, only on a machine
+   [given over to Visdom](#user-level-defaults-apply-only-on-a-machine-given-over-to-visdom).
+   Every session not bound by points 1–2 is then attributed to that one repo, whatever
+   directory it runs in — the automatic binding never applies while a user-level default is in
+   use.
 4. **The automatic binding** from the session's checkout, described above.
 
 A session with no repo is still recorded, repo-less, when it resolves to a project:
 `VISDOM_PROJECT` set to a project UUID, a `visdom trace project switch` in the session, a
-[workspace directory](#a-folder-of-checkouts--init---workspace) it was started under, or a
-user-level `visdom trace project switch --user` default (which then catches every unbound session
-on the machine) — see [Project attribution](#project-attribution--visdom_project-and-visdom_project_attribution).
+[workspace directory](#a-folder-of-checkouts--init---workspace) it was started under, or — on
+a machine given over to Visdom — a user-level `visdom trace project switch --user` default
+(which then catches every unbound session on the machine) — see
+[Project attribution](#project-attribution--visdom_project-and-visdom_project_attribution).
 A session that resolves to neither — one started outside any checkout, or in one whose remote
-the server does not know — records nothing. If something else regenerates
+the server does not know — records nothing.
+
+#### User-level defaults apply only on a machine given over to Visdom
+
+`repo switch --user` and `project switch --user` bind nothing to a directory or a session:
+where they apply, every session on the machine that nothing else binds is recorded. That
+suits a container that runs one agent run — it binds its project before the agent starts and
+before a repo is cloned. On a developer's machine it would also send a session started in a
+private directory that has nothing to do with Visdom.
+
+So a user-level default is used only where the environment has
+`VISDOM_MACHINE_WIDE_DEFAULTS=1`. Set it in the container image or its entrypoint, before the
+agent starts, so the agent's hooks inherit it. Anywhere else a stored default attributes
+nothing and causes nothing to be sent; `status`, `repo status` and `project status` say that
+one is stored and not used. Remove it with `visdom trace repo reset --user` or
+`visdom trace project reset --user`. If something else regenerates
 `~/.claude/CLAUDE.md`, the note from point 1 is lost; re-run `visdom trace init --global` to
 restore it (it is idempotent). Without it, sessions are still bound automatically to the repo
 they start in, but the agent is not told to `repo switch` when it moves to another repo.
@@ -803,8 +822,9 @@ Sessions**. The checks below are quicker but only show that the setup is right, 
 events arrived:
 
 - In a per-repo setup, `.visdom/tracing.toml` contains a `repo_id = "…"` line. Without it,
-  sessions in the repo are captured only if bound some other way (workspace mode, a user-level
-  default, a project) — and then not necessarily to this repo.
+  sessions in the repo are captured only if bound some other way (workspace mode, a project,
+  a user-level default on a machine given over to Visdom) — and then not necessarily to this
+  repo.
 - `visdom trace status` shows `✓ Logged in`, `✓ Recording` and `✓ Repo registered on server`.
   The server repo is looked up by the local `repo_id`, so a `config.toml` without one is an
   error (`✗ Repo registered on server — … has no repo_id`), not a match by directory name.
@@ -836,6 +856,13 @@ is — AI Tracing included — so one address is all you need to know. The addre
 server itself still works, as it always did, and a login made that way keeps working without
 being repeated. (A Control Plane too old to answer the question says so; give the tracing
 server's address then.)
+
+The address is remembered after a successful login, in `last_login.toml` beside the
+credentials file, and `visdom logout` leaves it there: later, `visdom login` alone signs you
+in to the same server again (and says which). Giving `--server-url` picks another server, which
+is then the one remembered. A login made with an earlier release counts too: its address is
+taken from the credentials file, and kept by `logout`. With no flag and nothing remembered,
+`login` asks for `--server-url`.
 
 An installation need not have AI Tracing. Logging in to its Control Plane still works, and so
 does everything that only needs the login (`visdom auth token`, `visdom endpoints`, the
@@ -887,7 +914,7 @@ second time:
 ```sh
 curl -H "Authorization: Bearer $(visdom auth token)" "$SERVER/api/v1/…"
 visdom auth token --json
-# {"token":"…","expires_at":1796140000,"server_url":"https://…","tracing_url":"https://…","kind":"session"}
+# {"token":"…","expires_at":1796140000,"server_url":"https://…","tracing_url":"https://…","kind":"session","email":"you@example.com"}
 ```
 
 It prints the token the CLI itself would use in the current directory — the same sources in the
@@ -901,9 +928,10 @@ the reason on stderr and exits 1 with stdout empty.
 | `expires_at` | Unix seconds at which the token stops working; `null` when it does not expire |
 | `server_url` | The address the login was given: the Control Plane, or the tracing server for a login made with its address (and for an API key). `GET <server_url>/api/v1/auth/public-config` answers without a token, from either, with where the suite is. |
 | `tracing_url` | The AI Tracing server; `null` when the installation has none. Equal to `server_url` for a login made with the tracing server's address. |
+| `kind` | `session` (a short-lived access token from `visdom login`) or `api_key` (a `tvk_` key, handed out as is) |
+| `email` | The email of the logged-in user, as `visdom login` saved it; `null` when the CLI does not know it: for an API key, and for a login saved before its email could be read. For display and for records: what the token may do is the server's to say. |
 
 Send the token to this installation's services and nowhere else.
-| `kind` | `session` (a short-lived access token from `visdom login`) or `api_key` (a `tvk_` key, handed out as is) |
 
 A session token lives for minutes. Do not store it: run the command again shortly before
 `expires_at`, and the CLI refreshes the login when needed. `--min-ttl <seconds>` (default 60)
@@ -962,7 +990,8 @@ export VISDOM_PROJECT_ATTRIBUTION=explicit
 highest precedence: a subagent's per-worktree override → `VISDOM_PROJECT` → the session's
 `project switch` binding → the workspace `.visdom/tracing.toml` `project_id` (written by
 [`init --workspace`](#a-folder-of-checkouts--init---workspace)) → the user-level default
-(`project switch --user`). When none applies, the hook sends no project and the server derives
+(`project switch --user`, used only where `VISDOM_MACHINE_WIDE_DEFAULTS=1` is set — see
+[above](#user-level-defaults-apply-only-on-a-machine-given-over-to-visdom)). When none applies, the hook sends no project and the server derives
 it from the repo. A config file baked into a pod image therefore cannot outrank the launcher.
 The hook reads the config's `project_id` (a UUID) and never a project name: the legacy
 `default_project` key (a name) is not used for capture. `visdom trace init` and `visdom trace sync`
@@ -1387,17 +1416,18 @@ the binary you have installed.
 
 ### Setup
 
-**`visdom login --server-url <URL> [--no-browser]`** — sign in through Keycloak; see
-[`visdom login`](#visdom-login--sign-in-humans). `--server-url` is required: the Control
-Plane's address, or the tracing server's.
+**`visdom login [--server-url <URL>] [--no-browser]`** — sign in through Keycloak; see
+[`visdom login`](#visdom-login--sign-in-humans). `--server-url` is the Control Plane's
+address, or the tracing server's; it may be omitted once a login has been made, and then the
+server of the last login is used (logouts in between included).
 
 | Flag | Meaning |
 |---|---|
-| `--server-url <URL>` | The Visdom server to sign in to (required) |
+| `--server-url <URL>` | The Visdom server to sign in to, remembered for the next `login`. Required only when no earlier login is remembered |
 | `--no-browser` | Only print the verification URL; also implied in CI, containers and Linux sessions without a display |
 
 **`visdom logout`** — revoke the AI Gateway keys `visdom` keeps for you at the console, revoke
-the refresh token at Keycloak (best-effort) and delete the credentials file.
+the refresh token at Keycloak (best-effort) and delete the credentials file. The server URL of the last login is kept, so `visdom login` alone signs in there again.
 
 **`visdom trace init [OPTIONS]`** — set up capture in the current directory, which must be the
 root of a git repository's primary checkout; see
@@ -1515,11 +1545,12 @@ Commands that bind a session to a repo or a project, used with the `--global` in
 
 | Command | Meaning |
 |---|---|
-| `repo switch <path> [--repo-id <uuid>] [--user]` | Bind the session to the registered repo that the checkout at `<path>` belongs to (resolved from its `origin` remote) and print the repo's policies. `--repo-id` picks one record when the codebase has several. `--user` (implied when there is no session id) writes the machine-wide default instead. `--name` is deprecated and always errors |
+| `repo switch <path> [--repo-id <uuid>] [--user]` | Bind the session to the registered repo that the checkout at `<path>` belongs to (resolved from its `origin` remote) and print the repo's policies. `--repo-id` picks one record when the codebase has several. `--user` writes the machine-wide default instead, which is used only where `VISDOM_MACHINE_WIDE_DEFAULTS=1` is set. With neither a session id nor `--user` it fails and changes nothing. `--name` is deprecated and always errors |
 | `repo status [--path <path>]` | Show the session's repo binding; `--path` resolves a checkout once instead |
 | `repo reset [--user]` | Clear **all** of the session's bindings — repo and project, including subagent overrides — and stop the hooks binding it automatically from its checkout again; or with `--user` only the machine-wide default repo |
-| `project switch <name> [--user] [--project-attribution derived\|explicit]` | Bind the session (or, with `--user`, every session) to the project with this exact, case-sensitive name. `explicit` forces attribution; see [Project attribution](#project-attribution--visdom_project-and-visdom_project_attribution) |
+| `project switch <name> [--user] [--project-attribution derived\|explicit]` | Bind the session to the project with this exact, case-sensitive name. `--user` writes the machine-wide default instead, which is used only where `VISDOM_MACHINE_WIDE_DEFAULTS=1` is set. With neither a session id nor `--user` it fails and changes nothing. `explicit` forces attribution; see [Project attribution](#project-attribution--visdom_project-and-visdom_project_attribution) |
 | `project status [--project <name>]` | Show which project the session is attributed to and why; `--project` is a display-only what-if |
+| `project reset [--user]` | Clear the session's project binding, or with `--user` the machine-wide default project |
 
 ### Run by hooks, not by hand
 
@@ -1616,6 +1647,7 @@ and — unless `--no-gitignore` — an entry for the hook file in the root
 | `VISDOM_API_KEY` | API key (`tvk_…`) for CI and automation; wins over an interactive login |
 | `VISDOM_PROJECT` | Project UUID to attribute events to; see [Project attribution](#project-attribution--visdom_project-and-visdom_project_attribution) |
 | `VISDOM_PROJECT_ATTRIBUTION` | `explicit` to force attribution to that project; anything else means `derived` |
+| `VISDOM_MACHINE_WIDE_DEFAULTS` | `1` on a machine given over to Visdom (an agent container): the user-level defaults of `repo switch --user` and `project switch --user` are used. Unset, they attribute nothing; see [above](#user-level-defaults-apply-only-on-a-machine-given-over-to-visdom) |
 | `VISDOM_SESSION_ID` | Default session for `status`, `verify-start`, `repo …` and `project …`; the `SessionStart` hook exports it into the agent's shell |
 | `VISDOM_NO_BROWSER` | Any value: `login` does not open a browser |
 | `XDG_STATE_HOME` | Base for per-session state (`$XDG_STATE_HOME/visdom/sessions`, default `~/.local/state/visdom/sessions`) |
@@ -1634,11 +1666,12 @@ All user-level files live in the Visdom config directory: `~/.config/visdom/` on
 | File | Written by | Holds |
 |---|---|---|
 | `credentials.json` | `login` (mode `0600`) | Server URLs, access and refresh token. Private to the CLI: other programs use `visdom auth token`. |
+| `last_login.toml` | `login` | The server URL of the last login, which a `login` without `--server-url` uses; kept by `logout` |
 | `tracing.toml` | `init --global` | User-level tracing settings (the user context layer) |
 | `config.toml` | `visdom init`, by hand | The `visdom` launcher's settings (agent, tracing mode, gateway) |
 | `context.json` | `context … --user` | The user context layer (default location) |
-| `default_repo.toml` | `repo switch --user` | Machine-wide default repo binding |
-| `user_project.toml` | `project switch --user` | Machine-wide default project binding |
+| `default_repo.toml` | `repo switch --user` | Machine-wide default repo binding; used only where `VISDOM_MACHINE_WIDE_DEFAULTS=1` is set |
+| `user_project.toml` | `project switch --user` | Machine-wide default project binding; used only where `VISDOM_MACHINE_WIDE_DEFAULTS=1` is set |
 | `<repo>/.visdom/tracing.toml` | `init`, `sync`, `context source` | `repo_id`, `user_context`, the agent, and optionally `server_url` / `api_key` / `project_id` + `project_name` |
 | `<dir>/.visdom/tracing.toml` | `init --workspace` | `project_id` + `project_name` for every session started under `<dir>` (no `repo_id`) |
 | `<repo>/.visdom/context.json` | `context …` | The repo context layer |
