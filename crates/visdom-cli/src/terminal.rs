@@ -19,7 +19,7 @@
 //! keyboard is read on a thread of its own into a bounded queue, and that
 //! thread is stopped and joined before the relay returns. Sending is
 //! bounded: a connection that takes nothing for [`SEND_TIMEOUT`] ends the
-//! relay. The terminal is in raw mode for the relay and is put back however
+//! relay, and so does one that brings nothing for [`SILENCE_TIMEOUT`]. The terminal is in raw mode for the relay and is put back however
 //! it ends: detached, an error, a panic or a signal. Ctrl-\ ([`DETACH_KEY`])
 //! detaches and leaves the session running.
 //!
@@ -66,6 +66,9 @@ const DEFAULT_SIZE: (u16, u16) = (24, 80);
 /// How long the connection may accept nothing of what is sent before the
 /// relay gives up on it.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long nothing may arrive before the connection counts as lost: the
+/// Orchestrator pings every minute, and drops a client after two.
+pub const SILENCE_TIMEOUT: Duration = Duration::from_secs(150);
 /// How long closing the connection may take when the relay ends from this
 /// side.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -199,10 +202,12 @@ enum Transport {
     Tls(Box<Tls>),
 }
 
-/// A TCP stream that counts what the connection took of what was sent.
+/// A TCP stream that counts what the connection took of what was sent, and
+/// what it brought.
 struct Tcp {
     stream: TcpStream,
     sent: u64,
+    received: u64,
     /// While set (until the upgrade is answered), every read and write
     /// waits only for what is left until then, and fails with `TimedOut`
     /// once it has passed: a peer that drips a byte at a time cannot
@@ -238,7 +243,9 @@ impl Tcp {
 
 impl Read for Tcp {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.by_deadline(TcpStream::set_read_timeout, |s| s.read(buf))
+        let n = self.by_deadline(TcpStream::set_read_timeout, |s| s.read(buf))?;
+        self.received += n as u64;
+        Ok(n)
     }
 }
 
@@ -396,6 +403,8 @@ pub struct Connection {
     socket: Socket,
     /// How long the connection may accept nothing of what is sent.
     send_timeout: Duration,
+    /// How long the connection may bring nothing.
+    silence_timeout: Duration,
 }
 
 /// Opens the relay to session `id` of the Orchestrator at `base`. A refusal
@@ -504,6 +513,7 @@ fn open(
     let tcp = Tcp {
         stream: tcp,
         sent: 0,
+        received: 0,
         deadline: Some(deadline),
     };
     let mut transport = if secure {
@@ -546,6 +556,7 @@ fn open(
             None,
         ),
         send_timeout: SEND_TIMEOUT,
+        silence_timeout: SILENCE_TIMEOUT,
     })
 }
 
@@ -772,6 +783,7 @@ pub fn relay(
     let Connection {
         mut socket,
         send_timeout,
+        silence_timeout,
     } = connection;
     let closed = |e: WsError| {
         Ended::Closed(match e {
@@ -810,6 +822,8 @@ pub fn relay(
     let mut unshown: VecDeque<u8> = VecDeque::new();
     // What the connection had taken, and since when it took no more.
     let mut progress = (socket.get_ref().sent(), Instant::now());
+    // What it had brought, and since when it brought no more.
+    let mut heard = (socket.get_ref().tcp().received, Instant::now());
     loop {
         // What arrived, as far as it is there now and up to a pass's worth.
         let mut taken = 0;
@@ -943,6 +957,16 @@ pub fn relay(
             progress = (sent, Instant::now());
         } else if progress.1.elapsed() >= send_timeout {
             return stalled();
+        }
+        // Silence counts only while there is room to listen.
+        let received = socket.get_ref().tcp().received;
+        if received != heard.0 || unshown.len() >= OUTPUT_BUDGET {
+            heard = (received, Instant::now());
+        } else if heard.1.elapsed() >= silence_timeout {
+            return Ended::Closed(format!(
+                "the connection was lost: nothing came from the Orchestrator for {} s",
+                silence_timeout.as_secs()
+            ));
         }
         // Whether the keyboard is read on the next pass.
         let reading = typed_ahead.len() < MAX_TYPED_AHEAD;
@@ -3262,6 +3286,36 @@ mod tests {
             ),
             other => panic!("the relay should give up on the connection: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_connection_that_falls_silent_ends_the_relay_and_pings_keep_it() {
+        // Four pings, each well within the time allowed, then nothing on a
+        // connection that stays open.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let rig = rig(move |mut ws| {
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(400));
+                ws.send(Message::Ping(b"hb".to_vec().into())).unwrap();
+            }
+            let _ = held.recv_timeout(Duration::from_secs(30));
+            vec![]
+        });
+        let (_keys, input) = keys();
+        let mut connection = connect(&rig.base, "tok", ID).unwrap();
+        connection.silence_timeout = Duration::from_secs(1);
+        let start = Instant::now();
+        let ended = relay(connection, input, &mut Sink::default(), &mut || None);
+        let took = start.elapsed();
+        let _ = release.send(());
+        match ended {
+            Ended::Closed(why) => assert!(why.contains("the connection was lost"), "{why}"),
+            other => panic!("the relay should give up on the connection: {other:?}"),
+        }
+        assert!(
+            took >= Duration::from_millis(2500),
+            "gave up after {took:?}"
+        );
     }
 
     #[test]
