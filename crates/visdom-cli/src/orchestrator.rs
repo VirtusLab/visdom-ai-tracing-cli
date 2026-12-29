@@ -1352,6 +1352,7 @@ mod tests {
             server_url: "https://cp.example.com".into(),
             tracing_url: Some("https://tracing.example.com".into()),
             kind,
+            email: None,
         }
     }
 
