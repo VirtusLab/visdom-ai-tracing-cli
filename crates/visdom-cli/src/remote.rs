@@ -457,6 +457,10 @@ pub fn ended(
         Ended::TakenOver => Ok(format!(
             "Detached: another terminal attached to remote session {id}."
         )),
+        Ended::AccessLost => Err(RemoteError::Failed(format!(
+            "you no longer have access to remote session {id}: its terminal needs the Operator \
+             role in its project"
+        ))),
         Ended::LocalOutput(why) => Err(RemoteError::Failed(format!(
             "the remote session's output could not be written here ({why}); remote session {id} \
              keeps running in its pod: attach again with `visdom remote attach {argument}`"
@@ -726,6 +730,12 @@ mod tests {
             ended(FULL_ID, &Ended::TakenOver, Ok(None)).unwrap(),
             format!("Detached: another terminal attached to remote session {FULL_ID}.")
         );
+        let lost = ended(FULL_ID, &Ended::AccessLost, Ok(Some("Active"))).unwrap_err();
+        let lost = format!("{lost:?}");
+        assert!(
+            lost.contains("no longer have access") && !lost.contains("attach again"),
+            "{lost}"
+        );
         let closed = Ended::Closed("the Orchestrator closed the connection".into());
         assert_eq!(
             ended(FULL_ID, &closed, Ok(Some("Completed"))).unwrap(),
@@ -792,6 +802,7 @@ mod tests {
         for (how, status) in [
             (Ended::Detached, Ok(None)),
             (Ended::TakenOver, Ok(None)),
+            (Ended::AccessLost, Ok(Some("Active"))),
             (Ended::LocalOutput("Broken pipe".into()), Ok(None)),
             (closed.clone(), Ok(Some("Completed"))),
             (closed.clone(), Ok(None)),
