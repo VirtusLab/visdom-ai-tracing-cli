@@ -874,7 +874,7 @@ fn project_binding_check(outcome: &ProjectOutcome) -> Check {
         Err(e) => Check::warn("Project", e.to_string()),
         Ok(None) => Check::skip(
             "Project",
-            crate::program::say("not bound — run `tracevault project switch --user \"<name>\"`, or `tracevault repo switch <path>` inside a checkout"),
+            crate::program::say("not bound — run `tracevault project switch \"<name>\"` in the session, `tracevault init --workspace --project \"<name>\"` in a directory of checkouts, or `tracevault repo switch <path>` inside a checkout"),
         ),
         Ok(Some((binding, source))) => {
             // `Env` (`TRACEVAULT_PROJECT`) joined this list once
@@ -975,8 +975,8 @@ fn recording_check(
         "Recording",
         format!(
             "nothing will be recorded — session {id} is bound on neither the repo nor the \
-             project axis; run `{CLI} project switch --user \"<name>\"` on a repo-less \
-             machine, or `{CLI} repo switch <path>` inside a checkout"
+             project axis; run `{CLI} project switch \"<name>\"` in the session, or \
+             `{CLI} repo switch <path>` inside a checkout"
         ),
     ))
 }
@@ -1675,6 +1675,18 @@ pub async fn run_status(project_root: &Path, cwd: &Path, session_id: Option<&str
     attribution_v.push(binding_check);
     attribution_v.push(project_binding_check(&project_outcome));
     attribution_v.extend(legacy_default_project_check(config.as_ref()));
+    // A user-level default stored on a machine that does not apply it
+    // (VIS-1621): said here, or the binding looks set and nothing records.
+    attribution_v.extend(
+        crate::machine_wide::unused_default_notes()
+            .into_iter()
+            .map(|note| {
+                Check::warn(
+                    "User default",
+                    note.trim_start_matches("note: ").to_string(),
+                )
+            }),
+    );
 
     // The server target is the repo the hook would attribute this worktree's
     // events to — including a subagent override — not just the session's
@@ -2733,6 +2745,8 @@ mod tests {
         let cfg_tmp = tempfile::tempdir().unwrap();
         let mut _guard = crate::test_helpers::EnvVarGuard::new();
         _guard.set("XDG_CONFIG_HOME", cfg_tmp.path());
+        // The user-level default applies on a marked machine only (VIS-1621).
+        _guard.set(crate::machine_wide::VAR, "1");
         _guard.set("HOME", cfg_tmp.path());
         _guard.remove("TRACEVAULT_PROJECT");
         crate::user_project_default::save(&project_binding(
@@ -2752,6 +2766,8 @@ mod tests {
         let cfg_tmp = tempfile::tempdir().unwrap();
         let mut _guard = crate::test_helpers::EnvVarGuard::new();
         _guard.set("XDG_CONFIG_HOME", cfg_tmp.path());
+        // The user-level default applies on a marked machine only (VIS-1621).
+        _guard.set(crate::machine_wide::VAR, "1");
         _guard.set("HOME", cfg_tmp.path());
         _guard.remove("TRACEVAULT_PROJECT");
         crate::user_default::save(&workspace_binding("11111111-1111-4111-8111-111111111111"))
@@ -3187,6 +3203,8 @@ mod tests {
         let cfg_tmp = tempfile::tempdir().unwrap();
         let mut _guard = crate::test_helpers::EnvVarGuard::new();
         _guard.set("XDG_CONFIG_HOME", cfg_tmp.path());
+        // The user-level default applies on a marked machine only (VIS-1621).
+        _guard.set(crate::machine_wide::VAR, "1");
         _guard.set("HOME", cfg_tmp.path()); // see isolation note above
         _guard.remove("TRACEVAULT_PROJECT"); // see isolation note above
 
@@ -3216,6 +3234,8 @@ mod tests {
         let cfg_tmp = tempfile::tempdir().unwrap();
         let mut _guard = crate::test_helpers::EnvVarGuard::new();
         _guard.set("XDG_CONFIG_HOME", cfg_tmp.path());
+        // The user-level default applies on a marked machine only (VIS-1621).
+        _guard.set(crate::machine_wide::VAR, "1");
         _guard.set("HOME", cfg_tmp.path()); // see isolation note above
         _guard.remove("TRACEVAULT_PROJECT"); // see isolation note above
 
@@ -3342,6 +3362,8 @@ mod tests {
         let cfg_tmp = tempfile::tempdir().unwrap();
         let mut _guard = crate::test_helpers::EnvVarGuard::new();
         _guard.set("XDG_CONFIG_HOME", cfg_tmp.path());
+        // The user-level default applies on a marked machine only (VIS-1621).
+        _guard.set(crate::machine_wide::VAR, "1");
         _guard.set("HOME", cfg_tmp.path()); // see isolation note above
 
         let pb = crate::session_state::ProjectBinding {

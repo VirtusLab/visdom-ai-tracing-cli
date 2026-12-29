@@ -892,7 +892,11 @@ fn init_login(runtime: &tokio::runtime::Runtime, args: &InitArgs, billing: Optio
     if session.ctx.credential != CredentialState::Missing {
         return;
     }
-    let known = args.server_url.clone().or(session.ctx.server_url);
+    let known = args
+        .server_url
+        .clone()
+        .or(session.ctx.server_url)
+        .or_else(tracevault_cli::last_server::load);
     let Some(server_url) = known.or_else(|| {
         eprintln!("You are not logged in to Visdom.");
         interactive::ask_url("Visdom URL (your Control Plane, or the tracing server):")

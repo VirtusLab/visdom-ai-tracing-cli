@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.19](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.18...v0.29.19) - 2026-12-29
+
+### Added
+
+- *(login)* reuse the last server URL when --server-url is omitted (VIS-1373)
+
+### Fixed
+
+- *(login)* fall back to an existing login's server and keep it on logout (VIS-1373)
+
+## [0.29.18](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.17...v0.29.18) - 2026-12-22
+
+### Fixed
+
+- *(repo)* do not print the session id when binding it to a repo (VIS-1621)
+- *(project)* do not print the session id when resetting its project binding (VIS-1621)
+- *(status)* name every stored, unused user-level default; cover session reset (VIS-1621)
+- *(attribution)* user-level defaults apply only on a machine marked for them (VIS-1621)
+
+## [0.29.17](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.16...v0.29.17) - 2026-12-17
+
+### Added
+
+- *(auth)* auth token --json says who is logged in (VIS-1594)
+
+### Fixed
+
+- *(auth)* report the email of the session the token is of (VIS-1594)
+
+## [0.29.16](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.15...v0.29.16) - 2026-12-09
+
+### Added
+
+- *(check)* send the pushed ranges with the policy check (VIS-1500)
+
+### Fixed
+
+- *(check)* send no partial changed_paths when a pushed range cannot be diffed (VIS-1500)
+
+### Other
+
+- *(check)* cover the path union of a multi-ref push (VIS-1500)
+
 ## [0.29.15](https://github.com/VirtusLab/visdom-ai-tracing-cli/compare/v0.29.14...v0.29.15) - 2026-12-09
 
 ### Added

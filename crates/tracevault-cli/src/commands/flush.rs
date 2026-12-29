@@ -1147,6 +1147,8 @@ mod send_tests {
         let mut guard = EnvVarGuard::new();
         guard.set("XDG_STATE_HOME", tmp.path().join("state"));
         guard.set("XDG_CONFIG_HOME", tmp.path().join("config"));
+        // The user-level default applies on a marked machine only (VIS-1621).
+        guard.set(crate::machine_wide::VAR, "1");
         guard.set("HOME", tmp.path());
         guard.remove("TRACEVAULT_PROJECT");
         guard.remove("TRACEVAULT_PROJECT_ATTRIBUTION");
