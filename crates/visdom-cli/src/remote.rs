@@ -118,7 +118,8 @@ pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
     if sessions.is_empty() {
         return "No remote sessions.\n".to_string();
     }
-    let ids = short_ids(sessions);
+    let ids: Vec<String> = short_ids(sessions).iter().map(|id| shown(id)).collect();
+    let projects: Vec<String> = sessions.iter().map(|s| shown(&s.project_slug)).collect();
     let ages: Vec<String> = sessions
         .iter()
         .map(|s| age_since(&s.created_at, now))
@@ -126,11 +127,8 @@ pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
     let width = |header: &str, cells: &mut dyn Iterator<Item = usize>| {
         cells.max().unwrap_or(0).max(header.len())
     };
-    let iw = width("ID", &mut ids.iter().map(String::len));
-    let pw = width(
-        "PROJECT",
-        &mut sessions.iter().map(|s| s.project_slug.chars().count()),
-    );
+    let iw = width("ID", &mut ids.iter().map(|id| id.chars().count()));
+    let pw = width("PROJECT", &mut projects.iter().map(|p| p.chars().count()));
     let sw = width("STATE", &mut sessions.iter().map(|s| state(s).len()));
     let aw = width("AGE", &mut ages.iter().map(String::len));
     let row = |id: &str, project: &str, state: &str, attached: &str, age: &str, title: &str| {
@@ -144,7 +142,7 @@ pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
         };
         out.push_str(&row(
             &ids[i],
-            &s.project_slug,
+            &projects[i],
             state(s),
             if s.terminal_attached { "yes" } else { "no" },
             &ages[i],
@@ -184,11 +182,11 @@ pub fn resolve(active: &[RemoteSession], wanted: &str) -> Result<String, String>
     if active.is_empty() {
         return Err("you have no active remote session".to_string());
     }
-    let shown = short_ids(active);
+    let short = short_ids(active);
     let named = |which: &[usize]| {
         which
             .iter()
-            .map(|&i| shown[i].as_str())
+            .map(|&i| shown(&short[i]))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -329,6 +327,7 @@ fn stop_question(id: &str, title: Option<&str>) -> String {
         .filter(|t| !t.is_empty())
         .map(|t| format!(" ({})", shown(t)))
         .unwrap_or_default();
+    let id = shown(id);
     format!("Stop remote session {id}{title}? Its pod is stopped and the session ends.")
 }
 
@@ -679,6 +678,25 @@ mod tests {
             "{}",
             shown("fix the build")
         );
+    }
+
+    #[test]
+    fn ids_and_projects_cannot_steer_the_terminal_or_forge_rows() {
+        let mut forged = session("0194\r\n\x1b[2Jx");
+        forged.project_slug = "al\npha\x1b[H".into();
+        let sessions = [forged, session("0195ffff-1111")];
+        let table = ps_table(&sessions, at("2026-12-08T10:02:05Z"));
+        assert!(!table.contains(['\x1b', '\r']), "{table:?}");
+        assert_eq!(table.lines().count(), 3, "{table}");
+        let said = [
+            resolve(&sessions, "zz").unwrap_err(),
+            stop_question(&sessions[0].id, None),
+        ];
+        for text in said {
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+        }
+        // The id itself is kept for the calls made with it.
+        assert_eq!(resolve(&sessions, "0194").unwrap(), sessions[0].id);
     }
 
     #[test]

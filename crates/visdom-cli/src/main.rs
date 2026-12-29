@@ -1452,7 +1452,7 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
         )
         .map(|stopped| match stopped {
             remote::Stopped::Completed(id) => {
-                println!("Stopped remote session {id}.");
+                println!("Stopped remote session {}.", remote::shown(&id));
                 0
             }
             remote::Stopped::Declined => {
