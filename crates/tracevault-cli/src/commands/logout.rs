@@ -21,6 +21,17 @@ pub async fn logout() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // A login made before the server was remembered (VIS-1373): keep its
+    // address before the file that holds it goes, so the next `login` can
+    // still omit `--server-url`.
+    if crate::last_server::load().is_none() {
+        if let Some(url) = creds.login_url() {
+            if let Err(e) = crate::last_server::save(url) {
+                eprintln!("Warning: could not remember the server URL for the next login: {e}");
+            }
+        }
+    }
+
     Credentials::delete()?;
     println!("Logged out. Credentials removed.");
     Ok(())
@@ -97,6 +108,11 @@ mod tests {
 
         logout().await.expect("api-key logout must succeed");
         assert!(!Credentials::path().unwrap().exists());
+        // A login from before the server was remembered: logout keeps it.
+        assert_eq!(
+            crate::last_server::load().as_deref(),
+            Some("https://example.com")
+        );
     }
 
     #[tokio::test]
