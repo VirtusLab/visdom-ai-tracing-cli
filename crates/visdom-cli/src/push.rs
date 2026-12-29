@@ -446,17 +446,18 @@ pub fn send(
 pub fn created(base: &str, id: &str) -> String {
     // The page from the id as it is, escaped once as a whole.
     let page = shown(&orchestrator::chat_url(base, id));
-    let id = shown(id);
-    format!("Remote session {id}: {page}\nAttach to it with: visdom remote attach {id}\n")
+    let (id, argument) = (shown(id), remote::as_argument(id));
+    format!("Remote session {id}: {page}\nAttach to it with: visdom remote attach {argument}\n")
 }
 
 /// The error for a chat whose pod did not start.
 pub fn pod_not_started(base: &str, id: &str, why: &str) -> String {
     let page = shown(&orchestrator::chat_url(base, id));
-    let id = shown(id);
+    let (id, argument) = (shown(id), remote::as_argument(id));
     format!(
         "remote session {id} was created, but its pod did not start: {}. Retry from its page \
-         ({page}) or with `visdom remote attach {id}`, or end it with `visdom remote stop {id}`",
+         ({page}) or with `visdom remote attach {argument}`, or end it with `visdom remote stop \
+         {argument}`",
         shown(why),
     )
 }
@@ -1159,11 +1160,21 @@ mod tests {
             created("https://o.example.com", forged),
             format!(
                 "Remote session \"C1\\u{{1b}}[2J\": {page}\n\
-                 Attach to it with: visdom remote attach \"C1\\u{{1b}}[2J\"\n"
+                 Attach to it with: visdom remote attach '\"C1\\u{{1b}}[2J\"'\n"
             )
         );
         let msg = pod_not_started("https://o.example.com", forged, "quota exceeded");
         assert!(msg.contains(&format!("({page})")), "{msg}");
+    }
+
+    #[test]
+    fn an_id_the_shell_would_read_is_quoted_in_the_commands_to_copy() {
+        let id = "C1; $(touch x)";
+        let text = created("https://o.example.com", id);
+        assert!(text.ends_with(&format!("remote attach '{id}'\n")), "{text}");
+        let msg = pod_not_started("https://o.example.com", id, "quota exceeded");
+        assert!(msg.contains(&format!("remote attach '{id}'`")), "{msg}");
+        assert!(msg.contains(&format!("remote stop '{id}'`")), "{msg}");
     }
 
     #[test]
