@@ -14,7 +14,7 @@ pub struct Checkout {
     pub branch: Option<String>,
     pub head: String,
     /// The branch's remote URL, without any password or token it embeds (see
-    /// `strip_userinfo`).
+    /// [`without_credentials`]).
     pub remote_url: Option<String>,
     pub upstream: Option<String>,
     pub ahead: Option<u32>,
@@ -331,32 +331,74 @@ fn uses_lfs(root: &Path) -> Result<bool, String> {
     Ok(!git_run(root, &["ls-files", "-z", "--", ":(attr:filter=lfs)"])?.is_empty())
 }
 
+/// The remote's URL is not repeated here: it holds what must not be shown.
+const REMOTE_CREDENTIALS: &str = "the URL of this branch's git remote is malformed and may hold a \
+    password or a token, which visdom cannot take out before sending it; correct it with `git \
+    remote set-url` (`git remote -v` shows it)";
+
 /// A remote URL without the credentials it may embed, which would otherwise be
-/// printed, uploaded in the manifest and planted in the pod's `.git/config`:
-/// `http(s)://` and `ftp(s)://` lose user and password, any other `scheme://`
-/// (`ssh://`, `git://`) keeps the user and loses the password. What has no
+/// printed, uploaded in the manifest and planted in the pod's `.git/config`.
+/// `ssh://` and `git://` keep the user, which is part of the address, and
+/// lose the password; with `file://` they keep `?` and `#`, which are part of
+/// the path there. Any other `scheme://` (`http(s)://`, `ftp(s)://`) loses
+/// user, password, query and fragment, as each can hold a token. What has no
 /// scheme (scp-style `user@host:path`, local paths) is unchanged.
-pub fn strip_userinfo(url: &str) -> String {
+///
+/// `None` when an http(s) or ftp(s) URL still has any of these, as a
+/// malformed one without `://` does.
+pub fn without_credentials(url: &str) -> Option<String> {
+    let stripped = strip_credentials(url);
+    (!may_hold_credentials(&stripped)).then_some(stripped)
+}
+
+fn strip_credentials(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
     // `<helper>::<url>` names the program git reaches the URL with.
     let transport = scheme.rsplit("::").next().unwrap_or(scheme);
-    let keep_user = !["http", "https", "ftp", "ftps"]
-        .iter()
-        .any(|t| transport.eq_ignore_ascii_case(t));
+    let is = |names: &[&str]| names.iter().any(|t| transport.eq_ignore_ascii_case(t));
+    let keep_user = is(&["ssh", "git+ssh", "ssh+git", "git"]);
+    let rest = match rest.find(['?', '#']) {
+        Some(end) if !keep_user && !is(&["file"]) => &rest[..end],
+        _ => rest,
+    };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, path) = rest.split_at(end);
-    let Some(at) = authority.rfind('@') else {
-        return url.to_string();
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return format!("{scheme}://{rest}");
     };
-    let (userinfo, host) = (&authority[..at], &authority[at + 1..]);
     let user = userinfo.split(':').next().unwrap_or_default();
     if keep_user && !user.is_empty() {
         format!("{scheme}://{user}@{host}{path}")
     } else {
         format!("{scheme}://{host}{path}")
     }
+}
+
+/// Whether `url` is an http(s) or ftp(s) one, however malformed, with a user,
+/// a password, a query or a fragment.
+fn may_hold_credentials(url: &str) -> bool {
+    let mut url = url.trim();
+    // The names of remote helpers in front of it.
+    while let Some((helper, rest)) = url.split_once("::") {
+        if helper.contains(|c: char| !c.is_ascii_alphanumeric() && !"+-._".contains(c)) {
+            break;
+        }
+        url = rest;
+    }
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    ["http", "https", "ftp", "ftps"]
+        .iter()
+        .any(|t| scheme.eq_ignore_ascii_case(t))
+        && (rest.contains(['?', '#'])
+            || rest
+                .trim_start_matches(['/', '\\'])
+                .split(['/', '\\'])
+                .next()
+                .is_some_and(|authority| authority.contains('@')))
 }
 
 /// Whether the repository is a partial clone (`git clone --filter`): one
@@ -476,7 +518,8 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
         .and_then(|b| git_text(&root, &["config", &format!("branch.{b}.remote")]))
         .and_then(|r| git_text(&root, &["remote", "get-url", &r]))
         .or_else(|| git_text(&root, &["remote", "get-url", "origin"]))
-        .map(|u| strip_userinfo(&u));
+        .map(|u| without_credentials(&u).ok_or(REMOTE_CREDENTIALS))
+        .transpose()?;
     // Against the commit read above, not HEAD, which may have moved since.
     let changed = split_z(&git_run(
         &root,
@@ -594,7 +637,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn strip_userinfo_drops_credentials() {
+    fn remote_urls_lose_their_credentials() {
         for (url, want) in [
             (
                 "https://dev:ghp_x@github.com/o/r.git",
@@ -604,7 +647,7 @@ pub(super) mod tests {
                 "https://ghp_x@github.com/o/r.git",
                 "https://github.com/o/r.git",
             ),
-            ("http://u:p@host:8080/r?x=1", "http://host:8080/r?x=1"),
+            ("http://u:p@host:8080/r?x=1", "http://host:8080/r"),
             ("HTTPS://u:p@github.com/o/r", "HTTPS://github.com/o/r"),
             ("https://u:p@host", "https://host"),
             ("https://a@b:c@host/r", "https://host/r"),
@@ -635,8 +678,36 @@ pub(super) mod tests {
             ("user:pw@host:o/r.git", "user:pw@host:o/r.git"),
             ("git://u@host/r.git", "git://u@host/r.git"),
             ("/srv/repos/r.git", "/srv/repos/r.git"),
+            ("ssh+git://git:pw@host/r", "ssh+git://git@host/r"),
+            ("helper::ssh://git:pw@host/r", "helper::ssh://git@host/r"),
+            ("other://token@host", "other://host"),
+            ("file:///srv/a@b/r.git", "file:///srv/a@b/r.git"),
+            ("https://host/r?access_token=t", "https://host/r"),
+            ("https://u:p@host/r.git?token=t#u:p@x", "https://host/r.git"),
+            ("https://host/r#t", "https://host/r"),
+            ("https://host?t@x", "https://host"),
+            ("ftps://host/r?t", "ftps://host/r"),
+            ("helper::https://host/r?t", "helper::https://host/r"),
+            ("https://[::1]:8443/r", "https://[::1]:8443/r"),
+            ("ssh://git@host/a#b?c.git", "ssh://git@host/a#b?c.git"),
+            ("git://host/a#b?c.git", "git://host/a#b?c.git"),
+            ("file:///srv/a#b?c.git", "file:///srv/a#b?c.git"),
         ] {
-            assert_eq!(strip_userinfo(url), want, "{url}");
+            assert_eq!(without_credentials(url).as_deref(), Some(want), "{url}");
+        }
+        // Forms the removal does not take apart, in which it is still seen.
+        for url in [
+            "https:/u:p@host/r",
+            "https:u:p@host/r",
+            "https:/host/r?t",
+            "https:/host/r#t",
+            "https:///u:p@host/r",
+            "https:\\\\u:p@host\\r",
+            "HTTP:/tok@host/r",
+            "ftp:/u:p@host/r",
+            "helper::https:/u:p@host/r",
+        ] {
+            assert_eq!(without_credentials(url), None, "{url}");
         }
     }
 
@@ -656,6 +727,16 @@ pub(super) mod tests {
             capture(dir.path()).unwrap().remote_url.as_deref(),
             Some("https://github.com/o/r.git")
         );
+    }
+
+    #[test]
+    fn a_malformed_remote_url_with_credentials_is_refused_without_showing_it() {
+        let dir = repo();
+        let url = "https:/dev:ghp_secret@github.com/o/r.git";
+        run(dir.path(), &["remote", "add", "origin", url]);
+        let err = capture(dir.path()).unwrap_err();
+        assert!(err.contains("git remote set-url"), "{err}");
+        assert!(!err.contains("ghp_secret"), "{err}");
     }
 
     #[test]
