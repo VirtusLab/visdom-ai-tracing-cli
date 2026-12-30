@@ -27,6 +27,51 @@ pub fn is_interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
+/// Whether something may go ahead without asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Consent {
+    /// `--yes`.
+    Given,
+    /// Ask on the terminal first.
+    Ask,
+}
+
+/// `--yes` goes ahead without asking; otherwise there must be a `terminal`
+/// to ask on. `None` when there is neither: say so before anything is sent.
+pub fn consent(yes: bool, terminal: bool) -> Option<Consent> {
+    match (yes, terminal) {
+        (true, _) => Some(Consent::Given),
+        (false, true) => Some(Consent::Ask),
+        (false, false) => None,
+    }
+}
+
+/// Asks `question` on `out`, followed by `[y/N]`, and reads the answer from
+/// `input`: `y` or `yes` (any case) is yes; anything else, or the end of
+/// input, is no.
+pub fn confirm(question: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> bool {
+    let _ = write!(out, "{question} [y/N] ");
+    let _ = out.flush();
+    let mut answer = String::new();
+    match input.read_line(&mut answer) {
+        Ok(0) | Err(_) => {
+            let _ = writeln!(out);
+            false
+        }
+        Ok(_) => matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+    }
+}
+
+/// [`confirm`] on the terminal: the question on stderr, the answer from
+/// stdin.
+pub fn confirm_on_terminal(question: &str) -> bool {
+    confirm(
+        question,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr(),
+    )
+}
+
 /// Print `question` and read one line, trimmed. `None` at end of input.
 fn ask_line(question: &str) -> Option<String> {
     eprint!("{question} ");

@@ -9,27 +9,12 @@ use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 
-use common::http::MockServer;
+use common::handoff::{checkout_under, routes, AGENTS, CREATE, PROJECTS, UPLOAD};
+use common::http::{jwt, MockServer};
 use common::{stderr, stdout, Sandbox};
 use tempfile::TempDir;
 
-const PROJECTS: &str = "GET /api/v1/projects";
-const AGENTS: &str = "GET /api/v1/agents?project_id=P1&mode=agent";
-const UPLOAD: &str = "POST /api/v1/projects/P1/attachments?private=true";
-const CREATE: &str = "POST /api/v1/projects/P1/chat_sessions";
-
 const CHAT: &str = "0194aaaa-1111-7000-8000-000000000002";
-
-/// An unsigned JWT whose payload is `claims`.
-fn jwt(claims: serde_json::Value) -> String {
-    use base64::Engine;
-    let encode = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
-    format!(
-        "{}.{}.sig",
-        encode(br#"{"alg":"RS256"}"#),
-        encode(claims.to_string().as_bytes())
-    )
-}
 
 /// The token of a login the Orchestrator takes, whose user name is an
 /// email.
@@ -42,33 +27,10 @@ fn token() -> String {
     }))
 }
 
-fn git(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .args(["-c", "user.name=Dev", "-c", "user.email=dev@example.com"])
-        .args(["-c", "commit.gpgsign=false"])
-        .args(args)
-        .current_dir(dir)
-        .status()
-        .unwrap();
-    assert!(status.success(), "git {args:?}");
-}
-
-/// A repository with one commit on `main`, a file changed since and an
-/// untracked file, under the build's own temporary folder as for
-/// `visdom push` (where it is does not matter here: the session's folder is
-/// not the local path).
+/// Under the build's own temporary folder; where it is does not matter here:
+/// the session's folder is not the local path.
 fn checkout() -> TempDir {
-    let repo = tempfile::Builder::new()
-        .prefix("Start-Repo-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap();
-    git(repo.path(), &["init", "-q", "-b", "main"]);
-    fs::write(repo.path().join("lib.rs"), "fn a() {}\n").unwrap();
-    git(repo.path(), &["add", "lib.rs"]);
-    git(repo.path(), &["commit", "-q", "-m", "first"]);
-    fs::write(repo.path().join("lib.rs"), "fn a() { b() }\n").unwrap();
-    fs::write(repo.path().join("notes.txt"), "to do\n").unwrap();
-    repo
+    checkout_under(Path::new(env!("CARGO_TARGET_TMPDIR")), "Start-Repo-")
 }
 
 fn orchestrator() -> MockServer {
@@ -79,27 +41,7 @@ fn orchestrator() -> MockServer {
 /// is answered.
 fn orchestrator_with(before: impl FnMut(&str) + Send + 'static) -> MockServer {
     let create = format!(r#"{{"id":"{CHAT}","title":"t"}}"#);
-    MockServer::start_with(
-        &[
-            (
-                PROJECTS,
-                200,
-                r#"[{"id":"P1","slug":"alpha","name":"Alpha"}]"#,
-            ),
-            (
-                AGENTS,
-                200,
-                r#"[{"id":"A1","name":"coder","version":3,"driver":"claude-code"}]"#,
-            ),
-            (
-                UPLOAD,
-                200,
-                r#"{"kind":"file","storage_ref":"ATT1","filename":"handoff.tar.gz"}"#,
-            ),
-            (CREATE, 201, &create),
-        ],
-        before,
-    )
+    MockServer::start_with(&routes(&create), before)
 }
 
 /// `visdom remote start <args>` in `cwd`, logged in for the Orchestrator at
@@ -112,27 +54,6 @@ fn start(sb: &Sandbox, server: &MockServer, cwd: &Path, args: &[&str]) -> Comman
         .env("VISDOM_ORCHESTRATOR_URL", &server.url)
         .env("CLAUDE_CONFIG_DIR", sb.home.path().join("claude-config"));
     cmd
-}
-
-/// The entries of the gzip archive in a multipart upload, with their
-/// contents.
-fn uploaded(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
-    let start = raw
-        .windows(2)
-        .position(|w| w == [0x1f, 0x8b])
-        .expect("a gzip stream in the upload");
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&raw[start..]));
-    archive
-        .entries()
-        .unwrap()
-        .map(|e| {
-            let mut e = e.unwrap();
-            let name = e.path().unwrap().to_string_lossy().into_owned();
-            let mut data = Vec::new();
-            e.read_to_end(&mut data).unwrap();
-            (name, data)
-        })
-        .collect()
 }
 
 #[test]
@@ -187,7 +108,7 @@ fn remote_start_yes_sends_the_checkout_without_a_conversation_into_the_fixed_fol
     let requests = server.requests();
 
     // The checkout, uncommitted and untracked work included; no transcript.
-    let entries = uploaded(&requests[2].raw_body);
+    let entries = requests[2].uploaded();
     let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
     for name in [
         "manifest.json",
@@ -267,7 +188,7 @@ fn what_is_edited_while_the_orchestrator_is_asked_is_what_remote_start_sends() {
     let output = start(&sb, &server, &root, &["--yes"]).output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(server.routes(), [PROJECTS, AGENTS, UPLOAD, CREATE]);
-    let entries = uploaded(&server.requests()[2].raw_body);
+    let entries = server.requests()[2].uploaded();
     let entry = |name: &str| {
         entries
             .iter()

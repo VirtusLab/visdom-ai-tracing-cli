@@ -6,7 +6,6 @@ use tracevault_cli::cli::{AuthCmd, Command, InitArgs, LoginArgs};
 
 use crate::billing::Billing;
 use crate::mode::TracingMode;
-use crate::push::PushOptions;
 use crate::surface::Surface;
 
 #[derive(Parser)]
@@ -144,21 +143,6 @@ pub struct SessionArgs {
     pub attach: bool,
 }
 
-impl SessionArgs {
-    /// What `visdom push` (with the Claude Code `session` it hands over) or
-    /// `visdom remote start` (with none) runs with.
-    pub fn options(self, session: Option<String>) -> PushOptions {
-        PushOptions {
-            session,
-            agent: self.agent,
-            project: self.project,
-            title: self.title,
-            yes: self.yes,
-            attach: self.attach,
-        }
-    }
-}
-
 impl RemoteCommand {
     /// The command's name, for its messages: `remote ps`.
     pub fn name(&self) -> &'static str {
@@ -250,12 +234,14 @@ pub enum VisdomCommand {
         agent: Option<Agent>,
     },
     /// Print the addresses of the Visdom suite known here: the tracing
-    /// server, and Control Plane, the AI Gateway console and the bazaar MCP
-    /// endpoint as set in the environment or the user config, or published
-    /// by the tracing server. One `name  address` line per known endpoint.
+    /// server, and Control Plane, the AI Gateway console, the bazaar MCP
+    /// endpoint and the Orchestrator as set in the environment or the user
+    /// config, or published by the suite. One `name  address` line per known
+    /// endpoint.
     Endpoints {
         /// Print a JSON object (tracing_url, control_plane_url,
-        /// ai_gateway_url, bazaar_mcp_url; null when not known) instead.
+        /// ai_gateway_url, bazaar_mcp_url, orchestrator_url; null when not
+        /// known) instead.
         #[arg(long)]
         json: bool,
     },

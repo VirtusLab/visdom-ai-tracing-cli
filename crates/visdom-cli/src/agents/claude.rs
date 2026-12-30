@@ -11,12 +11,28 @@
 //! repository, exactly the directory Claude was started in (observed with
 //! Claude Code 2.1.327: `claude mcp add -s local` / `claude mcp get`).
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use tracevault_cli::agent::Agent;
 
 use super::{read_optional, run_command, AgentAdapter, AgentPaths, McpEntry, McpScope, Workdir};
 use crate::finding::FixAction;
+
+/// Claude Code's own folder (its settings and sessions):
+/// `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+pub fn claude_config_dir(home: &Path) -> PathBuf {
+    config_dir_from(std::env::var_os("CLAUDE_CONFIG_DIR"), home)
+}
+
+/// [`claude_config_dir`] given the variable, which counts when it is not
+/// empty.
+fn config_dir_from(variable: Option<OsString>, home: &Path) -> PathBuf {
+    variable
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"))
+}
 
 pub struct Claude {
     paths: AgentPaths,
@@ -169,6 +185,20 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_config_dir_is_the_variable_else_dot_claude_at_home() {
+        let home = Path::new("/Users/me");
+        assert_eq!(config_dir_from(None, home), Path::new("/Users/me/.claude"));
+        assert_eq!(
+            config_dir_from(Some("".into()), home),
+            Path::new("/Users/me/.claude")
+        );
+        assert_eq!(
+            config_dir_from(Some("/Users/me/.claude-work".into()), home),
+            Path::new("/Users/me/.claude-work")
+        );
+    }
 
     fn claude(home: &Path) -> Claude {
         Claude::new(

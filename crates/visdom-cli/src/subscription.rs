@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::agents::claude::claude_config_dir;
 use crate::finding::{Finding, Severity};
 use crate::gateway::{OpenProject, SubscriptionTraffic};
 use crate::tiers::{Tier, TierModels};
@@ -738,12 +739,6 @@ pub fn managed_settings_path() -> PathBuf {
     } else {
         PathBuf::from("/etc/claude-code/managed-settings.json")
     }
-}
-
-/// Claude Code's own settings directory: `CLAUDE_CONFIG_DIR`, else
-/// `~/.claude`.
-fn claude_config_dir(home: &Path) -> PathBuf {
-    crate::handoff::transcript::claude_dir(std::env::var_os("CLAUDE_CONFIG_DIR"), home)
 }
 
 fn read_json(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {

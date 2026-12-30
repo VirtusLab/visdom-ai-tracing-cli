@@ -9,7 +9,7 @@ use tracevault_cli::commands::stream::LAUNCHED_BY_VISDOM_ENV;
 use visdom_cli::agents::via_gateway::AgentCommand;
 use visdom_cli::agents::McpScope;
 use visdom_cli::billing::{self, Billing, BillingUse};
-use visdom_cli::cli::{DesktopCommand, RemoteCommand, VisdomCli, VisdomCommand};
+use visdom_cli::cli::{DesktopCommand, RemoteCommand, SessionArgs, VisdomCli, VisdomCommand};
 use visdom_cli::components::CredentialState;
 use visdom_cli::desktop::{self, Closing, GatewayClosing};
 use visdom_cli::desktop_gateway::{self, State, Wanted};
@@ -29,7 +29,7 @@ use visdom_cli::subscription;
 use visdom_cli::suite::PolicyState;
 use visdom_cli::surface::{self, Platform, Surface};
 use visdom_cli::update::{self, Gate};
-use visdom_cli::{config, interactive, push, remote, start};
+use visdom_cli::{config, interactive, push, remote, start, text};
 use visdom_cli::{doctor as checks, endpoints, env_alias, instructions, launch};
 
 fn main() {
@@ -174,7 +174,7 @@ fn main() {
         Some(VisdomCommand::Endpoints { json }) => print_endpoints(&runtime, json),
         Some(VisdomCommand::Remote { command }) => remote_command(&runtime, command),
         Some(VisdomCommand::Push { session, args }) => {
-            push_command(&runtime, args.options(session))
+            push_command(&runtime, session.as_deref(), &args)
         }
         Some(VisdomCommand::Instructions { agent, mode }) => {
             let session = gather(
@@ -1449,7 +1449,7 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
             )
             .map(|stopped| match stopped {
                 remote::Stopped::Completed(id) => {
-                    println!("Stopped remote session {}.", remote::shown(&id));
+                    println!("Stopped remote session {}.", text::shown(&id));
                     0
                 }
                 remote::Stopped::Declined => {
@@ -1461,13 +1461,13 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
                 &env,
                 runtime,
                 id.as_deref().unwrap_or_default(),
-                stdin_is_tty() && std::io::stdout().is_terminal(),
+                push::Terminal::current().can_attach,
             )
             .map(|()| 0),
             RemoteCommand::Start { args } => start::start(
                 &env,
                 runtime,
-                &args.options(None),
+                &args,
                 push::Terminal::current(),
                 push::ask_send_on_terminal,
             )
@@ -1479,12 +1479,17 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
 /// `visdom push`: as `visdom remote …`, errors on stderr prefixed with the
 /// command. What is sent is shown on stderr; stdout is the session created
 /// and how to reach it.
-fn push_command(runtime: &tokio::runtime::Runtime, options: push::PushOptions) -> ! {
+fn push_command(
+    runtime: &tokio::runtime::Runtime,
+    session: Option<&str>,
+    options: &SessionArgs,
+) -> ! {
     run_remote("push", || {
         push::push(
             &Environment::current(),
             runtime,
-            &options,
+            session,
+            options,
             push::Terminal::current(),
             push::ask_send_on_terminal,
         )
@@ -1506,7 +1511,7 @@ fn run_remote(name: &str, run: impl FnOnce() -> Result<i32, remote::RemoteError>
         Err(e) => {
             interactive::say(&format!(
                 "visdom {name}: {}",
-                remote::printable_lines(e.message())
+                text::printable_lines(e.message())
             ));
             exit(e.exit_code())
         }

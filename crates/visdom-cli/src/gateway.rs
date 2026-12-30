@@ -1420,15 +1420,8 @@ mod tests {
         assert_eq!(server.routes().len(), 2);
     }
 
-    /// A JWT as Keycloak issues one, unsigned: only its claims are read here.
     fn token_of(iss: &str, sub: &str) -> String {
-        use base64::Engine;
-        let part = |json: String| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
-        format!(
-            "{}.{}.signature",
-            part(r#"{"alg":"RS256"}"#.to_string()),
-            part(format!(r#"{{"iss":"{iss}","sub":"{sub}","exp":1}}"#))
-        )
+        crate::test_http::jwt(serde_json::json!({"iss": iss, "sub": sub, "exp": 1}))
     }
 
     #[test]

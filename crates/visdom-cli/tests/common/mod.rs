@@ -13,6 +13,8 @@ use tempfile::TempDir;
 #[path = "../../src/test_http.rs"]
 pub mod http;
 
+pub mod handoff;
+
 /// The subscription token [`Sandbox::fake_claude_code`] sends for its
 /// claude.ai login: shaped like Claude Code's OAuth tokens.
 pub const FAKE_LOGIN_TOKEN: &str = "sk-ant-oat01-fake-login";
@@ -422,4 +424,46 @@ pub fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
     walk(root, &mut out);
     out
+}
+
+/// The token of a login the Orchestrator takes.
+pub fn orchestrator_token() -> String {
+    http::jwt(serde_json::json!({"aud": ["control-plane", "orchestrator"], "sub": "dev"}))
+}
+
+/// A pseudo-terminal of `rows` by `cols`: (the side the test holds,
+/// the side `visdom` gets as its terminal).
+pub fn pty(rows: u16, cols: u16) -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut master, mut slave) = (-1, -1);
+    let mut size = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty fills the two descriptors; default settings.
+    let ok = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            // A raw pointer: Linux takes `*const winsize`, macOS `*mut`.
+            &raw mut size,
+        )
+    };
+    assert_eq!(ok, 0, "openpty");
+    // SAFETY: both were just opened and belong to nobody else.
+    unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
+}
+
+/// Waits until `ok`, for at most 20 seconds.
+pub fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    use std::time::{Duration, Instant};
+    let end = Instant::now() + Duration::from_secs(20);
+    while !ok() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
