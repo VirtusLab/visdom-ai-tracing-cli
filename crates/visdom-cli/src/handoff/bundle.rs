@@ -25,7 +25,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 
 use super::checkout::{fingerprint, git_run, git_stream, is_captured, shown_path, Checkout};
-use super::transcript::{linked, open_regular, Transcript};
+use super::transcript::{linked, open_regular, records, Transcript};
 use crate::remote::shown;
 
 pub const MAX_BUNDLE_BYTES: u64 = 25 * 1024 * 1024;
@@ -519,6 +519,39 @@ fn build_within(
     fs::rename(&packed, &path)
         .map_err(|e| format!("cannot create {}: {}", shown_path(&path), shown_error(e)))?;
     Ok(path)
+}
+
+/// The transcript as an archive holds it. The session may be written to
+/// until it is packed, so what is on disk before or after may differ.
+#[derive(Debug, Default, PartialEq)]
+pub struct Packed {
+    pub title: Option<String>,
+    pub size: u64,
+    /// The files of its side folder, and their size.
+    pub side_files: u64,
+    pub side_bytes: u64,
+}
+
+/// What `archive`, a bundle [`build`] made, holds of its transcript.
+pub fn packed_transcript(archive: &[u8]) -> io::Result<Packed> {
+    let mut packed = Packed::default();
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    for entry in tar.entries()? {
+        let entry = entry?;
+        let path = entry.path()?.into_owned();
+        // `claude/<id>.jsonl`, or something under `claude/<id>/`.
+        if !path.starts_with("claude") || entry.header().entry_type().is_dir() {
+            continue;
+        }
+        if path.components().count() == 2 {
+            let records = records(entry)?;
+            (packed.title, packed.size) = (records.title, records.size);
+        } else {
+            packed.side_files += 1;
+            packed.side_bytes += entry.size();
+        }
+    }
+    Ok(packed)
 }
 
 fn manifest(checkout: &Checkout, has_patch: bool, session: Option<Session>) -> serde_json::Value {

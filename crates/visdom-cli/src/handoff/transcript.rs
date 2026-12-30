@@ -255,17 +255,17 @@ fn is_session_id(id: &str) -> bool {
 
 /// What one pass over a transcript's records tells.
 #[derive(Debug, Default)]
-struct Records {
+pub(super) struct Records {
     /// The last `ai-title` record's title.
-    title: Option<String>,
-    size: u64,
+    pub title: Option<String>,
+    pub size: u64,
     /// Whether any record is there whole, its newline included.
     complete: bool,
 }
 
 /// Reads a transcript a line at a time: a long session's is not held in
 /// memory whole. Only lines that mention `"ai-title"` are parsed.
-fn records(transcript: fs::File) -> io::Result<Records> {
+pub(super) fn records(transcript: impl io::Read) -> io::Result<Records> {
     let mut reader = BufReader::new(transcript);
     let (mut found, mut line) = (Records::default(), Vec::new());
     loop {
