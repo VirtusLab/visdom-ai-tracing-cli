@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::components::bazaar::is_http_url;
+use crate::components::bazaar::{is_http_base_url, is_http_url};
 use crate::mode::TrafficPolicy;
 
 /// The suite's other products, as the tracing server publishes them. A
@@ -24,6 +24,18 @@ pub struct SuiteMap {
     /// The bazaar MCP endpoint.
     #[serde(default)]
     pub bazaar_mcp_url: Option<String>,
+    /// Visdom Orchestrator's public URL.
+    #[serde(default, deserialize_with = "text_or_none")]
+    pub orchestrator_url: Option<String>,
+}
+
+/// A string, or `None` for any other value: one address published wrongly
+/// must not take the others, and the policy found through them, with it.
+fn text_or_none<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(value)? {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    })
 }
 
 impl SuiteMap {
@@ -35,6 +47,10 @@ impl SuiteMap {
             control_plane_url: url(self.control_plane_url).map(trim_slash),
             ai_gateway_url: url(self.ai_gateway_url).map(trim_slash),
             bazaar_mcp_url: url(self.bazaar_mcp_url),
+            orchestrator_url: self
+                .orchestrator_url
+                .filter(|u| is_http_base_url(u))
+                .map(trim_slash),
         }
     }
 }
@@ -274,7 +290,8 @@ mod tests {
             r#"{"oidc_enabled":true,"issuer":"https://idp.test/realms/v","cli_client_id":"c",
                 "control_plane_url":"https://cp.example.com/",
                 "ai_gateway_url":"https://gw.example.com",
-                "bazaar_mcp_url":"https://ctx.example.com/mcp/"}"#,
+                "bazaar_mcp_url":"https://ctx.example.com/mcp/",
+                "orchestrator_url":"https://orch.example.com/"}"#,
         )]);
         assert_eq!(
             fetch_suite_map(&http, &format!("{}/", server.url)).await,
@@ -283,6 +300,7 @@ mod tests {
                 ai_gateway_url: Some("https://gw.example.com".to_string()),
                 // An endpoint keeps its path as published.
                 bazaar_mcp_url: Some("https://ctx.example.com/mcp/".to_string()),
+                orchestrator_url: Some("https://orch.example.com".to_string()),
             })
         );
     }
@@ -303,13 +321,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_orchestrator_address_that_is_none_leaves_the_others() {
+        let http = reqwest::Client::new();
+        for orchestrator in [
+            "false",
+            "null",
+            "7",
+            r#"{"url":"https://orch.example.com"}"#,
+            r#""https://orch.example.com?tenant=abc""#,
+            r#""https://orch.example.com/#top""#,
+        ] {
+            let body = format!(
+                r#"{{"control_plane_url":"https://cp.example.com",
+                    "orchestrator_url":{orchestrator}}}"#
+            );
+            let server = MockServer::start(&[(CONFIG, 200, &body)]);
+            assert_eq!(
+                fetch_suite_map(&http, &server.url).await,
+                Ok(SuiteMap {
+                    control_plane_url: Some("https://cp.example.com".to_string()),
+                    ..SuiteMap::default()
+                }),
+                "{orchestrator}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn what_is_not_an_http_url_is_dropped() {
         let http = reqwest::Client::new();
         let server = MockServer::start(&[(
             CONFIG,
             200,
             r#"{"oidc_enabled":true,"control_plane_url":"javascript:alert(1)",
-                "ai_gateway_url":"--flag","bazaar_mcp_url":"https://ctx.example.com/mcp"}"#,
+                "ai_gateway_url":"--flag","bazaar_mcp_url":"https://ctx.example.com/mcp",
+                "orchestrator_url":"file:///etc/passwd"}"#,
         )]);
         assert_eq!(
             fetch_suite_map(&http, &server.url).await,
@@ -462,6 +508,7 @@ mod tests {
             control_plane_url: Some("https://cp.example.com".to_string()),
             ai_gateway_url: Some("https://gw.example.com".to_string()),
             bazaar_mcp_url: None,
+            orchestrator_url: None,
         };
         assert_eq!(
             suite_map_or_remembered(&Ok(map.clone()), server, &cache),
@@ -491,6 +538,26 @@ mod tests {
         assert_eq!(
             suite_map_or_remembered(&down, server, &cache),
             SuiteMap::default()
+        );
+    }
+
+    /// A map remembered by a release that did not know the Orchestrator.
+    #[test]
+    fn a_suite_map_remembered_before_the_orchestrator_still_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = suite_cache_path_in(tmp.path());
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cache,
+            r#"{"https://tracing.example.com":{"control_plane_url":"https://cp.example.com","ai_gateway_url":null,"bazaar_mcp_url":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_cached_suite(&cache, "https://tracing.example.com"),
+            Some(SuiteMap {
+                control_plane_url: Some("https://cp.example.com".to_string()),
+                ..SuiteMap::default()
+            })
         );
     }
 
