@@ -76,6 +76,38 @@ pub enum DesktopCommand {
     Reset,
 }
 
+/// `visdom remote`: sessions running in a pod of Visdom Orchestrator.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum RemoteCommand {
+    /// List your remote sessions: id (as much as it takes to tell them
+    /// apart), project, state, whether a terminal is attached, age and title.
+    Ps {
+        /// Print the sessions as a JSON array instead, with their full ids.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a remote session: its pod is stopped and the session ends. Asks
+    /// first on a terminal.
+    Stop {
+        /// The session: a unique prefix of an active session's id (as
+        /// `visdom remote ps` shows it), or its full id.
+        id: String,
+        /// Stop it without asking. Needed when there is no terminal to ask on.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+impl RemoteCommand {
+    /// The command's name, for its messages: `remote ps`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            RemoteCommand::Ps { .. } => "remote ps",
+            RemoteCommand::Stop { .. } => "remote stop",
+        }
+    }
+}
+
 /// What `doctor --surface` takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum SurfaceChoice {
@@ -163,6 +195,12 @@ pub enum VisdomCommand {
         /// ai_gateway_url, bazaar_mcp_url; null when not known) instead.
         #[arg(long)]
         json: bool,
+    },
+    /// Remote sessions, which run in a pod of Visdom Orchestrator: list
+    /// them, stop one. macOS and Linux only.
+    Remote {
+        #[command(subcommand)]
+        command: RemoteCommand,
     },
     /// Print what an agent started here with `visdom` is told about Visdom's
     /// tools: the tracing commands, the bazaar MCP server, the AI Gateway —
@@ -316,6 +354,36 @@ mod tests {
             cli.command,
             Some(VisdomCommand::Endpoints { json: true })
         ));
+    }
+
+    #[test]
+    fn parses_remote_ps_and_stop() {
+        let command = |args: &[&str]| match parse(args).command {
+            Some(VisdomCommand::Remote { command }) => command,
+            _ => panic!("expected remote"),
+        };
+        assert_eq!(
+            command(&["visdom", "remote", "ps"]),
+            RemoteCommand::Ps { json: false }
+        );
+        assert_eq!(
+            command(&["visdom", "remote", "ps", "--json"]),
+            RemoteCommand::Ps { json: true }
+        );
+        assert_eq!(
+            command(&["visdom", "remote", "stop", "0194a", "--yes"]),
+            RemoteCommand::Stop {
+                id: "0194a".into(),
+                yes: true
+            }
+        );
+        assert_eq!(
+            command(&["visdom", "remote", "stop", "0194a"]).name(),
+            "remote stop"
+        );
+        // Which session to stop is never guessed.
+        assert!(VisdomCli::try_parse_from(["visdom", "remote", "stop"]).is_err());
+        assert!(VisdomCli::try_parse_from(["visdom", "remote"]).is_err());
     }
 
     #[test]

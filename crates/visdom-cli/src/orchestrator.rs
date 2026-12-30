@@ -18,6 +18,7 @@ use crate::config::{RepoConfig, UserConfig};
 use crate::desktop::percent_encode;
 use crate::doctor::Environment;
 use crate::gateway::{parse, pick_named, NamedProject};
+use crate::remote::shown;
 
 /// The audience the Orchestrator requires in a token (its
 /// `VP_OIDC_AUDIENCE`, `orchestrator` in its Helm chart). It checks `aud`
@@ -136,6 +137,9 @@ pub struct ChatStatus {
     /// `Active`, `Completed`, `Failed`, …
     pub status: String,
     pub title: Option<String>,
+    /// Whether it is a remote session, and not a chat on the console's page.
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 fn lenient_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -209,14 +213,14 @@ impl Problem {
     }
 
     /// `answered {status} ({code}): {detail}`, the code and the detail when
-    /// the body has them.
+    /// the body has them, as [`shown`].
     pub(crate) fn answered(&self, status: u16) -> String {
         let mut message = format!("answered {status}");
         if let Some(code) = &self.code {
-            message.push_str(&format!(" ({code})"));
+            message.push_str(&format!(" ({})", shown(code)));
         }
         if let Some(detail) = &self.detail {
-            message.push_str(&format!(": {detail}"));
+            message.push_str(&format!(": {}", shown(detail)));
         }
         message
     }
@@ -1372,7 +1376,8 @@ mod tests {
             o.chat_session("C1").await.unwrap(),
             Some(ChatStatus {
                 status: "Completed".into(),
-                title: Some("t".into())
+                title: Some("t".into()),
+                interactive: true,
             })
         );
         // The mock answers 404 for any route it was not given.
