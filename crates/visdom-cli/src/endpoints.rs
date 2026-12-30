@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::components::bazaar::{is_http_url, resolve_bazaar_url};
+use crate::components::bazaar::{is_http_base_url, resolve_bazaar_url};
 use crate::config::{self, UserConfig};
 use crate::doctor::{first_set, git_toplevel, http_client, Environment, ORCHESTRATOR_URL_ENV};
 use crate::suite::{self, SuiteMap};
@@ -48,7 +48,7 @@ impl Endpoints {
             // One set here that is not an address is left out: the commands
             // that use the Orchestrator refuse it.
             orchestrator_url: match configured_orchestrator(env.orchestrator_url.clone(), user) {
-                Some((url, _)) => Some(url).filter(|url| is_http_url(url)),
+                Some((url, _)) => Some(url).filter(|url| is_http_base_url(url)),
                 None => suite.orchestrator_url.clone(),
             }
             .map(|url| url.trim_end_matches('/').to_string()),
@@ -231,9 +231,10 @@ pub fn resolve_orchestrator_url(
 ) -> Result<String, String> {
     let url = match configured_orchestrator(env_value, user) {
         Some((url, source)) => {
-            if !is_http_url(&url) {
+            if !is_http_base_url(&url) {
                 return Err(format!(
-                    "{} is `{url}`, which is not an http(s) address of the Orchestrator",
+                    "{} is `{url}`, which is not an http(s) address of the Orchestrator \
+                     (one without a query or a fragment)",
                     source.describe(user_config_path)
                 ));
             }
@@ -451,5 +452,24 @@ mod tests {
         .unwrap_err();
         assert!(err.contains(CONFIG), "{err}");
         assert!(err.contains("ftp://orch.example.com"), "{err}");
+    }
+
+    #[test]
+    fn an_address_paths_cannot_be_appended_to_is_refused() {
+        for url in [
+            "https://orch.example.com?tenant=abc",
+            "https://orch.example.com/?next=/",
+            "https://orch.example.com/#top",
+        ] {
+            let err = resolve_orchestrator_url(
+                Some(url.to_string()),
+                &user(None),
+                Path::new(CONFIG),
+                not_asked,
+            )
+            .unwrap_err();
+            assert!(err.contains(url), "{err}");
+            assert!(err.contains("query"), "{err}");
+        }
     }
 }
