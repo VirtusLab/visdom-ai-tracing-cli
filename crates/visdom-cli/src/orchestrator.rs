@@ -17,7 +17,7 @@ use tracevault_cli::commands::auth::{Held, NoToken, TokenOutput};
 use crate::config::{RepoConfig, UserConfig};
 use crate::desktop::percent_encode;
 use crate::doctor::Environment;
-use crate::gateway::{parse, pick_named, NamedProject};
+use crate::gateway::{account_of, parse, pick_named, NamedProject};
 
 /// The audience the Orchestrator requires in a token (its
 /// `VP_OIDC_AUDIENCE`, `orchestrator` in its Helm chart). It checks `aud`
@@ -158,11 +158,13 @@ pub struct Orchestrator {
 }
 
 /// Where [`connect`] read the login, and the Visdom instance (its
-/// `server_url`) that login was for.
+/// `server_url`) and account that login was for.
 #[derive(Clone)]
 struct LoginSource {
     cwd: std::path::PathBuf,
     server_url: String,
+    /// As [`account_of`] tells it; empty when it cannot.
+    account: String,
 }
 
 /// A call that did not succeed: the message, and the status and the
@@ -258,6 +260,8 @@ impl Orchestrator {
     ///
     /// A login made meanwhile to another Visdom instance is refused, and
     /// nothing is sent with it: its token is not this Orchestrator's to see.
+    /// So is one of another account: what was shown and confirmed (the
+    /// session's folder, say) was the first one's.
     pub async fn logged_in_again(&self) -> Result<Orchestrator, String> {
         let Some(from) = &self.login_from else {
             return Ok(Orchestrator::new(&self.base, &self.token));
@@ -265,6 +269,14 @@ impl Orchestrator {
         let login = checked_login(&from.cwd).await?;
         if !tracevault_cli::credentials::same_server(&login.server_url, &from.server_url) {
             return Err(changed_instance(&from.server_url, &login.server_url));
+        }
+        // An account that can no longer be told is not known to be the same.
+        if account_of(&login.token) != from.account {
+            return Err(
+                "your Visdom login changed to another account since this command began: run it \
+                 again to go on as that account"
+                    .to_string(),
+            );
         }
         Ok(Orchestrator {
             login_from: Some(from.clone()),
@@ -659,6 +671,7 @@ pub fn connect(
         login_from: Some(LoginSource {
             cwd: env.cwd.clone(),
             server_url: login.server_url.clone(),
+            account: account_of(&login.token),
         }),
         ..Orchestrator::new(&url, &login.token)
     })

@@ -125,16 +125,23 @@ pub fn find(claude_dir: &Path, cwd: &Path, wanted: Option<&str>) -> Result<Trans
 }
 
 /// The directory the session in `jsonl` was started in: the first `cwd` its
-/// records name that has this folder's name (`encoded`); a session may move
-/// to other directories later. `None` when no record tells.
+/// records name that has this folder's name (`encoded`), as a session may
+/// move to other directories later; when none has it, the first one named:
+/// the file was moved or copied here from another project's folder. `None`
+/// when no record names any.
 fn recorded_cwd(jsonl: &Path, encoded: &str) -> Option<PathBuf> {
-    BufReader::new(fs::File::open(jsonl).ok()?)
+    let mut first = None;
+    let ours = BufReader::new(open_regular(jsonl).ok()?)
         .split(b'\n')
         .map_while(Result::ok)
         .filter(|line| String::from_utf8_lossy(line).contains("\"cwd\""))
         .filter_map(|line| serde_json::from_slice::<serde_json::Value>(&line).ok())
         .filter_map(|record| record["cwd"].as_str().map(PathBuf::from))
-        .find(|dir| encode_project_dir(dir) == encoded)
+        .find(|dir| {
+            first.get_or_insert_with(|| dir.clone());
+            encode_project_dir(dir) == encoded
+        });
+    ours.or(first)
 }
 
 /// Whether two paths are one directory, a symbolic link to it included.
@@ -160,7 +167,7 @@ fn read(folder: &Path, id: String) -> Result<Transcript, String> {
         title,
         size,
         complete,
-    } = records(fs::File::open(&jsonl).map_err(cannot_read)?).map_err(cannot_read)?;
+    } = records(open_regular(&jsonl).map_err(cannot_read)?).map_err(cannot_read)?;
     if !complete {
         return Err(format!(
             "the Claude Code session {id} has nothing recorded yet ({})",
@@ -178,6 +185,35 @@ fn read(folder: &Path, id: String) -> Result<Transcript, String> {
 
 fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+}
+
+/// Opens the regular file at `path` for reading. What a symbolic link there
+/// leads to is never opened, not even when it took the file's place a moment
+/// ago; nor is anything waited for that is no file (a pipe).
+pub(super) fn open_regular(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(not(unix))]
+    if is_symlink(path) {
+        return Err(io::Error::other(linked(path)));
+    }
+    let file = options.open(path).map_err(|e| {
+        if is_symlink(path) {
+            io::Error::other(linked(path))
+        } else {
+            e
+        }
+    })?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::Error::other("it is not a regular file"))
+    }
 }
 
 /// Why a symbolic link in place of a session's files is refused.
@@ -373,6 +409,22 @@ mod tests {
             assert_eq!(find(d.path(), ours, wanted).unwrap().id, "9b-ours");
         }
         assert_eq!(find(d.path(), theirs, None).unwrap().id, "9b-theirs");
+    }
+
+    #[test]
+    fn a_session_that_records_only_other_directories_is_not_taken() {
+        // Copied here from a project whose folder has another name.
+        let d = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/w/repo");
+        let body = format!("{{}}\n{}{}", record("/w/other"), record("/w/third"));
+        session(d.path(), cwd, "9b-copied", &body, 10);
+        for wanted in [None, Some("9b")] {
+            let err = find(d.path(), cwd, wanted).unwrap_err();
+            assert!(err.contains("was run in /w/other"), "{err}");
+        }
+        // One that names no directory may be this one's.
+        session(d.path(), cwd, "9c-silent", "{}\n", 100);
+        assert_eq!(find(d.path(), cwd, None).unwrap().id, "9c-silent");
     }
 
     #[cfg(unix)]
