@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::components::bazaar::is_http_url;
+use crate::components::bazaar::{is_http_base_url, is_http_url};
 use crate::mode::TrafficPolicy;
 
 /// The suite's other products, as the tracing server publishes them. A
@@ -25,8 +25,17 @@ pub struct SuiteMap {
     #[serde(default)]
     pub bazaar_mcp_url: Option<String>,
     /// Visdom Orchestrator's public URL.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "text_or_none")]
     pub orchestrator_url: Option<String>,
+}
+
+/// A string, or `None` for any other value: one address published wrongly
+/// must not take the others, and the policy found through them, with it.
+fn text_or_none<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(value)? {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    })
 }
 
 impl SuiteMap {
@@ -38,7 +47,10 @@ impl SuiteMap {
             control_plane_url: url(self.control_plane_url).map(trim_slash),
             ai_gateway_url: url(self.ai_gateway_url).map(trim_slash),
             bazaar_mcp_url: url(self.bazaar_mcp_url),
-            orchestrator_url: url(self.orchestrator_url).map(trim_slash),
+            orchestrator_url: self
+                .orchestrator_url
+                .filter(|u| is_http_base_url(u))
+                .map(trim_slash),
         }
     }
 }
@@ -304,6 +316,33 @@ mod tests {
             assert_eq!(
                 fetch_suite_map(&http, &server.url).await,
                 Ok(SuiteMap::default())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_orchestrator_address_that_is_none_leaves_the_others() {
+        let http = reqwest::Client::new();
+        for orchestrator in [
+            "false",
+            "null",
+            "7",
+            r#"{"url":"https://orch.example.com"}"#,
+            r#""https://orch.example.com?tenant=abc""#,
+            r#""https://orch.example.com/#top""#,
+        ] {
+            let body = format!(
+                r#"{{"control_plane_url":"https://cp.example.com",
+                    "orchestrator_url":{orchestrator}}}"#
+            );
+            let server = MockServer::start(&[(CONFIG, 200, &body)]);
+            assert_eq!(
+                fetch_suite_map(&http, &server.url).await,
+                Ok(SuiteMap {
+                    control_plane_url: Some("https://cp.example.com".to_string()),
+                    ..SuiteMap::default()
+                }),
+                "{orchestrator}"
             );
         }
     }
