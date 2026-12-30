@@ -1511,7 +1511,7 @@ fn run_remote(name: &str, run: impl FnOnce() -> Result<i32, remote::RemoteError>
     match run() {
         Ok(code) => exit(code),
         Err(e) => {
-            eprintln!("visdom {name}: {}", e.message());
+            interactive::say(&format!("visdom {name}: {}", e.message()));
             exit(e.exit_code())
         }
     }

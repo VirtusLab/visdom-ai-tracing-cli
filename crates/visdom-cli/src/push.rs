@@ -409,7 +409,7 @@ pub fn send(
     let bundle = match built(&local.checkout, Some(session)) {
         Ok(bundle) => bundle,
         Err(e) => {
-            if let BuildError::OverLimit(_) | BuildError::RepoOverLimit(_) = e {
+            if let BuildError::OverLimit(_) | BuildError::RepoOverLimit = e {
                 let _ = writeln!(show, "{}", summary(url, &project.slug, &agent, local, None));
             }
             return Err(RemoteError::Failed(refusal(&e, &local.checkout)));
@@ -528,7 +528,6 @@ mod tests {
                 upstream: None,
                 ahead: None,
                 changed: vec![],
-                patch: None,
                 untracked: (1..=7u64)
                     .map(|i| (format!("f{i}.bin").into(), i * 1000))
                     .collect(),
@@ -643,7 +642,7 @@ mod tests {
         // Over the limit with nothing untracked to point at.
         let mut bare = local.checkout.clone();
         bare.untracked.clear();
-        let msg = refusal(&BuildError::RepoOverLimit(30_000_000), &bare);
+        let msg = refusal(&BuildError::RepoOverLimit, &bare);
         assert!(!msg.contains("largest"), "{msg}");
     }
 

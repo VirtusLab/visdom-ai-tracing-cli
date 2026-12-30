@@ -47,6 +47,13 @@ pub fn is_http_url(raw: &str) -> bool {
         && !raw.contains(char::is_whitespace)
 }
 
+/// Whether `raw` is an http(s) URL that paths can be appended to: one with a
+/// query or a fragment would take them into that instead.
+pub fn is_http_base_url(raw: &str) -> bool {
+    is_http_url(raw)
+        && url::Url::parse(raw).is_ok_and(|u| u.query().is_none() && u.fragment().is_none())
+}
+
 /// A name for a new registration that no configured server has: agents
 /// replace an entry registered again under its name.
 fn unused_name(entries: &[McpEntry]) -> String {

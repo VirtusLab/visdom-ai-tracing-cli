@@ -964,6 +964,220 @@ mod attach {
         assert!(server.routes().is_empty(), "{:?}", server.routes());
     }
 
+    /// The terminal `fd` is, opened again by its name, for writing without
+    /// blocking.
+    fn reopened(fd: &OwnedFd) -> std::io::Result<std::fs::File> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut name = [0; 256];
+        // SAFETY: fills a buffer we own, at most its length, and ends the
+        // name with a NUL.
+        let name = unsafe {
+            assert_eq!(
+                libc::ttyname_r(fd.as_raw_fd(), name.as_mut_ptr(), name.len()),
+                0
+            );
+            std::ffi::CStr::from_ptr(name.as_ptr())
+        };
+        std::fs::File::options()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+    }
+
+    /// `visdom remote attach` with all three of its streams on one terminal
+    /// whose output nobody reads, attached to a session that prints without
+    /// end; both sides of the terminal.
+    fn attached_to_a_full_terminal(sb: &Sandbox) -> (Child, OwnedFd, OwnedFd) {
+        let orchestrator = Orchestrator::start(None, |ws, _| {
+            let _ = ws.read();
+            let some = Message::Binary(vec![b'x'; 16 * 1024].into());
+            while ws.send(some.clone()).is_ok() {}
+        });
+        let (master, slave) = pty();
+        let mut cmd = remote_as(
+            sb,
+            &orchestrator_token(),
+            &orchestrator.url,
+            &["attach", FIRST],
+        );
+        let stream = || Stdio::from(slave.try_clone().unwrap());
+        cmd.stdin(stream()).stdout(stream()).stderr(stream());
+        let child = cmd.spawn().unwrap();
+        wait_for("raw mode", || !canonical(&slave));
+        // Time for the terminal to fill up.
+        std::thread::sleep(Duration::from_millis(700));
+        // Linux still takes a few short writes then: these too.
+        let mut more = reopened(&slave).unwrap();
+        while more.write(b"x").is_ok() {}
+        (child, master, slave)
+    }
+
+    /// How `child` ended, which must not take over 15 s.
+    fn ends(mut child: Child) -> ExitStatus {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() > end {
+                let _ = child.kill();
+                panic!("visdom waited for the terminal");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn ctrl_backslash_gives_the_shell_back_though_the_terminal_takes_no_output() {
+        let sb = Sandbox::new();
+        let (child, master, slave) = attached_to_a_full_terminal(&sb);
+        std::fs::File::from(master.try_clone().unwrap())
+            .write_all(b"\x1c")
+            .unwrap();
+        assert!(ends(child).success());
+        assert!(canonical(&slave), "the terminal is back as it was");
+    }
+
+    #[test]
+    fn a_signal_puts_back_a_terminal_that_takes_no_output() {
+        use std::os::unix::process::ExitStatusExt;
+        let sb = Sandbox::new();
+        let (child, _master, slave) = attached_to_a_full_terminal(&sb);
+        // SAFETY: signals the child this test started.
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        assert_eq!(ends(child).signal(), Some(libc::SIGTERM));
+        assert!(canonical(&slave), "the terminal is back as it was");
+    }
+
+    /// How many bytes typed at the terminal wait for whoever reads it next.
+    fn waiting(fd: &OwnedFd) -> libc::c_int {
+        let mut n = 0;
+        // SAFETY: FIONREAD fills the number we pass; the settings are read
+        // and set on a terminal of the test's own, so that a line not ended
+        // yet counts as well.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(fd.as_raw_fd(), &mut t), 0);
+            libc::cfmakeraw(&mut t);
+            assert_eq!(libc::tcsetattr(fd.as_raw_fd(), libc::TCSANOW, &t), 0);
+            assert_eq!(libc::ioctl(fd.as_raw_fd(), libc::FIONREAD, &mut n), 0);
+        }
+        n
+    }
+
+    /// Pastes far more than a terminal holds into an attached session, does
+    /// `cut` while the paste runs, and gives what is left of it for the
+    /// shell.
+    fn paste_cut_off(
+        serve: impl FnOnce(&mut WebSocket<TcpStream>, &Mutex<Vec<String>>) + Send + 'static,
+        cut: impl FnOnce(&Child),
+    ) -> libc::c_int {
+        let orchestrator = Orchestrator::start(None, serve);
+        let sb = Sandbox::new();
+        let (master, slave) = pty();
+        let mut cmd = remote_as(
+            &sb,
+            &orchestrator_token(),
+            &orchestrator.url,
+            &["attach", FIRST],
+        );
+        cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::null());
+        let child = cmd.spawn().unwrap();
+        // What it shows is read, so that nothing waits for that.
+        let mut shown = std::fs::File::from(master.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(1..) = shown.read(&mut buf) {}
+        });
+        wait_for("raw mode", || !canonical(&slave));
+        let mut typed = std::fs::File::from(master);
+        let pasting = std::thread::spawn(move || {
+            let line = b"echo this was for the session\n";
+            for _ in 0..4 * 1024 {
+                typed.write_all(line).unwrap();
+            }
+            typed
+        });
+        cut(&child);
+        let _ = ends(child);
+        wait_for("the paste to be taken", || pasting.is_finished());
+        let left = waiting(&slave);
+        drop(pasting.join().unwrap());
+        left
+    }
+
+    #[test]
+    fn a_paste_cut_off_by_a_takeover_is_not_left_for_the_shell() {
+        let left = paste_cut_off(
+            |ws, _| {
+                // The size, and the first of the paste.
+                let _ = (ws.read(), ws.read());
+                let _ = ws.send(Message::Text("detached: another terminal attached".into()));
+                while ws.read().is_ok() {}
+            },
+            |_| {},
+        );
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_paste_cut_off_by_a_signal_is_not_left_for_the_shell() {
+        let (pasted, started) = std::sync::mpsc::channel();
+        let left = paste_cut_off(
+            move |ws, _| {
+                let _ = (ws.read(), ws.read());
+                let _ = pasted.send(());
+                // Takes no more of it.
+                std::thread::sleep(Duration::from_secs(3));
+            },
+            move |child| {
+                started.recv_timeout(Duration::from_secs(20)).unwrap();
+                // SAFETY: signals the child this test started.
+                unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+            },
+        );
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_terminal_that_cannot_be_written_to_without_waiting_is_refused_before_connecting() {
+        let orchestrator = Orchestrator::start(None, echoing);
+        let sb = Sandbox::new();
+        let (_master, slave) = pty();
+        // Nobody may open it again.
+        // SAFETY: takes no argument, on a terminal of the test's own.
+        assert_eq!(
+            unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCEXCL as _) },
+            0
+        );
+        if reopened(&slave).is_ok() {
+            eprintln!("skipped: this user may open any terminal");
+            return;
+        }
+        let child = remote_as(
+            &sb,
+            &orchestrator_token(),
+            &orchestrator.url,
+            &["attach", FIRST],
+        )
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("visdom remote attach: cannot attach here"),
+            "{err}"
+        );
+        assert!(orchestrator.seen().is_empty(), "{:?}", orchestrator.seen());
+    }
+
     #[test]
     fn a_signal_while_attached_puts_the_terminal_back() {
         use std::os::unix::process::ExitStatusExt;
