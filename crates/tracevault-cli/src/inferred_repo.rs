@@ -27,7 +27,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::api_client::ApiClient;
-use crate::auto_bind::{within, Late};
+use crate::deadline::{within, Late};
 use crate::session_state::{InferredRepo, RepoBinding, SessionState};
 
 /// How long a checkout that resolved to no repo of the project is not asked
@@ -216,7 +216,7 @@ pub(crate) async fn infer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::{http_json, init_git_repo, spawn_seq};
+    use crate::test_helpers::{http_json, init_git_repo, spawn_seq, SilentServer};
 
     const PROJECT: &str = "a0000000-0000-4000-8000-00000000000a";
     const OTHER_PROJECT: &str = "b0000000-0000-4000-8000-00000000000b";
@@ -325,12 +325,8 @@ mod tests {
     async fn a_spent_deadline_skips_the_lookup_and_records_nothing() {
         let (_repo, top) = checkout("git@github.com:org/repo.git");
         let sessions = tempfile::tempdir().unwrap();
-        // A server that never answers: had the lookup started, its connection
-        // would wait here, whatever the timing of the call.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let client = ApiClient::new(&base, Some("tok"));
+        let server = SilentServer::start();
+        let client = ApiClient::new(&server.url, Some("tok"));
         let spent = Instant::now() - Duration::from_millis(1);
 
         let got = infer_in(sessions.path(), SESSION, &top, pid(PROJECT), &client, spent).await;
@@ -340,8 +336,7 @@ mod tests {
         // a budget of its own, asks.
         let state = crate::session_state::load_from(sessions.path(), SESSION);
         assert!(state.inferred_repos.is_empty());
-        let connected = listener.accept().is_ok();
-        assert!(!connected, "a spent deadline must not even connect");
+        server.assert_never_connected();
     }
 
     #[tokio::test]

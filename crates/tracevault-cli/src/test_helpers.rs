@@ -30,6 +30,28 @@ pub fn http_json(status: &str, body: &str) -> String {
     )
 }
 
+/// A server that never answers, for a lookup whose deadline is spent: had
+/// the lookup started, its connection would wait here, whatever the timing
+/// of the call.
+pub struct SilentServer {
+    listener: TcpListener,
+    pub url: String,
+}
+
+impl SilentServer {
+    pub fn start() -> SilentServer {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        SilentServer { listener, url }
+    }
+
+    pub fn assert_never_connected(&self) {
+        let connected = self.listener.accept().is_ok();
+        assert!(!connected, "a spent deadline must not even connect");
+    }
+}
+
 /// Spawn a throwaway HTTP server that answers each successive request with
 /// the next entry of `responses`, then stops accepting.
 ///

@@ -153,7 +153,7 @@ async fn fetch_context(
     deadline: std::time::Instant,
 ) -> Option<HookOutput> {
     let fetch = client.get_agent_instructions(&repo_id);
-    let resp = crate::auto_bind::within(deadline, HOOK_BUDGET, fetch)
+    let resp = crate::deadline::within(deadline, HOOK_BUDGET, fetch)
         .await
         .ok()?
         .ok()?;
@@ -538,18 +538,13 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_context_with_a_spent_deadline_does_not_even_connect() {
-        // A server that never answers: had the fetch started, its connection
-        // would wait here, whatever the timing of the call.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let client = ApiClient::new(&base, Some("tok"));
+        let server = crate::test_helpers::SilentServer::start();
+        let client = ApiClient::new(&server.url, Some("tok"));
         let spent = std::time::Instant::now() - std::time::Duration::from_millis(1);
 
         let result = fetch_context(&client, "SessionStart", uuid::Uuid::new_v4(), spent).await;
 
         assert!(result.is_none());
-        let connected = listener.accept().is_ok();
-        assert!(!connected, "a spent deadline must not even connect");
+        server.assert_never_connected();
     }
 }

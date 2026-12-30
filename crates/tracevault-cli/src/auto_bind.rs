@@ -16,6 +16,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::api_client::ApiClient;
+use crate::deadline::within;
 use crate::resolution::{
     checkout_config_repo_id, git_remote_url, git_repo_name, resolve_url_to_codebase, RepoChoice,
 };
@@ -24,32 +25,6 @@ use crate::session_state::{RepoBinding, SessionState};
 /// Cap on the server lookup, which runs inside a hook with a 10 s timeout;
 /// the caller's deadline can shorten it further.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Why [`within`] has no result.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Late {
-    /// The budget was already spent: the future was never polled.
-    Spent,
-    /// The future started but did not finish in time.
-    TimedOut,
-}
-
-/// Run `fut` for at most `cap`, and not past `deadline`. A spent budget does
-/// not start `fut` at all: `tokio::time::timeout` polls its future before its
-/// timer, so a zero budget would still start (and may even finish) it.
-pub(crate) async fn within<T>(
-    deadline: Instant,
-    cap: Duration,
-    fut: impl std::future::Future<Output = T>,
-) -> Result<T, Late> {
-    let budget = cap.min(deadline.saturating_duration_since(Instant::now()));
-    if budget.is_zero() {
-        return Err(Late::Spent);
-    }
-    tokio::time::timeout(budget, fut)
-        .await
-        .map_err(|_| Late::TimedOut)
-}
 
 /// What the server says about a checkout's origin remote.
 #[derive(Debug)]
@@ -214,7 +189,7 @@ fn wants_lookup(state: &SessionState, git_url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::{http_json, init_git_repo, spawn_seq};
+    use crate::test_helpers::{http_json, init_git_repo, spawn_seq, SilentServer};
 
     const REMOTE_ID: &str = "44000761-8d22-4256-bd2c-27a0ba278c6f";
     const LOW: &str = "10000000-0000-4000-8000-000000000001";
@@ -273,59 +248,6 @@ mod tests {
 
     fn state(sessions: &Path) -> SessionState {
         crate::session_state::load_from(sessions, SESSION)
-    }
-
-    // ── within ───────────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn within_a_spent_deadline_never_polls_the_future() {
-        let polled = std::cell::Cell::new(false);
-        let spent = Instant::now() - Duration::from_millis(1);
-
-        let got = within(spent, LOOKUP_TIMEOUT, async { polled.set(true) }).await;
-
-        assert_eq!(got, Err(Late::Spent));
-        assert!(!polled.get(), "a spent deadline must not start the future");
-    }
-
-    #[tokio::test]
-    async fn within_a_zero_cap_never_polls_the_future() {
-        let polled = std::cell::Cell::new(false);
-
-        let got = within(later(), Duration::ZERO, async { polled.set(true) }).await;
-
-        assert_eq!(got, Err(Late::Spent));
-        assert!(!polled.get());
-    }
-
-    #[tokio::test]
-    async fn within_the_budget_hands_back_the_result() {
-        assert_eq!(within(later(), LOOKUP_TIMEOUT, async { 7 }).await, Ok(7));
-    }
-
-    #[tokio::test]
-    async fn within_gives_up_on_a_future_that_outlives_the_cap() {
-        // The deadline is 10 s away, so the 20 ms cap is the whole budget and
-        // no scheduling pause before `within` can spend it.
-        let got = within(
-            later(),
-            Duration::from_millis(20),
-            std::future::pending::<()>(),
-        )
-        .await;
-
-        assert_eq!(got, Err(Late::TimedOut));
-    }
-
-    #[tokio::test]
-    async fn within_gives_up_on_a_future_that_outlives_the_deadline() {
-        // Half a second of headroom: only a pause that long between here and
-        // `within` would turn this into `Spent`.
-        let soon = Instant::now() + Duration::from_millis(500);
-
-        let got = within(soon, LOOKUP_TIMEOUT, std::future::pending::<()>()).await;
-
-        assert_eq!(got, Err(Late::TimedOut));
     }
 
     #[tokio::test]
@@ -449,20 +371,15 @@ mod tests {
     async fn a_spent_deadline_skips_the_lookup_and_records_nothing() {
         let repo = checkout("git@github.com:org/repo.git");
         let sessions = tempfile::tempdir().unwrap();
-        // A server that never answers: had the lookup started, its connection
-        // would wait here, whatever the timing of the call.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let client = ApiClient::new(&base, Some("tok"));
+        let server = SilentServer::start();
+        let client = ApiClient::new(&server.url, Some("tok"));
         let spent = Instant::now() - Duration::from_millis(1);
 
         let got = bind_session_in(sessions.path(), SESSION, repo.path(), &client, spent).await;
 
         assert!(got.binding.is_none() && got.notice.is_none());
         assert_eq!(state(sessions.path()), SessionState::default());
-        let connected = listener.accept().is_ok();
-        assert!(!connected, "a spent deadline must not even connect");
+        server.assert_never_connected();
     }
 
     /// Serve `responses` in order, running `during` (another writer of the
