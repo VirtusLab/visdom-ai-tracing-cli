@@ -1471,7 +1471,7 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
     match done {
         Ok(code) => exit(code),
         Err(e) => {
-            eprintln!("visdom {name}: {}", e.message());
+            interactive::say(&format!("visdom {name}: {}", e.message()));
             exit(e.exit_code())
         }
     }

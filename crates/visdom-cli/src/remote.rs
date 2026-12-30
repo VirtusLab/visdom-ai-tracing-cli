@@ -14,6 +14,8 @@ use std::io::{BufRead, Write};
 use chrono::{DateTime, Utc};
 
 use crate::doctor::Environment;
+#[cfg(unix)]
+use crate::interactive::say;
 use crate::orchestrator::{self, Orchestrator, RemoteSession};
 
 /// The fewest characters of an id `visdom remote ps` shows; more when it
@@ -465,11 +467,10 @@ pub fn ended(
             "the remote session's output could not be written here ({why}); remote session {id} \
              keeps running in its pod: attach again with `visdom remote attach {argument}`"
         ))),
-        Ended::Closed(_) if status.is_ok_and(|s| s.is_some_and(|s| s != "Active")) => Ok(format!(
-            "Remote session {id} ended ({}).",
-            shown(status.ok().flatten().unwrap_or_default())
-        )),
         Ended::Closed(why) => {
+            if let Ok(Some(status)) = status.map(|s| s.filter(|s| *s != "Active")) {
+                return Ok(format!("Remote session {id} ended ({}).", shown(status)));
+            }
             let unknown = match status {
                 Err(lookup) => format!(" (its status could not be looked up: {lookup})"),
                 Ok(_) => String::new(),
@@ -499,7 +500,7 @@ pub fn attach_session(
     orchestrator: &Orchestrator,
     id: &str,
 ) -> Result<(), RemoteError> {
-    eprintln!("{}", connecting(id));
+    say(&connecting(id));
     let how = crate::terminal::attach(orchestrator.base(), orchestrator.token(), id)?;
     // The token the attach began with may have expired while it lasted:
     // the status is asked with the login read again.
@@ -514,7 +515,7 @@ pub fn attach_session(
         Ok(status) => Ok(status.as_deref()),
         Err(why) => Err(why.as_str()),
     };
-    eprintln!("{}", ended(id, &how, status)?);
+    say(&ended(id, &how, status)?);
     Ok(())
 }
 
