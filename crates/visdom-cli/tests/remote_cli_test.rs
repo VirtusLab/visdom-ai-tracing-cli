@@ -35,7 +35,7 @@ fn jwt(claims: serde_json::Value) -> String {
 
 /// The token of a login the Orchestrator takes.
 fn orchestrator_token() -> String {
-    jwt(serde_json::json!({"aud": ["control-plane", "orchestrator"]}))
+    jwt(serde_json::json!({"aud": ["control-plane", "orchestrator"], "sub": "dev"}))
 }
 
 /// `visdom remote <args>` logged in with `token`, the Orchestrator at
@@ -302,6 +302,35 @@ fn ps_shows_a_title_with_control_characters_escaped_on_its_own_row() {
     let text = stdout(&output);
     assert_eq!(text.lines().count(), 2, "{text}");
     assert!(!text.contains(['\x1b', '\r']), "{text:?}");
+}
+
+#[test]
+fn what_the_orchestrator_answers_cannot_steer_the_terminal() {
+    let sb = Sandbox::new();
+    // A refusal's detail, one that forges a line of its own.
+    let refused = r#"{"code":"c\u001b[2J","detail":"no\u001b[31m\r\nStopped remote session x."}"#;
+    let server = MockServer::start(&[(LIST, 403, refused)]);
+    let output = remote(&sb, &server, &["ps"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(!err.contains('\x1b') && !err.contains('\r'), "{err:?}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains(r"no\u{1b}[31m\r\nStopped"), "{err}");
+    // A session's status.
+    let route = format!("GET /api/v1/chat_sessions/{FIRST}");
+    let chat = r#"{"status":"Do\u001b[2Jne\nx","title":null,"interactive":true}"#;
+    let server = MockServer::start(&[(route.as_str(), 200, chat)]);
+    let output = remote(&sb, &server, &["stop", FIRST, "--yes"])
+        .output()
+        .unwrap();
+    let err = stderr(&output);
+    assert!(err.contains("is not active"), "{err}");
+    assert!(!err.contains('\x1b') && err.lines().count() == 1, "{err:?}");
+    // A message of several lines keeps them.
+    assert_eq!(
+        visdom_cli::remote::printable_lines("a\x1b[2J\nb\tc\u{9b}"),
+        "a\\u{1b}[2J\nb\\tc\\u{9b}"
+    );
 }
 
 #[test]

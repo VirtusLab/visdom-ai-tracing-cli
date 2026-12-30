@@ -114,6 +114,22 @@ pub fn shown(text: &str) -> String {
     }
 }
 
+/// `text`, which may be several lines, as printed on a terminal: every
+/// control character but the line breaks is escaped. For what is put
+/// together from parts that should each be [`shown`] already: one that is
+/// not still cannot steer the terminal.
+pub fn printable_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && c != '\n' {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// `visdom remote ps`: one row per session, the title last as it may hold
 /// spaces.
 pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
@@ -253,7 +269,7 @@ pub async fn stop_target(
             )),
             Some(s) if s.status != "Active" => Err(format!(
                 "remote session {wanted} is not active ({}): there is nothing to stop",
-                s.status
+                shown(&s.status)
             )),
             Some(s) => Ok((wanted.to_string(), s.title)),
         };
@@ -389,14 +405,10 @@ pub fn stop(
         return Err(RemoteError::Usage(STOP_NEEDS_ID.to_string()));
     }
     let consent = consent(yes, terminal, STOP_NEEDS_TERMINAL)?;
-    let mut orchestrator = orchestrator::connect(env, runtime)?;
+    let orchestrator = orchestrator::connect(env, runtime)?;
     let (id, title) = runtime.block_on(stop_target(&orchestrator, wanted))?;
-    if consent == Consent::Ask {
-        if !ask(&id, title.as_deref()) {
-            return Ok(Stopped::Declined);
-        }
-        // The answer may have come after the token expired.
-        orchestrator = runtime.block_on(orchestrator.logged_in_again())?;
+    if consent == Consent::Ask && !ask(&id, title.as_deref()) {
+        return Ok(Stopped::Declined);
     }
     runtime.block_on(orchestrator.complete_chat(&id))?;
     Ok(Stopped::Completed(id))

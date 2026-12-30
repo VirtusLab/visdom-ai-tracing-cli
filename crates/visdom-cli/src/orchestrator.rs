@@ -18,6 +18,7 @@ use crate::config::{RepoConfig, UserConfig};
 use crate::desktop::percent_encode;
 use crate::doctor::Environment;
 use crate::gateway::{parse, pick_named, NamedProject};
+use crate::remote::shown;
 
 /// The audience the Orchestrator requires in a token (its
 /// `VP_OIDC_AUDIENCE`, `orchestrator` in its Helm chart). It checks `aud`
@@ -211,14 +212,14 @@ impl Problem {
     }
 
     /// `answered {status} ({code}): {detail}`, the code and the detail when
-    /// the body has them.
+    /// the body has them, as [`shown`].
     pub(crate) fn answered(&self, status: u16) -> String {
         let mut message = format!("answered {status}");
         if let Some(code) = &self.code {
-            message.push_str(&format!(" ({code})"));
+            message.push_str(&format!(" ({})", shown(code)));
         }
         if let Some(detail) = &self.detail {
-            message.push_str(&format!(": {detail}"));
+            message.push_str(&format!(": {}", shown(detail)));
         }
         message
     }
