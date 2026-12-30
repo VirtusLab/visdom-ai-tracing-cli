@@ -989,9 +989,10 @@ pub fn relay(
                 }
             }
         }
-        if unsent && held_since.is_some() {
-            // A held sequence is not let go while nothing can be sent: its
-            // wait starts again once what was sent has gone.
+        if (unsent || !typed_ahead.is_empty()) && held_since.is_some() {
+            // A held sequence is not let go while what was typed before it
+            // has not gone, however long a pass takes: its wait starts again
+            // once that has.
             held_since = Some(Instant::now());
         }
         // The rest of an escape sequence did not come: it is what was typed.
@@ -3553,10 +3554,8 @@ mod tests {
             let mut ws = tungstenite::accept_with_config(stream, Some(config)).unwrap();
             // Takes nothing until told.
             let _ = held.recv_timeout(Duration::from_secs(20));
-            // The small window has the kernel send the rest in fits and
-            // starts, seconds apart at times.
             ws.get_mut()
-                .set_read_timeout(Some(Duration::from_secs(20)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut typed = Vec::new();
             while let Ok(m) = ws.read() {
