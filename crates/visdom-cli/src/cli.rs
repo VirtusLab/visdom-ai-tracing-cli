@@ -96,6 +96,15 @@ pub enum RemoteCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Attach this terminal to a remote session's Claude Code. Ctrl-\
+    /// detaches and leaves the session running; another terminal that
+    /// attaches takes over. Needs a terminal.
+    Attach {
+        /// The session: a unique prefix of an active session's id (as
+        /// `visdom remote ps` shows it), or its full id. Without it, the only
+        /// active session.
+        id: Option<String>,
+    },
 }
 
 impl RemoteCommand {
@@ -104,6 +113,7 @@ impl RemoteCommand {
         match self {
             RemoteCommand::Ps { .. } => "remote ps",
             RemoteCommand::Stop { .. } => "remote stop",
+            RemoteCommand::Attach { .. } => "remote attach",
         }
     }
 }
@@ -197,7 +207,7 @@ pub enum VisdomCommand {
         json: bool,
     },
     /// Remote sessions, which run in a pod of Visdom Orchestrator: list
-    /// them, stop one. macOS and Linux only.
+    /// them, stop one, attach to one. macOS and Linux only.
     Remote {
         #[command(subcommand)]
         command: RemoteCommand,

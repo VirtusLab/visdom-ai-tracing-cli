@@ -835,6 +835,24 @@ mod tests {
     use super::*;
     use crate::test_http::MockServer;
 
+    #[test]
+    fn a_problems_code_and_detail_are_escaped_and_plain_text_kept() {
+        let problem = Problem {
+            code: Some("runs.no_capacity".into()),
+            detail: Some("no room for another pod".into()),
+        };
+        assert_eq!(
+            problem.answered(503),
+            "answered 503 (runs.no_capacity): no room for another pod"
+        );
+        let problem = Problem {
+            code: Some("x\x1b[2J".into()),
+            detail: Some("no\r\nfake line".into()),
+        };
+        let said = problem.answered(503);
+        assert!(!said.chars().any(char::is_control), "{said:?}");
+    }
+
     fn orchestrator(server: &MockServer) -> Orchestrator {
         Orchestrator::new(&format!("{}/", server.url), "tok-1")
     }
