@@ -11,6 +11,17 @@ use crate::billing::Billing;
 use crate::mode::TracingMode;
 use crate::surface::Surface;
 
+/// Prints `line` on stderr as `eprintln!` does, but gives up on a terminal
+/// that takes no output: the last word of a command must not keep it from
+/// ending.
+pub fn say(line: &str) {
+    #[cfg(unix)]
+    if crate::terminal::say(2, &format!("{line}\n")) {
+        return;
+    }
+    eprintln!("{line}");
+}
+
 /// Whether there is somebody to ask.
 pub fn is_interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()

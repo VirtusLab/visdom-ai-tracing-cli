@@ -20,6 +20,8 @@ pub struct GatewayPlan {
     /// The LLM gateway the agent calls.
     pub llm_url: String,
     pub project: OpenProject,
+    /// What a config file names the project by (`gateway::saved_project`).
+    pub project_setting: String,
     /// Whether the gateway takes calls paid by a Claude subscription.
     pub subscription_traffic: SubscriptionTraffic,
 }
@@ -205,6 +207,7 @@ mod tests {
         GatewayPlan {
             console_url: "https://gw.example.com".to_string(),
             llm_url: "https://llm.example.com".to_string(),
+            project_setting: "alpha".to_string(),
             project: OpenProject {
                 id: "p-1".to_string(),
                 slug: "alpha".to_string(),

@@ -35,7 +35,7 @@ fn jwt(claims: serde_json::Value) -> String {
 
 /// The token of a login the Orchestrator takes.
 fn orchestrator_token() -> String {
-    jwt(serde_json::json!({"aud": ["control-plane", "orchestrator"]}))
+    jwt(serde_json::json!({"aud": ["control-plane", "orchestrator"], "sub": "dev"}))
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -49,10 +49,28 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
+/// A folder to make repositories in whose path the Orchestrator takes for a
+/// session: it refuses `/tmp`, where Linux keeps temporary directories, and
+/// more. The build's own temporary folder, unless the build itself is in
+/// such a place.
+fn parent() -> PathBuf {
+    let build = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let candidates = [Some(build), home, Some("/mnt".into()), Some("/".into())];
+    candidates
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .find(|dir| {
+            let repo = dir.join("push-123456");
+            visdom_cli::orchestrator::validate_workdir(&repo.to_string_lossy()).is_ok()
+                && tempfile::tempdir_in(dir).is_ok()
+        })
+        .expect("a folder whose path the Orchestrator takes")
+}
+
 /// A repository with one commit on `main`, a file changed since and an
-/// untracked file. It is made under the build's own temporary folder, not
-/// the system's: the Orchestrator refuses a session folder under `/tmp`,
-/// where Linux keeps temporary directories.
+/// untracked file, in a new folder in `parent`.
 fn checkout_under(parent: &Path) -> TempDir {
     let repo = tempfile::Builder::new()
         .prefix("push-")
@@ -68,7 +86,7 @@ fn checkout_under(parent: &Path) -> TempDir {
 }
 
 fn checkout() -> TempDir {
-    checkout_under(Path::new(env!("CARGO_TARGET_TMPDIR")))
+    checkout_under(&parent())
 }
 
 /// Claude Code's folder name for a working directory.
@@ -228,6 +246,7 @@ fn push_yes_uploads_the_bundle_and_creates_the_interactive_chat() {
         "agent coder v3",
         &root.to_string_lossy(),
         "branch main",
+        "the whole git history up to ",
         "1 file changed",
         "lib.rs",
         "notes.txt",
@@ -254,7 +273,8 @@ fn the_upload_and_the_chat_each_carry_the_login_as_it_is_then() {
     let repo = checkout();
     let root = repo.path().canonicalize().unwrap();
     transcript(&sb, &root, SESSION, "Fix the parser");
-    let token = |name: &str| jwt(serde_json::json!({"aud": ["orchestrator"], "jti": name}));
+    let token =
+        |name: &str| jwt(serde_json::json!({"aud": ["orchestrator"], "sub": "dev", "jti": name}));
     // The login renewed by another command while the project is looked up,
     // and once more during the upload.
     let saved = sb.config_root().join("visdom/credentials.json");
@@ -369,11 +389,31 @@ fn push_without_a_transcript_for_this_folder_sends_nothing() {
     assert_eq!(stdout(&output), "");
 }
 
+/// The names to choose from are the server's: an error of several lines
+/// keeps them, and nothing in it steers the terminal.
+#[test]
+fn an_error_naming_what_the_orchestrator_lists_is_escaped() {
+    let sb = Sandbox::new();
+    let repo = checkout();
+    let root = repo.path().canonicalize().unwrap();
+    transcript(&sb, &root, SESSION, "Fix the parser");
+    let server = MockServer::start(&[(
+        PROJECTS,
+        200,
+        r#"[{"id":"P1","slug":"al\u001b[2Jpha","name":"A"},{"id":"P2","slug":"beta","name":"B"}]"#,
+    )]);
+    let output = push(&sb, &server, &root, &["--yes"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(err.contains(r"al\u{1b}[2Jpha, beta"), "{err}");
+    assert!(!err.contains('\x1b'), "{err:?}");
+}
+
 #[test]
 fn push_from_a_folder_the_orchestrator_refuses_says_why_and_sends_nothing() {
     let sb = Sandbox::new();
     // Over the Orchestrator's 200 bytes for a session's folder.
-    let deep = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let deep = tempfile::tempdir_in(parent()).unwrap();
     let parent = deep
         .path()
         .join("a".repeat(70))
@@ -665,7 +705,8 @@ mod asked {
         let server = orchestrator(&created());
         // The token it began with expired while the question waited; the
         // login was renewed meanwhile.
-        let renewed = jwt(serde_json::json!({"aud": ["orchestrator"], "renewed": true}));
+        let renewed =
+            jwt(serde_json::json!({"aud": ["orchestrator"], "sub": "dev", "renewed": true}));
 
         let (status, shown) = answered_after(&sb, &server, &root, || {
             sb.log_in("https://cp.example.com", &renewed)
@@ -678,6 +719,23 @@ mod asked {
         assert_eq!(requests[0].authorization.as_deref(), Some(began.as_str()));
         assert_eq!(requests[2].authorization.as_deref(), Some(again.as_str()));
         assert_eq!(requests[3].authorization.as_deref(), Some(again.as_str()));
+    }
+
+    #[test]
+    fn a_login_to_another_account_made_before_the_answer_sends_nothing() {
+        let sb = Sandbox::new();
+        let repo = checkout();
+        let root = repo.path().canonicalize().unwrap();
+        transcript(&sb, &root, SESSION, "Fix the parser");
+        let server = orchestrator(&created());
+        let other = jwt(serde_json::json!({"aud": ["orchestrator"], "sub": "someone-else"}));
+
+        let (status, shown) = answered_after(&sb, &server, &root, || {
+            sb.log_in("https://cp.example.com", &other)
+        });
+        assert_eq!(status.code(), Some(1), "{shown}");
+        assert_eq!(server.routes(), [PROJECTS, AGENTS]);
+        assert!(shown.contains("another account"), "{shown}");
     }
 
     #[test]

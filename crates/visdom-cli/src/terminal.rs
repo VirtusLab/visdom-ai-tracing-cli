@@ -25,17 +25,20 @@
 //! detaches and leaves the session running.
 //!
 //! The upgrade request is made here rather than by tungstenite, so that a
-//! refusal's body is read whole, however it is split on the way.
+//! refusal's body is read whole, however it is split on the way. It goes
+//! through the proxy the environment names (`HTTPS_PROXY`, `NO_PROXY`, …), as
+//! the Orchestrator's other calls do: an `http://` one, over `CONNECT`.
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
-use std::sync::mpsc::{Receiver, SendError, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::error::{Error as WsError, ProtocolError, SubProtocolError};
 use tungstenite::protocol::Role;
@@ -101,6 +104,11 @@ const OUTPUT_BUDGET: usize = 64 * 1024;
 /// How often the relay looks again whether the terminal takes output, when
 /// it did not.
 const OUTPUT_RETRY: Duration = Duration::from_millis(10);
+/// How long nothing must be typed for a paste to count as over, once the
+/// session it was meant for is gone, and how long that may take, in
+/// milliseconds.
+const PASTE_QUIET_MS: libc::c_int = 50;
+const PASTE_WAIT_MS: i64 = 1000;
 /// How often a keyboard reader whose queue is full looks again.
 const QUEUE_RETRY: Duration = Duration::from_millis(10);
 
@@ -418,27 +426,67 @@ pub struct Connection {
 /// Opens the relay to session `id` of the Orchestrator at `base`. A refusal
 /// before the upgrade is an error in the developer's words ([`refusal`]).
 pub fn connect(base: &str, token: &str, id: &str) -> Result<Connection, String> {
-    connect_with_timeout(base, token, id, HANDSHAKE_TIMEOUT)
+    let proxies = Matcher::from_system();
+    open(base, token, id, HANDSHAKE_TIMEOUT, None, &proxies)
 }
 
-/// [`connect`], the upgrade given `timeout` to finish.
-fn connect_with_timeout(
-    base: &str,
-    token: &str,
-    id: &str,
-    timeout: Duration,
-) -> Result<Connection, String> {
-    open(base, token, id, timeout, None)
+/// A connection to the first address of `host` that answers.
+fn dial(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let mut last = None;
+    for address in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{host} has no address"),
+        )
+    }))
 }
 
-/// [`connect`], the upgrade given `timeout` to finish, and TLS checked
-/// against `tls` (the system's roots when `None`).
+/// `host` of a URL, an IPv6 address without its brackets.
+fn bare(host: &str) -> &str {
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
+/// Has the proxy behind `tcp` connect it to `to` (`host:port`): what is sent
+/// from then on reaches `to`, and only `to`.
+fn tunnel(tcp: &mut Tcp, to: &str, proxy: &Intercept) -> std::io::Result<()> {
+    let mut ask = format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n").into_bytes();
+    if let Some(login) = proxy.basic_auth() {
+        ask.extend_from_slice(b"Proxy-Authorization: ");
+        ask.extend_from_slice(login.as_bytes());
+        ask.extend_from_slice(b"\r\n");
+    }
+    ask.extend_from_slice(b"\r\n");
+    tcp.write_all(&ask)?;
+    let head = read_head(tcp)?;
+    if !(200..300).contains(&head.status) {
+        return Err(std::io::Error::other(format!(
+            "it answered {}",
+            head.status
+        )));
+    }
+    // Nothing was asked of the other side yet.
+    if !head.rest.is_empty() {
+        return Err(std::io::Error::other("it sent more than its answer"));
+    }
+    Ok(())
+}
+
+/// [`connect`], the upgrade given `timeout` to finish, TLS checked against
+/// `tls` (the system's roots when `None`), through the proxy `proxies` names
+/// for the address, if any.
 fn open(
     base: &str,
     token: &str,
     id: &str,
     timeout: Duration,
     tls: Option<Arc<rustls::ClientConfig>>,
+    proxies: &Matcher,
 ) -> Result<Connection, String> {
     let url = terminal_url(base, id)?;
     let mut request = url
@@ -464,37 +512,46 @@ fn open(
             ))
         }
     };
-    let host = uri
+    let named = uri
         .host()
-        .ok_or_else(|| format!("the Orchestrator's address {base} names no host"))?
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_owned();
+        .ok_or_else(|| format!("the Orchestrator's address {base} names no host"))?;
+    let host = bare(named).to_owned();
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-    let unreachable = |e: std::io::Error| format!("cannot reach the Orchestrator at {base} ({e})");
-    // Each address in turn, as long as none answers.
-    let mut tcp = None;
-    let mut last = None;
-    for address in (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(unreachable)?
-    {
-        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-            Ok(stream) => {
-                tcp = Some(stream);
-                break;
+    // Asked as for the Orchestrator's other calls, by its http(s) address.
+    let to = format!("{named}:{port}");
+    let proxy = format!("{}://{to}/", if secure { "https" } else { "http" })
+        .parse()
+        .ok()
+        .and_then(|address| proxies.intercept(&address));
+    // Its login is not part of the address.
+    let proxied = proxy.as_ref().map(|p| p.uri().to_string());
+    let unreachable = |e: std::io::Error| match &proxied {
+        Some(proxy) => format!(
+            "cannot reach the Orchestrator at {base} through the proxy {proxy} ({})",
+            if is_timeout(&e) {
+                format!("nothing within {} s", CONNECT_TIMEOUT.as_secs())
+            } else {
+                e.to_string()
             }
-            Err(e) => last = Some(e),
+        ),
+        None => format!("cannot reach the Orchestrator at {base} ({e})"),
+    };
+    let tcp = match &proxy {
+        Some(proxy) if proxy.uri().scheme_str() != Some("http") => {
+            return Err(format!(
+                "cannot reach the Orchestrator at {base}: attaching goes through an http:// \
+                 proxy only, and the one set for it (HTTPS_PROXY, HTTP_PROXY or ALL_PROXY) is \
+                 {}; set another, or list the Orchestrator in NO_PROXY",
+                proxy.uri()
+            ))
         }
+        Some(proxy) => dial(
+            bare(proxy.uri().host().unwrap_or_default()),
+            proxy.uri().port_u16().unwrap_or(80),
+        ),
+        None => dial(&host, port),
     }
-    let tcp = tcp.ok_or_else(|| {
-        unreachable(last.unwrap_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("{host} has no address"),
-            )
-        }))
-    })?;
+    .map_err(unreachable)?;
     let _ = tcp.set_nodelay(true);
     let deadline = Instant::now() + timeout;
     let timed_out = || {
@@ -518,12 +575,17 @@ fn open(
     };
     // Each read and write of the TLS handshake and the upgrade waits only
     // for what is left of the timeout.
-    let tcp = Tcp {
+    let mut tcp = Tcp {
         stream: tcp,
         sent: 0,
         received: 0,
         deadline: Some(deadline),
     };
+    if let Some(proxy) = &proxy {
+        tcp.deadline = Some(deadline.min(Instant::now() + CONNECT_TIMEOUT));
+        tunnel(&mut tcp, &to, proxy).map_err(unreachable)?;
+        tcp.deadline = Some(deadline);
+    }
     let mut transport = if secure {
         let config = match tls {
             Some(config) => config,
@@ -568,8 +630,7 @@ fn open(
     })
 }
 
-/// TLS checked against the system's root certificates, as tungstenite's
-/// `rustls-tls-native-roots` does.
+/// TLS checked against the system's root certificates.
 fn system_tls() -> Result<Arc<rustls::ClientConfig>, String> {
     let found = rustls_native_certs::load_native_certs();
     let mut roots = rustls::RootCertStore::empty();
@@ -625,9 +686,9 @@ impl Head {
     }
 }
 
-/// Reads the answer to the upgrade up to the end of its headers, by the
-/// transport's deadline.
-fn read_head(stream: &mut Transport) -> std::io::Result<Head> {
+/// Reads an answer (to the upgrade, or a proxy's) up to the end of its
+/// headers, by the stream's deadline.
+fn read_head(stream: &mut impl Read) -> std::io::Result<Head> {
     let invalid = |what: String| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
     let mut buf = Vec::new();
     loop {
@@ -646,11 +707,7 @@ fn read_head(stream: &mut Transport) -> std::io::Result<Head> {
                 });
             }
             Ok(httparse::Status::Partial) => {}
-            Err(e) => {
-                return Err(invalid(format!(
-                    "the answer to the upgrade is not HTTP: {e}"
-                )))
-            }
+            Err(e) => return Err(invalid(format!("the answer is not HTTP: {e}"))),
         }
         if buf.len() > MAX_HEAD {
             return Err(invalid(
@@ -666,21 +723,13 @@ fn read_head(stream: &mut Transport) -> std::io::Result<Head> {
     }
 }
 
-/// Reads what comes, by the transport's deadline, onto `buf`; false at the
-/// end of the stream.
-fn read_more(stream: &mut Transport, buf: &mut Vec<u8>) -> std::io::Result<bool> {
+/// Reads what comes, by the stream's deadline, onto `buf`; false at the end
+/// of the stream.
+fn read_more(stream: &mut impl Read, buf: &mut Vec<u8>) -> std::io::Result<bool> {
     let mut chunk = [0u8; 4096];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => return Ok(false),
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                return Ok(true);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
+    let n = stream.read(&mut chunk)?;
+    buf.extend_from_slice(&chunk[..n]);
+    Ok(n > 0)
 }
 
 /// A refusal's body: as much of it as comes by the transport's deadline, at
@@ -858,7 +907,9 @@ pub fn relay(
                         close(&mut socket);
                         return Ended::LocalOutput(e.to_string());
                     }
-                    taken += bytes.len();
+                    // An empty one counts too: a stream of them must not
+                    // keep the relay here.
+                    taken += bytes.len().max(1);
                 }
                 Ok(Message::Text(text)) => {
                     let how = match text.as_str().trim() {
@@ -1045,31 +1096,48 @@ fn finish_showing(out: &mut dyn Write, mut unshown: VecDeque<u8>, within: Durati
 
 /// The terminal that `fd` is, opened anew so that a write to it does not
 /// block: set on `fd` itself, that would hold for the shell's use of the
-/// terminal too. `None` when `fd` is no terminal or it cannot be opened.
-fn unblocking_terminal(fd: RawFd) -> Option<std::fs::File> {
+/// terminal too. Opened by its name, or, where that is not open to this user
+/// (under `sudo -u`, say), as the terminal this process is controlled by, if
+/// it is that one.
+fn unblocking_terminal(fd: RawFd) -> std::io::Result<std::fs::File> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
+    let open = |name: &std::ffi::OsStr| {
+        std::fs::File::options()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(name)
+    };
     let mut name = [0; 1024];
     // SAFETY: fills a buffer we own, at most its length, NUL included.
-    if unsafe { libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) } != 0 {
-        return None;
-    }
-    // SAFETY: ttyname_r ended the name with a NUL.
-    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
-    std::fs::File::options()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
-        .ok()
+    let by_name = match unsafe { libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) } {
+        0 => {
+            // SAFETY: ttyname_r ended the name with a NUL.
+            let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+            open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+        }
+        errno => Err(std::io::Error::from_raw_os_error(errno)),
+    };
+    by_name.or_else(|e| {
+        // SAFETY: both only ask for a session's id; -1, for a terminal that
+        // controls no session of ours, is no session's.
+        if unsafe { libc::tcgetsid(fd) == libc::getsid(0) } {
+            open("/dev/tty".as_ref())
+        } else {
+            Err(e)
+        }
+    })
 }
 
-/// Standard output, as the relay writes to it: without blocking when it is
-/// a terminal that can be opened for it.
-fn terminal_output() -> Box<dyn Write> {
-    match unblocking_terminal(1) {
-        Some(terminal) => Box::new(terminal),
-        None => Box::new(std::io::stdout()),
-    }
+/// Writes `text` to the terminal `fd` is, for at most [`CLOSE_TIMEOUT`]: one
+/// that stopped taking output must not keep `visdom` from ending. False,
+/// with nothing written, when `fd` is no terminal that can be written to so.
+pub fn say(fd: RawFd, text: &str) -> bool {
+    let Ok(mut terminal) = unblocking_terminal(fd) else {
+        return false;
+    };
+    finish_showing(&mut terminal, text.bytes().collect(), CLOSE_TIMEOUT);
+    true
 }
 
 /// Queues `message` to be sent: what the connection does not take now waits
@@ -1154,15 +1222,30 @@ fn is_timeout(e: &std::io::Error) -> bool {
 /// Attaches this terminal (standard input and output) to session `id` until
 /// it ends. Opens the relay first, so a refusal is printed on a terminal as
 /// it was; then raw mode, which is undone however this returns.
+///
+/// A terminal that cannot be written to without waiting is refused before
+/// anything is sent: once it took no more output, neither Ctrl-\ nor the
+/// relay's timeouts would work.
 pub fn attach(base: &str, token: &str, id: &str) -> Result<Ended, String> {
+    let output = unblocking_terminal(1).map_err(|e| {
+        format!(
+            "cannot attach here: this terminal could not be opened for writing ({e}), which \
+             attaching needs so that Ctrl-\\ works even when the terminal takes no more output"
+        )
+    })?;
     let connection = connect(base, token, id)?;
-    let _raw =
-        RawMode::enter(0).map_err(|e| format!("could not put the terminal in raw mode ({e})"))?;
+    let mut raw = RawMode::enter(0, &output)
+        .map_err(|e| format!("could not put the terminal in raw mode ({e})"))?;
     // Said only now: before raw mode the key would end `visdom`.
-    eprint!("{DETACH_HINT}\r\n");
-    run_attached(connection, 0, &mut terminal_output(), &mut || {
-        terminal_size(0)
-    })
+    let hint = format!("{DETACH_HINT}\r\n");
+    if !say(2, &hint) {
+        eprint!("{hint}");
+    }
+    let ended = run_attached(connection, 0, &mut &output, &mut || terminal_size(0));
+    // What is typed after Ctrl-\ is for the shell. However else it ended,
+    // what was still being typed was for the session.
+    raw.keep_typed = matches!(ended, Ok(Ended::Detached));
+    ended
 }
 
 /// The relay with the keys read from `fd`, on a thread that is stopped and
@@ -1216,7 +1299,8 @@ pub fn key_queue(capacity: usize) -> std::io::Result<(KeySender, Keys)> {
 impl KeySender {
     /// Queues `chunk`, waiting while the queue is full; an error once the
     /// relay is gone.
-    pub fn send(&self, chunk: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
+    #[cfg(test)]
+    fn send(&self, chunk: Vec<u8>) -> Result<(), std::sync::mpsc::SendError<Vec<u8>>> {
         self.queue.send(chunk)?;
         self.ring();
         Ok(())
@@ -1410,17 +1494,6 @@ fn may_continue(rest: &[u8]) -> bool {
         }
 }
 
-/// Splits terminal input at the detach key, in any of its encodings: the
-/// bytes before it, and whether it was there.
-pub fn split_at_detach(input: &[u8]) -> (&[u8], bool) {
-    for (i, byte) in input.iter().enumerate() {
-        if *byte == DETACH_KEY || (*byte == 0x1b && detach_sequence(&input[i..]).is_some()) {
-            return (&input[..i], true);
-        }
-    }
-    (input, false)
-}
-
 /// Finds the detach key in what is typed, read by read. A read that ends in
 /// what may be the start of a detach sequence (a terminal can split one
 /// between two reads) holds that start back until the next read tells; the
@@ -1487,19 +1560,58 @@ const SIGNALS: [libc::c_int; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, li
 /// handler. Null while no raw mode is on.
 static SAVED: AtomicPtr<libc::termios> = AtomicPtr::new(std::ptr::null_mut());
 static SAVED_FD: AtomicI32 = AtomicI32::new(-1);
+/// Where the signal handler writes [`TERMINAL_RESET`]: a descriptor of the
+/// terminal that does not block. -1 while no raw mode is on.
+static RESET_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Throws away what was typed at the terminal `fd` and not read: a paste cut
+/// off by the session's end would otherwise be the shell's to run, line by
+/// line. The rest of one still arrives (the terminal holds a few KiB of it
+/// at a time), so it waits for a pause, [`PASTE_WAIT_MS`] at most.
+///
+/// Called by the signal handler: only async-signal-safe functions.
+fn discard_typed(fd: RawFd) {
+    // SAFETY: a zeroed timespec, filled by the call.
+    let now = || unsafe {
+        let mut t: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t);
+        t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000
+    };
+    let end = now() + PASTE_WAIT_MS;
+    let mut typed = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: drops the terminal's unread input, then polls one
+        // descriptor.
+        let more = unsafe {
+            libc::tcflush(fd, libc::TCIFLUSH);
+            libc::poll(&mut typed, 1, PASTE_QUIET_MS) > 0 && typed.revents == libc::POLLIN
+        };
+        if !more || now() >= end {
+            return;
+        }
+    }
+}
 
 /// Puts the terminal back, then lets the signal do what it would have done.
 extern "C" fn restore_and_reraise(signal: libc::c_int) {
     let fd = SAVED_FD.load(Ordering::SeqCst);
     let saved = SAVED.load(Ordering::SeqCst);
-    // SAFETY: write, tcsetattr, signal and raise are async-signal-safe;
+    let reset = RESET_FD.load(Ordering::SeqCst);
+    // SAFETY: tcsetattr, write, signal and raise are async-signal-safe;
     // `saved` points at settings that are never freed.
     unsafe {
-        if fd >= 0 {
-            libc::write(1, TERMINAL_RESET.as_ptr().cast(), TERMINAL_RESET.len());
-        }
+        // The settings first: they never wait for the terminal. Its reset is
+        // written as far as it takes it.
         if fd >= 0 && !saved.is_null() {
+            discard_typed(fd);
             libc::tcsetattr(fd, libc::TCSANOW, saved);
+        }
+        if reset >= 0 {
+            libc::write(reset, TERMINAL_RESET.as_ptr().cast(), TERMINAL_RESET.len());
         }
         libc::signal(signal, libc::SIG_DFL);
         libc::raise(signal);
@@ -1509,16 +1621,21 @@ extern "C" fn restore_and_reraise(signal: libc::c_int) {
 /// Raw mode on a terminal. Dropping it puts the terminal back: its
 /// settings, and what the remote program switched on in it. A signal that
 /// ends the process while it is on puts the terminal back first.
-pub struct RawMode {
+pub struct RawMode<'a> {
     fd: RawFd,
+    /// The same terminal, for writing without blocking.
+    output: &'a std::fs::File,
+    /// Whether what was typed and not read is left for the shell, rather
+    /// than thrown away.
+    keep_typed: bool,
     saved: libc::termios,
     handlers: Vec<(libc::c_int, libc::sigaction)>,
 }
 
-impl RawMode {
-    /// Raw mode on `fd`; an error, and nothing changed, when it cannot be
+impl RawMode<'_> {
+    /// Raw mode on `fd`, put back through `output` ([`unblocking_terminal`]); an error, and nothing changed, when it cannot be
     /// had: Ctrl-\ would not detach, and Ctrl-C would end `visdom`.
-    pub fn enter(fd: RawFd) -> std::io::Result<RawMode> {
+    pub fn enter(fd: RawFd, output: &std::fs::File) -> std::io::Result<RawMode<'_>> {
         // SAFETY: tcgetattr fills the struct we pass.
         let saved = unsafe {
             let mut t: libc::termios = std::mem::zeroed();
@@ -1530,8 +1647,11 @@ impl RawMode {
         // Never freed: a signal handler may read it at any time.
         SAVED.store(Box::into_raw(Box::new(saved)), Ordering::SeqCst);
         SAVED_FD.store(fd, Ordering::SeqCst);
+        RESET_FD.store(output.as_raw_fd(), Ordering::SeqCst);
         let mut entered = RawMode {
             fd,
+            output,
+            keep_typed: false,
             saved,
             handlers: Vec::new(),
         };
@@ -1562,13 +1682,16 @@ impl RawMode {
     }
 }
 
-impl Drop for RawMode {
+impl Drop for RawMode<'_> {
     fn drop(&mut self) {
         finish_showing(
-            &mut terminal_output(),
+            &mut self.output,
             TERMINAL_RESET.iter().copied().collect(),
             CLOSE_TIMEOUT,
         );
+        if !self.keep_typed {
+            discard_typed(self.fd);
+        }
         // SAFETY: restores settings read from the same descriptor, and the
         // handlers that were there before.
         unsafe {
@@ -1578,6 +1701,7 @@ impl Drop for RawMode {
             }
         }
         SAVED_FD.store(-1, Ordering::SeqCst);
+        RESET_FD.store(-1, Ordering::SeqCst);
         // The settings stay allocated: a handler that is running may still
         // read them. A few bytes once per attach.
         SAVED.store(std::ptr::null_mut(), Ordering::SeqCst);
@@ -1619,6 +1743,11 @@ mod tests {
         );
     }
 
+    /// No proxy, whatever the environment says.
+    fn direct() -> Matcher {
+        Matcher::builder().build()
+    }
+
     /// A server that takes one connection and reports what came on it
     /// within a moment; its address with `scheme`.
     fn listening(scheme: &str) -> (String, Receiver<Vec<u8>>) {
@@ -1643,7 +1772,14 @@ mod tests {
     fn an_https_address_in_any_case_is_spoken_to_over_tls() {
         for scheme in ["HTTPS", "Https"] {
             let (base, got) = listening(scheme);
-            let opened = open(&base, "tok", ID, HANDSHAKE_TIMEOUT, Some(test_tls()));
+            let opened = open(
+                &base,
+                "tok",
+                ID,
+                HANDSHAKE_TIMEOUT,
+                Some(test_tls()),
+                &direct(),
+            );
             assert!(opened.is_err(), "{base}");
             let seen = got.recv_timeout(Duration::from_secs(10)).unwrap();
             // A TLS handshake record, and no token in the clear.
@@ -1698,10 +1834,10 @@ mod tests {
 
     #[test]
     fn the_detach_key_splits_the_input() {
-        assert_eq!(split_at_detach(b"abc"), (&b"abc"[..], false));
-        assert_eq!(split_at_detach(b"ab\x1ccd"), (&b"ab"[..], true));
-        assert_eq!(split_at_detach(b"\x1c"), (&b""[..], true));
-        assert_eq!(split_at_detach(b""), (&b""[..], false));
+        assert_eq!(scanned(&[b"abc"]), (b"abc".to_vec(), false));
+        assert_eq!(scanned(&[b"ab\x1ccd"]), (b"ab".to_vec(), true));
+        assert_eq!(scanned(&[b"\x1c"]), (vec![], true));
+        assert_eq!(scanned(&[b""]), (vec![], false));
     }
 
     #[test]
@@ -1719,8 +1855,8 @@ mod tests {
             input.extend_from_slice(seq);
             input.extend_from_slice(b"cd");
             assert_eq!(
-                split_at_detach(&input),
-                (&b"ab"[..], true),
+                scanned(&[&input]),
+                (b"ab".to_vec(), true),
                 "{:?}",
                 String::from_utf8_lossy(seq)
             );
@@ -1737,8 +1873,8 @@ mod tests {
             b"\x1b[92;5", // cut short
         ] {
             assert_eq!(
-                split_at_detach(seq),
-                (seq, false),
+                scanned(&[seq]),
+                (seq.to_vec(), false),
                 "{:?}",
                 String::from_utf8_lossy(seq)
             );
@@ -2430,7 +2566,7 @@ mod tests {
             Duration::from_secs(10),
         );
         let started = Instant::now();
-        let err = match connect_with_timeout(&base, "tok", ID, Duration::from_secs(1)) {
+        let err = match open(&base, "tok", ID, Duration::from_secs(1), None, &direct()) {
             Err(e) => e,
             Ok(_) => panic!("the handshake should fail"),
         };
@@ -2611,7 +2747,7 @@ mod tests {
     #[test]
     fn an_answer_that_is_not_http_is_refused() {
         let e = upgrade_error(|_| b"SSH-2.0-OpenSSH_9.6\r\n\r\n".to_vec());
-        assert!(e.contains("the answer to the upgrade is not HTTP"), "{e}");
+        assert!(e.contains("the answer is not HTTP"), "{e}");
     }
 
     #[test]
@@ -2754,7 +2890,15 @@ mod tests {
             }
             let _ = tx.send(got);
         });
-        let connection = open(&base, "tok", ID, HANDSHAKE_TIMEOUT, Some(test_tls())).unwrap();
+        let connection = open(
+            &base,
+            "tok",
+            ID,
+            HANDSHAKE_TIMEOUT,
+            Some(test_tls()),
+            &direct(),
+        )
+        .unwrap();
         let (keys, input) = keys();
         let sink = Sink::default();
         let shown = sink.clone();
@@ -2799,7 +2943,14 @@ mod tests {
             let _ = stream.flush();
             std::thread::sleep(Duration::from_millis(500));
         });
-        match open(&base, "tok", ID, HANDSHAKE_TIMEOUT, Some(test_tls())) {
+        match open(
+            &base,
+            "tok",
+            ID,
+            HANDSHAKE_TIMEOUT,
+            Some(test_tls()),
+            &direct(),
+        ) {
             Err(e) => assert_eq!(
                 e,
                 format!(
@@ -2819,7 +2970,15 @@ mod tests {
             let _ = ws.read();
             drop(ws);
         });
-        let connection = open(&base, "tok", ID, HANDSHAKE_TIMEOUT, Some(test_tls())).unwrap();
+        let connection = open(
+            &base,
+            "tok",
+            ID,
+            HANDSHAKE_TIMEOUT,
+            Some(test_tls()),
+            &direct(),
+        )
+        .unwrap();
         let (_keys, input) = keys();
         let (done, ended) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -2855,7 +3014,17 @@ mod tests {
         let (tx, refused) = std::sync::mpsc::channel();
         let started = Instant::now();
         std::thread::spawn(move || {
-            let _ = tx.send(open(&base, "tok", ID, HANDSHAKE_TIMEOUT, Some(test_tls())).err());
+            let _ = tx.send(
+                open(
+                    &base,
+                    "tok",
+                    ID,
+                    HANDSHAKE_TIMEOUT,
+                    Some(test_tls()),
+                    &direct(),
+                )
+                .err(),
+            );
         });
         let err = refused
             .recv_timeout(Duration::from_secs(10))
@@ -2884,7 +3053,14 @@ mod tests {
             let _ = s.read(&mut b);
             std::thread::sleep(Duration::from_secs(5));
         });
-        let err = match connect_with_timeout(&base, "tok", ID, Duration::from_millis(300)) {
+        let err = match open(
+            &base,
+            "tok",
+            ID,
+            Duration::from_millis(300),
+            None,
+            &direct(),
+        ) {
             Err(e) => e,
             Ok(_) => panic!("the upgrade was never answered"),
         };
@@ -2896,13 +3072,162 @@ mod tests {
         );
     }
 
+    /// An HTTP proxy for one connection: it connects what `CONNECT` names to
+    /// `target`, whatever the name, or answers `refusal`. Its address, and
+    /// the request it got.
+    fn proxy(target: Option<String>, refusal: &'static str) -> (String, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (tx, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let (mut head, mut b) = (Vec::new(), [0u8; 1]);
+            while !head.ends_with(b"\r\n\r\n") && client.read(&mut b).unwrap_or(0) == 1 {
+                head.push(b[0]);
+            }
+            tx.send(String::from_utf8(head).unwrap()).unwrap();
+            let Some(target) = target else {
+                let _ = client.write_all(refusal.as_bytes());
+                return;
+            };
+            let mut server = TcpStream::connect(target).unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .unwrap();
+            let (mut from, mut to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from, &mut to);
+                let _ = to.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut server, &mut client);
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        });
+        (address, asked)
+    }
+
+    fn through(base: &str, proxies: &Matcher) -> Result<Connection, String> {
+        let timeout = Duration::from_secs(10);
+        open(base, "tok", ID, timeout, Some(test_tls()), proxies)
+    }
+
+    #[test]
+    fn the_relay_goes_through_the_proxy_set_for_the_orchestrator() {
+        // A name only the proxy can resolve.
+        let rig = rig(|mut ws| {
+            let _ = ws.read();
+            ws.send(Message::Binary(b"through".to_vec().into()))
+                .unwrap();
+            finish(&mut ws);
+            vec![]
+        });
+        let target = rig.base.strip_prefix("http://").unwrap().to_owned();
+        let (address, asked) = proxy(Some(target), "");
+        let proxies = Matcher::builder()
+            .http(format!("http://dev:s3cret@{address}"))
+            .build();
+        let connection = through("http://orch.invalid", &proxies).unwrap();
+        let sink = Sink::default();
+        let (_keys, input) = keys();
+        relay(connection, input, &mut sink.clone(), &mut || None);
+        assert_eq!(*sink.0.lock().unwrap(), b"through");
+        let asked = asked.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            asked,
+            "CONNECT orch.invalid:80 HTTP/1.1\r\nHost: orch.invalid:80\r\n\
+             Proxy-Authorization: Basic ZGV2OnMzY3JldA==\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn over_tls_the_proxy_sees_neither_the_token_nor_the_session() {
+        let base = tls_server(|mut stream| {
+            let mut b = [0u8; 4096];
+            let _ = stream.read(&mut b);
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+        });
+        let target = base.strip_prefix("https://").unwrap().to_owned();
+        let (address, asked) = proxy(Some(target.clone()), "");
+        let proxies = Matcher::builder().https(address).build();
+        let err = through(&base, &proxies).err().unwrap();
+        assert!(err.contains("has no remote session"), "{err}");
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(10)).unwrap(),
+            format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n")
+        );
+    }
+
+    #[test]
+    fn an_address_in_no_proxy_is_connected_to_directly() {
+        let rig = rig(|mut ws| {
+            finish(&mut ws);
+            vec![]
+        });
+        let proxies = Matcher::builder()
+            .all("http://127.0.0.1:1")
+            .no("127.0.0.1")
+            .build();
+        assert!(through(&rig.base, &proxies).is_ok());
+    }
+
+    #[test]
+    fn a_proxy_that_cannot_be_used_is_named_without_its_login() {
+        let (address, _asked) = proxy(
+            None,
+            "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+        );
+        for (proxy, says) in [
+            (format!("http://dev:s3cret@{address}"), "it answered 407"),
+            ("http://dev:s3cret@127.0.0.1:1".into(), "127.0.0.1:1"),
+            ("socks5://dev:s3cret@127.0.0.1:1".into(), "NO_PROXY"),
+            ("https://dev:s3cret@127.0.0.1:1".into(), "NO_PROXY"),
+        ] {
+            let proxies = Matcher::builder().all(proxy.clone()).build();
+            let err = through("https://orch.invalid", &proxies).err().unwrap();
+            assert!(
+                err.starts_with("cannot reach the Orchestrator at https://orch.invalid")
+                    && err.contains("proxy")
+                    && err.contains(says),
+                "{proxy}: {err}"
+            );
+            assert!(!err.contains("s3cret"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_stream_of_empty_frames_does_not_hold_up_the_detach_key() {
+        let rig = rig(|mut ws| {
+            let frames = [0x82, 0x00].repeat(32 * 1024);
+            while ws.get_mut().write_all(&frames).is_ok() {}
+            vec![]
+        });
+        let (keys, input) = keys();
+        let ended = client(&rig.base, input, Sink::default());
+        std::thread::sleep(Duration::from_millis(300));
+        keys.send(vec![DETACH_KEY]).unwrap();
+        assert_eq!(
+            ended.recv_timeout(CLOSE_TIMEOUT + Duration::from_secs(3)),
+            Ok(Ended::Detached)
+        );
+        rig.server.join().unwrap();
+    }
+
     /// `open` over TLS with a `timeout` of 1 s, on another thread: its
     /// error, and how long it took. It must not take much over the 1 s.
     fn opened_within_a_second(base: String) -> (String, Duration) {
         let (tx, done) = std::sync::mpsc::channel();
         let started = Instant::now();
         std::thread::spawn(move || {
-            let opened = open(&base, "tok", ID, Duration::from_secs(1), Some(test_tls()));
+            let opened = open(
+                &base,
+                "tok",
+                ID,
+                Duration::from_secs(1),
+                Some(test_tls()),
+                &direct(),
+            );
             let _ = tx.send(opened.err());
         });
         let err = done
@@ -2982,6 +3307,8 @@ mod tests {
                 return (sent, true);
             }
         }
+        // Nothing follows: what was held back is sent as it is.
+        sent.extend(scanner.take_held());
         (sent, false)
     }
 
@@ -3016,8 +3343,8 @@ mod tests {
             b"\x1b[92;197u",       // ctrl with caps lock and num lock
         ] {
             assert_eq!(
-                split_at_detach(seq),
-                (&b""[..], true),
+                scanned(&[seq]),
+                (vec![], true),
                 "{:?}",
                 String::from_utf8_lossy(seq)
             );
@@ -3030,8 +3357,8 @@ mod tests {
             b"\x1b[92;5;28;1u",  // a field too many
         ] {
             assert_eq!(
-                split_at_detach(seq),
-                (seq, false),
+                scanned(&[seq]),
+                (seq.to_vec(), false),
                 "{:?}",
                 String::from_utf8_lossy(seq)
             );
@@ -3226,8 +3553,10 @@ mod tests {
             let mut ws = tungstenite::accept_with_config(stream, Some(config)).unwrap();
             // Takes nothing until told.
             let _ = held.recv_timeout(Duration::from_secs(20));
+            // The small window has the kernel send the rest in fits and
+            // starts, seconds apart at times.
             ws.get_mut()
-                .set_read_timeout(Some(Duration::from_secs(5)))
+                .set_read_timeout(Some(Duration::from_secs(20)))
                 .unwrap();
             let mut typed = Vec::new();
             while let Ok(m) = ws.read() {
@@ -3565,7 +3894,9 @@ mod tests {
         // Nobody reads the emulator's side of the pseudo-terminal, and the
         // server sends more than it and the connection hold.
         let (_master, slave) = pty();
-        let _raw = RawMode::enter(slave.as_raw_fd()).unwrap();
+        let mut out = unblocking_terminal(slave.as_raw_fd()).unwrap();
+        let raw_out = out.try_clone().unwrap();
+        let _raw = RawMode::enter(slave.as_raw_fd(), &raw_out).unwrap();
         let rig = rig(|mut ws| {
             ws.get_mut()
                 .set_write_timeout(Some(Duration::from_millis(500)))
@@ -3581,7 +3912,6 @@ mod tests {
         let (keys, input) = keys();
         let (tx, ended) = std::sync::mpsc::channel();
         let base = rig.base.clone();
-        let mut out = unblocking_terminal(slave.as_raw_fd()).unwrap();
         std::thread::spawn(move || {
             let connection = connect(&base, "tok", ID).unwrap();
             let _ = tx.send(relay(connection, input, &mut out, &mut || None));
@@ -3708,7 +4038,8 @@ mod tests {
         let before = settings(fd);
         assert_ne!(before.c_lflag & libc::ICANON, 0);
         {
-            let _raw = RawMode::enter(fd).unwrap();
+            let out = unblocking_terminal(fd).unwrap();
+            let _raw = RawMode::enter(fd, &out).unwrap();
             let raw = settings(fd);
             assert_eq!(raw.c_lflag & (libc::ICANON | libc::ECHO | libc::ISIG), 0);
         }
@@ -3724,7 +4055,9 @@ mod tests {
     fn raw_mode_that_cannot_be_had_is_an_error() {
         let (read, _write) = std::io::pipe().unwrap();
         use std::os::fd::AsRawFd;
-        assert!(RawMode::enter(read.as_raw_fd()).is_err());
+        let out = tempfile::tempfile().unwrap();
+        assert!(RawMode::enter(read.as_raw_fd(), &out).is_err());
+        assert!(!say(read.as_raw_fd(), "x"));
     }
 
     #[test]

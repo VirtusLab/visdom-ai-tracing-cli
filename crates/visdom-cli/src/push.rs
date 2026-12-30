@@ -100,6 +100,8 @@ impl Workdir {
 pub struct Prepared {
     /// The folder the command was run in, which the transcript belongs to.
     pub cwd: PathBuf,
+    /// Where the user's own config is, for [`Prepared::read`].
+    pub config_root: PathBuf,
     pub repo: checkout::Repo,
     /// The session's folder in the pod.
     pub workdir: Workdir,
@@ -112,17 +114,29 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    /// Reads the checkout and the transcript as they are now.
-    pub fn read(&self) -> Result<Local, RemoteError> {
+    /// Reads the checkout and the transcript as they are now. An error when
+    /// the project setting (`flag` is `--project`) is no longer the one the
+    /// project was chosen by: another branch may name another project.
+    pub fn read(&self, flag: Option<&str>) -> Result<Local, RemoteError> {
+        let checkout = self.repo.capture()?;
+        // After the checkout: a change from here on shows once it is packed.
+        if orchestrator::project_setting(&self.cwd, &self.config_root, flag)? != self.project {
+            return Err(RemoteError::Failed(
+                "the Orchestrator project set for this folder changed meanwhile, and nothing \
+                 was sent; run the command again"
+                    .into(),
+            ));
+        }
         Ok(Local {
             cwd: self.cwd.clone(),
-            checkout: self.repo.capture()?,
+            checkout,
             workdir: self.workdir.clone(),
             transcript: self
                 .transcript
                 .as_ref()
                 .map(Transcript::read_again)
                 .transpose()?,
+            side: (0, 0),
             project: self.project.clone(),
         })
     }
@@ -138,8 +152,12 @@ pub struct Local {
     /// The session's folder in the pod.
     pub workdir: Workdir,
     /// The Claude Code session handed over by `visdom push`; `None` for
-    /// `visdom remote start`, whose session starts a new conversation.
+    /// `visdom remote start`, whose session starts a new conversation. Its
+    /// title and size are those of what was packed, once it is.
     pub transcript: Option<Transcript>,
+    /// How many files of the transcript's side folder were packed, and their
+    /// size.
+    pub side: (u64, u64),
     /// The project chosen by flag or config, if any.
     pub project: Option<String>,
 }
@@ -192,9 +210,11 @@ pub fn prepare(
     let workdir = repo.root.to_string_lossy().into_owned();
     orchestrator::validate_workdir(&workdir).map_err(|why| refused_folder(&workdir, &why))?;
     let transcript = transcript::find(claude_dir, &env.cwd, options.session.as_deref())?;
-    let project = orchestrator::project_setting(env, options.project.as_deref())?;
+    let project =
+        orchestrator::project_setting(&env.cwd, &env.config_root, options.project.as_deref())?;
     Ok(Prepared {
         cwd: env.cwd.clone(),
+        config_root: env.config_root.clone(),
         repo,
         workdir: Workdir::Path(workdir),
         transcript: Some(transcript),
@@ -231,29 +251,6 @@ fn named(title: Option<&str>) -> Option<&str> {
     title.map(str::trim).filter(|t| !t.is_empty())
 }
 
-/// The files under `dir`, however deep, and their size: what of the
-/// transcript's side folder goes into the bundle.
-fn files_in(dir: &Path) -> (u64, u64) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (0, 0);
-    };
-    let (mut files, mut bytes) = (0, 0);
-    for entry in entries.flatten() {
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if meta.is_dir() {
-            let (f, b) = files_in(&entry.path());
-            files += f;
-            bytes += b;
-        } else {
-            files += 1;
-            bytes += meta.len();
-        }
-    }
-    (files, bytes)
-}
-
 /// `lines` indented under a summary heading, the first [`LISTED`] of them,
 /// then how many more there are.
 fn listing(lines: impl ExactSizeIterator<Item = String>) -> String {
@@ -268,9 +265,10 @@ fn listing(lines: impl ExactSizeIterator<Item = String>) -> String {
     out
 }
 
-/// What is about to be sent, shown before anything is: where to, every file
-/// that goes (up to [`LISTED`] per list), the transcript (`visdom push`
-/// only), the session's folder `workdir` and the bundle's size. `bundle` is
+/// What is about to be sent, shown before anything is: where to, the
+/// commits (all there are up to HEAD, pushed before or not), every file that
+/// goes (up to [`LISTED`] per list), the transcript (`visdom push` only), the
+/// session's folder `workdir` and the bundle's size. `bundle` is
 /// `None` when the bundle is over the limit.
 pub fn summary(
     url: &str,
@@ -289,8 +287,8 @@ pub fn summary(
                 Some(title) => shown(title),
                 None => "(no title)".to_string(),
             };
-            let side = match t.side_dir.as_deref().map(files_in) {
-                Some((n @ 1.., bytes)) => {
+            let side = match local.side {
+                (n @ 1.., bytes) => {
                     format!(
                         ", plus {}, {} in its folder",
                         files(n as usize),
@@ -314,10 +312,14 @@ pub fn summary(
         Some(b) => format!("branch {}", shown(b)),
         None => format!("detached at {}", short(&c.head, 7)),
     };
-    let commits = match (&c.upstream, c.ahead) {
-        (Some(up), Some(n)) => format!("{n} not on {}", shown(up)),
-        _ => "no upstream".to_string(),
-    };
+    let commits = format!(
+        "the whole git history up to {}, files deleted since included ({})",
+        short(&c.head, 7),
+        match (&c.upstream, c.ahead) {
+            (Some(up), Some(n)) => format!("{n} not on {}", shown(up)),
+            _ => "no upstream".to_string(),
+        }
+    );
     let untracked: u64 = c.untracked.iter().map(|(_, size)| size).sum();
     let changed_list = listing(c.changed.iter().map(|p| shown(p)));
     let untracked_list = listing(
@@ -445,14 +447,9 @@ fn built_in(
 /// unless consent was given, `ask`s; then uploads the bundle and creates the
 /// chat from it. Nothing is uploaded when the folder is refused, the bundle
 /// cannot be built or the answer is no.
-///
-/// Packing, the answer and the upload may each take longer than the token
-/// has left: before the upload and before the chat is created,
-/// `orchestrator` becomes one with the login read again
-/// ([`Orchestrator::logged_in_again`]), which whatever follows uses.
 pub fn send(
     runtime: &tokio::runtime::Runtime,
-    orchestrator: &mut Orchestrator,
+    orchestrator: &Orchestrator,
     prepared: &Prepared,
     options: &PushOptions,
     consent: Consent,
@@ -471,20 +468,37 @@ pub fn send(
     let workdir = prepared.workdir.for_project(&project.slug)?;
     // Read only now, after the round-trips, and packed right away: the
     // shortest time for the work tree to change in while it is read.
-    let local = &prepared.read()?;
+    let mut local = prepared.read(options.project.as_deref())?;
     let session = local.transcript.as_ref().map(|transcript| Session {
         transcript,
         cwd: &local.cwd,
     });
     let url = orchestrator.base();
-    let bundle = match built(&local.checkout, session) {
-        Ok(bundle) => bundle,
+    let built = built(&local.checkout, session).and_then(|bundle| {
+        let packed = match &local.transcript {
+            None => None,
+            Some(_) => Some(
+                bundle::packed_transcript(&bundle)
+                    .map_err(|e| format!("cannot read the bundle back: {e}"))?,
+            ),
+        };
+        Ok((bundle, packed))
+    });
+    let bundle = match built {
+        Ok((bundle, packed)) => {
+            if let (Some(transcript), Some(packed)) = (&mut local.transcript, packed) {
+                transcript.title = packed.title;
+                transcript.size = packed.size;
+                local.side = (packed.side_files, packed.side_bytes);
+            }
+            bundle
+        }
         Err(e) => {
-            if let BuildError::OverLimit(_) | BuildError::RepoOverLimit(_) = e {
+            if let BuildError::OverLimit(_) | BuildError::RepoOverLimit = e {
                 let _ = writeln!(
                     show,
                     "{}",
-                    summary(url, &project.slug, &agent, local, &workdir, None)
+                    summary(url, &project.slug, &agent, &local, &workdir, None)
                 );
             }
             return Err(RemoteError::Failed(refusal(&e, &local.checkout)));
@@ -494,14 +508,12 @@ pub fn send(
     let _ = writeln!(
         show,
         "{}",
-        summary(url, &project.slug, &agent, local, &workdir, Some(size))
+        summary(url, &project.slug, &agent, &local, &workdir, Some(size))
     );
     if consent == Consent::Ask && !ask() {
         return Ok(Pushed::Declined);
     }
-    *orchestrator = runtime.block_on(orchestrator.logged_in_again())?;
     let attachment_id = runtime.block_on(orchestrator.upload(&project.id, bundle))?;
-    *orchestrator = runtime.block_on(orchestrator.logged_in_again())?;
     let handoff = Handoff {
         attachment_id,
         workdir,
@@ -509,7 +521,7 @@ pub fn send(
     let chat = runtime.block_on(orchestrator.create_chat(
         &project.id,
         &agent,
-        &title(options.title.as_deref(), local),
+        &title(options.title.as_deref(), &local),
         Some(&handoff),
     ))?;
     Ok(Pushed::Created(chat))
@@ -548,18 +560,16 @@ pub fn push(
     let consent = check_terminal("push", options, terminal)?;
     let claude_dir = transcript::claude_dir(std::env::var_os("CLAUDE_CONFIG_DIR"), &env.home);
     let prepared = prepare(env, options, &claude_dir)?;
-    let mut orchestrator = orchestrator::connect(env, runtime)?;
-    deliver(runtime, &mut orchestrator, &prepared, options, consent, ask)
+    let orchestrator = orchestrator::connect(env, runtime)?;
+    deliver(runtime, &orchestrator, &prepared, options, consent, ask)
 }
 
 /// [`send`], the summary on stderr; then the session created on stdout, an
 /// error for a pod that did not start, and with `--attach` this terminal
 /// attached. What `visdom push` and `visdom remote start` end with.
-/// `orchestrator` is the one [`send`] leaves: with the login read again
-/// once the developer said yes.
 pub fn deliver(
     runtime: &tokio::runtime::Runtime,
-    orchestrator: &mut Orchestrator,
+    orchestrator: &Orchestrator,
     prepared: &Prepared,
     options: &PushOptions,
     consent: Consent,
@@ -619,7 +629,6 @@ mod tests {
                 upstream: None,
                 ahead: None,
                 changed: vec![],
-                patch: None,
                 untracked: (1..=7u64)
                     .map(|i| (format!("f{i}.bin").into(), i * 1000))
                     .collect(),
@@ -633,6 +642,7 @@ mod tests {
                 title: None,
                 size: 10,
             }),
+            side: (0, 0),
             project: None,
         }
     }
@@ -661,7 +671,8 @@ mod tests {
         );
         for line in [
             "  repository  /r (branch main), remote git@github.com:o/r.git\n",
-            "  commits     2 not on origin/main\n",
+            "  commits     the whole git history up to abcdef1, files deleted since included \
+             (2 not on origin/main)\n",
             "  changes     0 files changed, not committed\n",
             "  untracked   7 files, 27 KB\n",
             "  transcript  12345678 \"Fix the parser\", 10 B\n",
@@ -746,7 +757,7 @@ mod tests {
         // Over the limit with nothing untracked to point at.
         let mut bare = local.checkout.clone();
         bare.untracked.clear();
-        let msg = refusal(&BuildError::RepoOverLimit(30_000_000), &bare);
+        let msg = refusal(&BuildError::RepoOverLimit, &bare);
         assert!(!msg.contains("largest"), "{msg}");
     }
 
@@ -774,7 +785,7 @@ mod tests {
         assert_eq!(text.lines().count(), 15, "{text}");
         assert!(text.contains(r#""\u{1b}[2J\r\nab""#), "{text}");
         assert!(
-            text.contains(r#"1 not on "origin/\u{1b}[31mmain""#),
+            text.contains(r#"(1 not on "origin/\u{1b}[31mmain")"#),
             "{text}"
         );
         assert!(
@@ -797,31 +808,88 @@ mod tests {
 
     #[test]
     fn the_transcripts_folder_is_counted_in_its_line() {
-        let side = tempfile::tempdir().unwrap();
-        fs::write(side.path().join("a.jsonl"), vec![b'x'; 2048]).unwrap();
-        fs::create_dir(side.path().join("subagents")).unwrap();
-        fs::write(side.path().join("subagents/b.jsonl"), vec![b'x'; 1024]).unwrap();
-        fs::write(side.path().join("subagents/c.txt"), b"abc").unwrap();
-        let mut local = sample();
-        local.transcript.as_mut().unwrap().size = 12 * 1024;
-        local.transcript.as_mut().unwrap().side_dir = Some(side.path().to_path_buf());
-        let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
-        assert!(
-            text.contains(
-                "  transcript  12345678 (no title), 12 KB, plus 3 files, 3 KB in its folder\n"
-            ),
-            "{text}"
-        );
-        // One file is one file; an empty folder adds nothing.
-        fs::remove_dir_all(side.path().join("subagents")).unwrap();
-        let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
-        assert!(
-            text.contains(", 12 KB, plus 1 file, 2 KB in its folder\n"),
-            "{text}"
-        );
-        fs::remove_file(side.path().join("a.jsonl")).unwrap();
-        let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
-        assert!(text.contains(" (no title), 12 KB\n"), "{text}");
+        for (side, says) in [
+            ((3, 3075), ", 12 KB, plus 3 files, 3 KB in its folder\n"),
+            ((1, 2048), ", 12 KB, plus 1 file, 2 KB in its folder\n"),
+            // An empty folder adds nothing.
+            ((0, 0), " (no title), 12 KB\n"),
+        ] {
+            let mut local = sample();
+            local.transcript.as_mut().unwrap().size = 12 * 1024;
+            local.side = side;
+            let text = summary("http://o", "p", &coder(), &local, "/r", Some(10));
+            assert!(text.contains(says), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_transcript_is_shown_as_it_was_packed() {
+        let repo = repo();
+        let claude = tempfile::tempdir().unwrap();
+        let prepared = prepared_in(repo.path(), claude.path());
+        let jsonl = prepared.transcript.as_ref().unwrap().jsonl.clone();
+        let side = jsonl.with_extension("");
+        fs::create_dir_all(side.join("subagents")).unwrap();
+        fs::write(side.join("subagents/a.jsonl"), "{}\n{\"cut").unwrap();
+        fs::write(side.join("b.txt"), "abc").unwrap();
+        let whole = fs::read(&jsonl).unwrap().len();
+        // The start of a record: it is not packed, so it is not counted.
+        let mut half = fs::File::options().append(true).open(&jsonl).unwrap();
+        half.write_all(&[b'x'; 5000]).unwrap();
+        let server = orchestrator_server();
+        let mut shown = Vec::new();
+        send(
+            &runtime(),
+            &Orchestrator::new(&server.url, "tok"),
+            &prepared,
+            &options(false, false),
+            Consent::Ask,
+            &mut shown,
+            || false,
+        )
+        .unwrap();
+        let shown = String::from_utf8(shown).unwrap();
+        let want = format!("  transcript  abc-1 \"Fix it\", {whole} B, plus 2 files, 6 B in its");
+        assert!(shown.contains(&want), "{want:?} in {shown}");
+    }
+
+    #[test]
+    fn a_project_setting_changed_while_the_orchestrator_is_asked_stops_it() {
+        let repo = repo();
+        let root = repo.path().canonicalize().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let prepared = prepared_in(&root, claude.path());
+        let config = root.join(".visdom/config.toml");
+        let server = MockServer::start_with(&ROUTES, move |route| {
+            if route == AGENTS {
+                fs::create_dir_all(config.parent().unwrap()).unwrap();
+                fs::write(&config, "[orchestrator]\nproject = \"beta\"\n").unwrap();
+            }
+        });
+        let pushed = |wanted: &PushOptions, prepared: &Prepared| {
+            send(
+                &runtime(),
+                &Orchestrator::new(&server.url, "tok"),
+                prepared,
+                wanted,
+                Consent::Given,
+                &mut Vec::new(),
+                || true,
+            )
+        };
+        let err = pushed(&options(true, false), &prepared).unwrap_err();
+        assert!(err.message().contains("project set for this"), "{err:?}");
+        assert_eq!(server.routes(), [PROJECTS, AGENTS]);
+        // The flag names the project whatever the config says.
+        let flag = PushOptions {
+            project: Some("alpha".into()),
+            ..options(true, false)
+        };
+        let prepared = Prepared {
+            project: flag.project.clone(),
+            ..prepared
+        };
+        assert!(pushed(&flag, &prepared).is_ok());
     }
 
     #[test]
@@ -1165,10 +1233,10 @@ mod tests {
                 fs::write(edited.join("notes.txt"), "one and two\n").unwrap();
             }
         });
-        let mut o = Orchestrator::new(&server.url, "tok");
+        let o = Orchestrator::new(&server.url, "tok");
         let pushed = send(
             &runtime(),
-            &mut o,
+            &o,
             &prepared,
             &options(true, false),
             Consent::Given,
@@ -1197,6 +1265,7 @@ mod tests {
         write_transcript(claude, &root, "abc-1");
         Prepared {
             cwd: root.clone(),
+            config_root: claude.join("no-config"),
             repo: checkout::open(&root).unwrap(),
             workdir: Workdir::Path("/Users/me/repo".into()),
             transcript: Some(transcript::find(claude, &root, None).unwrap()),
@@ -1206,7 +1275,7 @@ mod tests {
 
     /// [`prepared_in`], read.
     fn local_in(repo: &Path, claude: &Path) -> Local {
-        prepared_in(repo, claude).read().unwrap()
+        prepared_in(repo, claude).read(None).unwrap()
     }
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -1222,12 +1291,12 @@ mod tests {
         let claude = tempfile::tempdir().unwrap();
         let prepared = prepared_in(repo.path(), claude.path());
         let server = orchestrator_server();
-        let mut o = Orchestrator::new(&server.url, "tok");
+        let o = Orchestrator::new(&server.url, "tok");
         let mut shown = Vec::new();
         let mut asked = false;
         let pushed = send(
             &runtime(),
-            &mut o,
+            &o,
             &prepared,
             &PushOptions::default(),
             Consent::Ask,
@@ -1258,10 +1327,10 @@ mod tests {
         let claude = tempfile::tempdir().unwrap();
         let prepared = prepared_in(repo.path(), claude.path());
         let server = orchestrator_server();
-        let mut o = Orchestrator::new(&server.url, "tok");
+        let o = Orchestrator::new(&server.url, "tok");
         let pushed = send(
             &runtime(),
-            &mut o,
+            &o,
             &prepared,
             &PushOptions::default(),
             Consent::Ask,
@@ -1290,6 +1359,7 @@ mod tests {
         let root = repo.canonicalize().unwrap();
         Prepared {
             cwd: root.clone(),
+            config_root: root.join("no-config"),
             repo: checkout::open(&root).unwrap(),
             workdir: Workdir::Named(start::Names {
                 user: user.into(),
@@ -1325,11 +1395,11 @@ mod tests {
         let repo = repo();
         let prepared = fresh_in(repo.path(), "jan");
         let server = orchestrator_server();
-        let mut o = Orchestrator::new(&server.url, "tok");
+        let o = Orchestrator::new(&server.url, "tok");
         let mut shown = Vec::new();
         let pushed = send(
             &runtime(),
-            &mut o,
+            &o,
             &prepared,
             &options(true, false),
             Consent::Given,
@@ -1364,11 +1434,11 @@ mod tests {
         let repo = repo();
         let prepared = fresh_in(repo.path(), "tmp");
         let server = orchestrator_server();
-        let mut o = Orchestrator::new(&server.url, "tok");
+        let o = Orchestrator::new(&server.url, "tok");
         let mut shown = Vec::new();
         let err = send(
             &runtime(),
-            &mut o,
+            &o,
             &prepared,
             &options(true, false),
             Consent::Given,
@@ -1391,10 +1461,10 @@ mod tests {
         let claude = tempfile::tempdir().unwrap();
         let prepared = prepared_in(repo.path(), claude.path());
         let server = orchestrator_server();
-        let mut o = Orchestrator::new(&server.url, "tok");
+        let o = Orchestrator::new(&server.url, "tok");
         let pushed = send(
             &runtime(),
-            &mut o,
+            &o,
             &prepared,
             &options(true, false),
             Consent::Given,
@@ -1411,14 +1481,14 @@ mod tests {
         let claude = tempfile::tempdir().unwrap();
         let prepared = prepared_in(repo.path(), claude.path());
         let server = orchestrator_server();
-        let mut o = Orchestrator::new(&server.url, "tok");
+        let o = Orchestrator::new(&server.url, "tok");
         let wanted = PushOptions {
             agent: Some("fixer".into()),
             ..options(true, false)
         };
         let err = send(
             &runtime(),
-            &mut o,
+            &o,
             &prepared,
             &wanted,
             Consent::Given,

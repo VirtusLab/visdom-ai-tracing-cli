@@ -1938,9 +1938,6 @@ dependencies = [
  "httparse",
  "log",
  "rand",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
  "sha1",
  "thiserror",
 ]
@@ -2059,6 +2056,7 @@ dependencies = [
  "dirs",
  "flate2",
  "httparse",
+ "hyper-util",
  "libc",
  "reqwest",
  "rustls",

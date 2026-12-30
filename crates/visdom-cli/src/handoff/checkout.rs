@@ -2,7 +2,7 @@
 //! written to the repo, its refs or its remote.
 
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
@@ -20,8 +20,6 @@ pub struct Checkout {
     pub ahead: Option<u32>,
     /// Tracked files that differ from HEAD (staged or not).
     pub changed: Vec<String>,
-    /// `git diff --binary HEAD`, when not empty.
-    pub patch: Option<Vec<u8>>,
     /// Untracked, non-ignored files: path relative to `root`, size in bytes.
     /// From the listing the fingerprint is taken from: what is packed is
     /// what it covers.
@@ -34,14 +32,37 @@ pub struct Checkout {
 /// What tells two states of a work tree apart without reading the files
 /// again: git's status of it (HEAD, the branch, the index and every file
 /// that differs from HEAD or is untracked, listed by `git status`), and the
-/// size and modification time of each file it lists. An edit to a file that
-/// already differed from HEAD leaves the status as it was; its time does
-/// not.
+/// size, modification time and mode of each file it lists. An edit to a
+/// file that already differed from HEAD leaves the status as it was, and so
+/// does a `chmod` of an untracked one, which is packed with its mode.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Fingerprint {
     status: Vec<u8>,
     /// Per path the status lists, in its order; `None`: not there.
-    stamps: Vec<Option<(u64, Option<SystemTime>)>>,
+    stamps: Vec<Option<Stamp>>,
+}
+
+/// What tells two states of one file apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    size: u64,
+    modified: Option<SystemTime>,
+    /// The permission bits; 0 where there are none.
+    mode: u32,
+}
+
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> Stamp {
+        #[cfg(unix)]
+        let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+        #[cfg(not(unix))]
+        let mode = 0;
+        Stamp {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            mode,
+        }
+    }
 }
 
 /// What `git status` lists of a work tree, from one listing.
@@ -75,10 +96,10 @@ fn work_tree(root: &Path) -> Result<WorkTree, String> {
     let mut nested = Vec::new();
     for (path, listed) in status_paths(&status) {
         let meta = std::fs::symlink_metadata(root.join(&path)).ok();
-        let stamp = meta.as_ref().map(|m| (m.len(), m.modified().ok()));
+        let stamp = meta.as_ref().map(Stamp::of);
         match listed {
             Listed::Untracked if meta.is_some_and(|m| m.is_dir()) => nested.push(path),
-            Listed::Untracked => untracked.push((path, stamp.map_or(0, |(size, _)| size))),
+            Listed::Untracked => untracked.push((path, stamp.as_ref().map_or(0, |s| s.size))),
             Listed::Unmerged => unmerged = true,
             Listed::Tracked => {}
         }
@@ -97,14 +118,14 @@ pub(super) fn fingerprint(root: &Path) -> Result<Fingerprint, String> {
     work_tree(root).map(|tree| tree.fingerprint)
 }
 
-/// Whether a file made in `dir` would be one of the checkout at `root`: `dir`
-/// is inside it and not ignored.
-pub(super) fn is_captured(root: &Path, dir: &Path) -> bool {
+/// Whether a file `name` made in `dir` would be one of the checkout at
+/// `root`: `dir` is inside it, and the file is tracked or not ignored.
+pub(super) fn is_captured(root: &Path, dir: &Path, name: &str) -> bool {
     let (Ok(root), Ok(dir)) = (root.canonicalize(), dir.canonicalize()) else {
         return false;
     };
-    // Named as a file in it: a pattern that ends in `/` ignores what is in
-    // the folder.
+    // Asked of the file itself: a pattern may ignore the folder's other
+    // files and not this one. `check-ignore` calls no tracked file ignored.
     dir.starts_with(&root)
         && git_run(
             &root,
@@ -112,7 +133,7 @@ pub(super) fn is_captured(root: &Path, dir: &Path) -> bool {
                 OsStr::new("check-ignore"),
                 "-q".as_ref(),
                 "--".as_ref(),
-                dir.join("handoff").as_os_str(),
+                dir.join(name).as_os_str(),
             ],
         )
         .is_err()
@@ -153,58 +174,104 @@ fn status_paths(status: &[u8]) -> Vec<(PathBuf, Listed)> {
     paths
 }
 
+/// Git with `args` in `dir`, not refreshing the index.
+fn git_command<A: AsRef<OsStr>>(dir: &Path, args: &[A]) -> Command {
+    let mut git = Command::new("git");
+    git.env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(dir)
+        .args(args);
+    git
+}
+
+/// What is said when git with `args` exits non-zero, having written
+/// `stderr`.
+fn git_failed<A: AsRef<OsStr>>(args: &[A], stderr: &[u8]) -> String {
+    format!(
+        "git {} failed: {}",
+        args.first()
+            .map_or("".into(), |a| a.as_ref().to_string_lossy()),
+        crate::remote::shown(String::from_utf8_lossy(stderr).trim())
+    )
+}
+
+fn no_git(e: io::Error) -> String {
+    format!("cannot run git: {e}")
+}
+
 /// Runs git in `dir` without refreshing the index; `Err` when it cannot run or
 /// exits non-zero.
 pub(super) fn git_run<A: AsRef<OsStr>>(dir: &Path, args: &[A]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
+    let out = git_command(dir, args).output().map_err(no_git)?;
     if out.status.success() {
         Ok(out.stdout)
     } else {
-        Err(format!(
-            "git {} failed: {}",
-            args.first()
-                .map_or("".into(), |a| a.as_ref().to_string_lossy()),
-            crate::remote::shown(String::from_utf8_lossy(&out.stderr).trim())
-        ))
+        Err(git_failed(args, &out.stderr))
     }
 }
 
-/// `git_run` with `input` on git's stdin.
-fn git_run_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut child = Command::new("git")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(Stdio::piped())
+/// `git_run` with what git prints written to `to` as it comes, never held in
+/// memory whole. Git is stopped at the first write that fails, whose error
+/// is then the one returned.
+pub(super) fn git_stream<A: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[A],
+    to: &mut dyn Write,
+) -> Result<(), String> {
+    let mut child = git_command(dir, args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    // Written from a thread: git answers while it reads, and a full stdout
-    // pipe would otherwise stop both sides.
-    let input = input.to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    let written = writer.join().unwrap_or(Ok(()));
-    if !out.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.first().copied().unwrap_or_default(),
-            crate::remote::shown(String::from_utf8_lossy(&out.stderr).trim())
-        ));
+        .map_err(no_git)?;
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    // Read on a thread: a full stderr pipe would stop git before the end of
+    // its output.
+    let errors = std::thread::spawn(move || {
+        let mut errors = Vec::new();
+        let _ = stderr.read_to_end(&mut errors);
+        errors
+    });
+    let copied = io::copy(&mut stdout, to);
+    drop(stdout);
+    if copied.is_err() {
+        let _ = child.kill();
     }
-    written.map_err(|e| format!("cannot run git: {e}"))?;
-    Ok(out.stdout)
+    let status = child.wait().map_err(no_git)?;
+    let errors = errors.join().unwrap_or_default();
+    copied.map_err(|e| crate::remote::shown(&e.to_string()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(git_failed(args, &errors))
+    }
+}
+
+/// How the work tree is compared with a commit: fixed prefixes, normal
+/// context and no color/external/textconv, so that user config cannot change
+/// what `git apply` must read.
+const DIFF: [&str; 7] = [
+    "diff",
+    "--unified=3",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+];
+
+impl Checkout {
+    /// Writes the changes not committed, `git diff --binary` against the
+    /// commit that was read, to `to`: nothing when there are none. The
+    /// fingerprint tells whether they are still those that were read.
+    pub(super) fn write_patch(&self, to: &mut dyn Write) -> Result<(), String> {
+        git_stream(
+            &self.root,
+            &[&DIFF[..], &["--binary", &self.head]].concat(),
+            to,
+        )
+    }
 }
 
 /// Like `git_run`, for probes where failure just means "not there".
@@ -243,50 +310,36 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// What the index tracks: its paths, each ended by a NUL as `git check-attr
-/// -z --stdin` reads them, and whether any is a gitlink (mode 160000: a
-/// submodule's commit, `.gitmodules` or not).
-fn index(root: &Path) -> Result<(Vec<u8>, bool), String> {
+/// Whether the index holds a gitlink (mode 160000: a submodule's commit,
+/// `.gitmodules` or not).
+fn has_gitlink(root: &Path) -> Result<bool, String> {
     // `<mode> <object> <stage>\t<path>`, per entry.
     let staged = git_run(root, &["ls-files", "--stage", "-z"])?;
-    let (mut paths, mut gitlink) = (Vec::new(), false);
-    for entry in staged.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        gitlink |= entry.starts_with(b"160000 ");
-        if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
-            paths.extend_from_slice(&entry[tab + 1..]);
-            paths.push(0);
-        }
-    }
-    Ok((paths, gitlink))
+    Ok(staged
+        .split(|b| *b == 0)
+        .any(|entry| entry.starts_with(b"160000 ")))
 }
 
-/// Whether a tracked file (of `tracked`, as [`index`] gives them) is stored
-/// with Git LFS, by any `.gitattributes` in the tree (or
-/// `.git/info/attributes`), as git itself reads them.
-fn uses_lfs(root: &Path, tracked: &[u8]) -> Result<bool, String> {
-    if tracked.is_empty() {
-        return Ok(false);
-    }
-    let attrs = git_run_with_input(root, &["check-attr", "-z", "--stdin", "filter"], tracked)?;
-    // `<path> NUL filter NUL <value> NUL`, per path.
-    let fields: Vec<&[u8]> = attrs.split(|b| *b == 0).collect();
-    Ok(fields.chunks(3).any(|f| f.get(2) == Some(&&b"lfs"[..])))
+/// Whether a tracked file is stored with Git LFS, by any `.gitattributes` in
+/// the tree (or `.git/info/attributes`), as git itself reads them.
+fn uses_lfs(root: &Path) -> Result<bool, String> {
+    Ok(!git_run(root, &["ls-files", "-z", "--", ":(attr:filter=lfs)"])?.is_empty())
 }
 
 /// A remote URL without the credentials it may embed, which would otherwise be
 /// printed, uploaded in the manifest and planted in the pod's `.git/config`:
-/// `http(s)://` loses user and password, `ssh://` keeps the user and loses the
-/// password. Anything else (scp-style `user@host:path`, local paths) is
-/// unchanged.
+/// `http(s)://` and `ftp(s)://` lose user and password, any other `scheme://`
+/// (`ssh://`, `git://`) keeps the user and loses the password. What has no
+/// scheme (scp-style `user@host:path`, local paths) is unchanged.
 pub fn strip_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
-    let keep_user = match scheme.to_ascii_lowercase().as_str() {
-        "http" | "https" => false,
-        "ssh" => true,
-        _ => return url.to_string(),
-    };
+    // `<helper>::<url>` names the program git reaches the URL with.
+    let transport = scheme.rsplit("::").next().unwrap_or(scheme);
+    let keep_user = !["http", "https", "ftp", "ftps"]
+        .iter()
+        .any(|t| transport.eq_ignore_ascii_case(t));
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, path) = rest.split_at(end);
     let Some(at) = authority.rfind('@') else {
@@ -383,13 +436,12 @@ pub fn open(cwd: &Path) -> Result<Repo, String> {
 
 /// Refuses submodules and Git LFS, by what is checked out now.
 fn refuse_unsupported(root: &Path) -> Result<(), String> {
-    let (tracked, gitlink) = index(root)?;
-    if gitlink || root.join(".gitmodules").exists() {
+    if has_gitlink(root)? || root.join(".gitmodules").exists() {
         return Err(
             "this repository uses submodules, which visdom cannot carry to a remote session".into(),
         );
     }
-    if uses_lfs(root, &tracked)? {
+    if uses_lfs(root)? {
         return Err(
             "this repository uses Git LFS, which visdom cannot carry to a remote session".into(),
         );
@@ -451,23 +503,10 @@ impl Repo {
             .and_then(|r| git_text(&root, &["remote", "get-url", &r]))
             .or_else(|| git_text(&root, &["remote", "get-url", "origin"]))
             .map(|u| strip_userinfo(&u));
-        // Fixed prefixes, normal context and no color/external/textconv, so user
-        // config cannot change what `git apply` must read. Against the commit
-        // read above, not HEAD, which may have moved since.
-        let diff = [
-            "diff",
-            "--unified=3",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-        ];
-        let patch = git_run(&root, &[&diff[..], &["--binary", &head]].concat())?;
-        let patch = (!patch.is_empty()).then_some(patch);
+        // Against the commit read above, not HEAD, which may have moved since.
         let changed = split_z(&git_run(
             &root,
-            &[&diff[..], &["--name-only", "-z", &head]].concat(),
+            &[&DIFF[..], &["--name-only", "-z", &head]].concat(),
         )?);
         Ok(Checkout {
             root,
@@ -477,7 +516,6 @@ impl Repo {
             upstream,
             ahead,
             changed,
-            patch,
             untracked,
             fingerprint,
         })
@@ -511,6 +549,20 @@ pub(crate) mod tests {
         );
     }
 
+    /// The patch a bundle of `c` carries.
+    pub fn patch(c: &Checkout) -> Vec<u8> {
+        let mut patch = Vec::new();
+        c.write_patch(&mut patch).unwrap();
+        patch
+    }
+
+    /// `git apply` of `patch` in `dir`.
+    fn apply(dir: &Path, patch: &[u8]) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), patch).unwrap();
+        run(dir, &["apply", file.path().to_str().unwrap()]);
+    }
+
     pub fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         run(dir.path(), &["init", "-q", "-b", "main"]);
@@ -541,7 +593,7 @@ pub(crate) mod tests {
         let mut changed = c.changed.clone();
         changed.sort();
         assert_eq!(changed, ["a.txt", "b.txt"]);
-        assert!(c.patch.is_some());
+        assert!(!patch(&c).is_empty());
         assert_eq!(c.untracked, [(PathBuf::from("new.txt"), 3)]);
         assert_eq!(c.head.len(), 40);
         assert_eq!(c.upstream, None);
@@ -596,6 +648,15 @@ pub(crate) mod tests {
             (
                 "https://github.com/o/r@v1.git",
                 "https://github.com/o/r@v1.git",
+            ),
+            ("ftp://user:pw@host/r.git", "ftp://host/r.git"),
+            ("ftps://user:pw@host:990/r.git", "ftps://host:990/r.git"),
+            ("FTPS://token@host/r.git", "FTPS://host/r.git"),
+            ("git+ssh://git:pw@host/r.git", "git+ssh://git@host/r.git"),
+            ("git://u:pw@host/r.git", "git://u@host/r.git"),
+            (
+                "persistent-https::https://tok@host/r.git",
+                "persistent-https::https://host/r.git",
             ),
             ("git@github.com:o/r.git", "git@github.com:o/r.git"),
             ("user:pw@host:o/r.git", "user:pw@host:o/r.git"),
@@ -663,7 +724,7 @@ pub(crate) mod tests {
         run(dir.path(), &["checkout", "-q", "--detach"]);
         let c = capture(dir.path()).unwrap();
         assert_eq!(c.branch, None);
-        assert_eq!(c.patch, None);
+        assert_eq!(patch(&c), b"");
     }
 
     #[test]
@@ -892,6 +953,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn refuses_lfs_set_in_the_repositorys_own_attributes_and_only_for_tracked_files() {
+        let dir = repo();
+        let p = dir.path();
+        fs::write(
+            p.join(".gitattributes"),
+            "*.bin filter=lfs\n*.txt filter=other\n",
+        )
+        .unwrap();
+        run(p, &["add", ".gitattributes"]);
+        run(p, &["commit", "-q", "-m", "attributes"]);
+        capture(p).unwrap();
+        fs::create_dir_all(p.join(".git/info")).unwrap();
+        fs::write(p.join(".git/info/attributes"), "a.txt filter=lfs\n").unwrap();
+        assert_eq!(capture(p).unwrap_err(), LFS_REFUSAL);
+    }
+
+    #[test]
+    fn git_is_stopped_once_its_output_is_not_taken() {
+        struct Full(usize);
+        impl Write for Full {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0 += buf.len();
+                Err(io::Error::other("full"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "x\n".repeat(1024 * 1024)).unwrap();
+        let c = capture(dir.path()).unwrap();
+        let mut full = Full(0);
+        assert_eq!(c.write_patch(&mut full).unwrap_err(), "full");
+        assert!(full.0 < 64 * 1024, "{}", full.0);
+        // Git's own failure is told in its words.
+        let err = git_stream(dir.path(), &["show", "gone"], &mut Vec::new()).unwrap_err();
+        assert!(err.starts_with("git show failed: "), "{err}");
+    }
+
+    #[test]
     fn a_zero_context_diff_config_still_gives_a_patch_git_applies() {
         let dir = repo();
         let p = dir.path();
@@ -904,23 +1005,8 @@ pub(crate) mod tests {
         run(p, &["config", "diff.noprefix", "true"]);
         run(p, &["config", "diff.mnemonicPrefix", "true"]);
         fs::write(p.join("long.txt"), "1\n2\n3\n4\nfive\n6\n7\n8\n9\n").unwrap();
-        let patch = capture(p).unwrap().patch.unwrap();
-        let mut apply = Command::new("git")
-            .arg("-C")
-            .arg(clone.path())
-            .args(["apply", "-"])
-            .stdin(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        std::io::Write::write_all(apply.stdin.as_mut().unwrap(), &patch).unwrap();
-        let applied = apply.wait_with_output().unwrap();
-        assert!(
-            applied.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&applied.stderr),
-            String::from_utf8_lossy(&patch)
-        );
+        let patch = patch(&capture(p).unwrap());
+        apply(clone.path(), &patch);
         assert_eq!(
             fs::read_to_string(clone.path().join("long.txt")).unwrap(),
             "1\n2\n3\n4\nfive\n6\n7\n8\n9\n"
@@ -980,19 +1066,11 @@ pub(crate) mod tests {
         run(p, &["config", "color.ui", "always"]);
         fs::write(p.join("a.txt"), "changed\n").unwrap();
         let c = capture(p).unwrap();
-        let patch = c.patch.unwrap();
+        let patch = patch(&c);
         assert!(!String::from_utf8_lossy(&patch).contains('\x1b'));
         let clone = tempfile::tempdir().unwrap();
         run(clone.path(), &["clone", "-q", p.to_str().unwrap(), "."]);
-        let mut apply = Command::new("git")
-            .arg("-C")
-            .arg(clone.path())
-            .args(["apply", "-"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        std::io::Write::write_all(apply.stdin.as_mut().unwrap(), &patch).unwrap();
-        assert!(apply.wait().unwrap().success());
+        apply(clone.path(), &patch);
         assert_eq!(
             fs::read_to_string(clone.path().join("a.txt")).unwrap(),
             "changed\n"

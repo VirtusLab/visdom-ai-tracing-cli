@@ -163,7 +163,12 @@ fn the_orchestrator_is_found_in_the_environment_the_config_and_the_server() {
 fn an_orchestrator_override_that_is_not_an_address_is_not_listed() {
     let server = whole_suite();
     let sb = Sandbox::new();
-    for set in ["/", "orch.example.com", "ftp://orch.example.com"] {
+    for set in [
+        "/",
+        "orch.example.com",
+        "ftp://orch.example.com",
+        "https://orch.example.com?tenant=abc",
+    ] {
         let output = endpoints(&sb, &server.url, &["--json"])
             .env("VISDOM_ORCHESTRATOR_URL", set)
             .output()

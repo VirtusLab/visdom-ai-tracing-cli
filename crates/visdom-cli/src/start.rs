@@ -138,17 +138,19 @@ pub fn start(
     // answered ([`push::send`]).
     let repo = checkout::open(&env.cwd)?;
     let repo_name = repo_name(&repo.root)?;
-    let project = orchestrator::project_setting(env, options.project.as_deref())?;
-    let mut orchestrator = orchestrator::connect(env, runtime)?;
+    let project =
+        orchestrator::project_setting(&env.cwd, &env.config_root, options.project.as_deref())?;
+    let orchestrator = orchestrator::connect(env, runtime)?;
     let names = names(orchestrator.token(), repo_name)?;
     let prepared = Prepared {
         cwd: env.cwd.clone(),
+        config_root: env.config_root.clone(),
         repo,
         workdir: Workdir::Named(names),
         transcript: None,
         project,
     };
-    push::deliver(runtime, &mut orchestrator, &prepared, options, consent, ask)
+    push::deliver(runtime, &orchestrator, &prepared, options, consent, ask)
 }
 
 #[cfg(test)]

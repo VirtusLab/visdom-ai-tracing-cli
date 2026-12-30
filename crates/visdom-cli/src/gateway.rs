@@ -430,12 +430,30 @@ impl NamedProject for OpenProject {
     }
 }
 
+/// The project with the id `wanted`, else the first with that slug.
+fn by_id_or_slug<'a, P: NamedProject>(wanted: &str, projects: &'a [P]) -> Option<&'a P> {
+    projects
+        .iter()
+        .find(|p| p.id() == wanted)
+        .or_else(|| projects.iter().find(|p| p.slug() == wanted))
+}
+
+/// What [`pick_named`] finds `project` by among `projects`: its slug, or its
+/// id when the slug finds another one.
+fn selector<'a, P: NamedProject>(project: &'a P, projects: &[P]) -> &'a str {
+    match by_id_or_slug(project.slug(), projects) {
+        Some(found) if found.id() == project.id() => project.slug(),
+        _ => project.id(),
+    }
+}
+
 /// The project to use among `projects`: the configured one, else the only
 /// one there is. The configured one is the project with that id, else with
 /// that slug, else the one project with that name. Otherwise an error:
-/// `none` when there is no project, `unknown(wanted, slugs)` when none is the
-/// configured one, `ambiguous(wanted, slugs)` when several have that name,
-/// `several(slugs)` when the developer has to choose.
+/// `none` when there is no project, `unknown(wanted, names)` when none is the
+/// configured one, `ambiguous(wanted, names)` when several have that name,
+/// `several(names)` when the developer has to choose. `names` are what each
+/// is found by ([`selector`]).
 pub(crate) fn pick_named<P: NamedProject>(
     configured: Option<&str>,
     projects: &[P],
@@ -444,7 +462,12 @@ pub(crate) fn pick_named<P: NamedProject>(
     ambiguous: impl FnOnce(&str, &str) -> String,
     several: impl FnOnce(&str) -> String,
 ) -> Result<P, String> {
-    let slugs = |of: &[&P]| of.iter().map(|p| p.slug()).collect::<Vec<_>>().join(", ");
+    let names = |of: &[&P]| {
+        of.iter()
+            .map(|p| selector(*p, projects))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let all: Vec<&P> = projects.iter().collect();
     if projects.is_empty() {
         return Err(none.to_string());
@@ -452,21 +475,17 @@ pub(crate) fn pick_named<P: NamedProject>(
     let Some(wanted) = configured.map(str::trim).filter(|c| !c.is_empty()) else {
         return match projects {
             [only] => Ok(only.clone()),
-            _ => Err(several(&slugs(&all))),
+            _ => Err(several(&names(&all))),
         };
     };
-    if let Some(p) = projects
-        .iter()
-        .find(|p| p.id() == wanted)
-        .or_else(|| projects.iter().find(|p| p.slug() == wanted))
-    {
+    if let Some(p) = by_id_or_slug(wanted, projects) {
         return Ok(p.clone());
     }
     let named: Vec<&P> = projects.iter().filter(|p| p.name() == wanted).collect();
     match named.as_slice() {
-        [] => Err(unknown(wanted, &slugs(&all))),
+        [] => Err(unknown(wanted, &names(&all))),
         [only] => Ok((*only).clone()),
-        _ => Err(ambiguous(wanted, &slugs(&named))),
+        _ => Err(ambiguous(wanted, &names(&named))),
     }
 }
 
@@ -501,13 +520,10 @@ pub fn pick_project(configured: Option<&str>, open: &[OpenProject]) -> Result<Op
     )
 }
 
-/// What to save so that [`pick_project`] finds `project` among `open` again:
-/// its slug, or its id when the slug names another one (as its id).
+/// What to save so that [`pick_project`] finds `project` among `open` again
+/// ([`selector`]).
 pub fn saved_project<'a>(project: &'a OpenProject, open: &[OpenProject]) -> &'a str {
-    match pick_project(Some(&project.slug), open) {
-        Ok(found) if found.id == project.id => &project.slug,
-        _ => &project.id,
-    }
+    selector(project, open)
 }
 
 /// The model alias an agent should ask for: the configured one, else the
@@ -1177,6 +1193,11 @@ mod tests {
         for chosen in &open {
             let saved = saved_project(chosen, &open);
             assert_eq!(pick_project(Some(saved), &open).unwrap().id, chosen.id);
+        }
+        // The names to choose from are such ones too.
+        for wanted in [None, Some("gamma")] {
+            let err = pick_project(wanted, &open).unwrap_err();
+            assert!(err.contains("p-1, beta"), "{err}");
         }
     }
 

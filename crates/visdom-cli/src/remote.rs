@@ -14,6 +14,8 @@ use std::io::{BufRead, Write};
 use chrono::{DateTime, Utc};
 
 use crate::doctor::Environment;
+#[cfg(unix)]
+use crate::interactive::say;
 use crate::orchestrator::{self, Orchestrator, RemoteSession};
 
 /// The fewest characters of an id `visdom remote ps` shows; more when it
@@ -129,6 +131,22 @@ pub fn as_argument(id: &str) -> String {
     } else {
         format!("'{}'", id.replace('\'', r"'\''"))
     }
+}
+
+/// `text`, which may be several lines, as printed on a terminal: every
+/// control character but the line breaks is escaped. For what is put
+/// together from parts that should each be [`shown`] already: one that is
+/// not still cannot steer the terminal.
+pub fn printable_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && c != '\n' {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// `visdom remote ps`: one row per session, the title last as it may hold
@@ -406,14 +424,10 @@ pub fn stop(
         return Err(RemoteError::Usage(STOP_NEEDS_ID.to_string()));
     }
     let consent = consent(yes, terminal, STOP_NEEDS_TERMINAL)?;
-    let mut orchestrator = orchestrator::connect(env, runtime)?;
+    let orchestrator = orchestrator::connect(env, runtime)?;
     let (id, title) = runtime.block_on(stop_target(&orchestrator, wanted))?;
-    if consent == Consent::Ask {
-        if !ask(&id, title.as_deref()) {
-            return Ok(Stopped::Declined);
-        }
-        // The answer may have come after the token expired.
-        orchestrator = runtime.block_on(orchestrator.logged_in_again())?;
+    if consent == Consent::Ask && !ask(&id, title.as_deref()) {
+        return Ok(Stopped::Declined);
     }
     runtime.block_on(orchestrator.complete_chat(&id))?;
     Ok(Stopped::Completed(id))
@@ -465,11 +479,10 @@ pub fn ended(
             "the remote session's output could not be written here ({why}); remote session {id} \
              keeps running in its pod: attach again with `visdom remote attach {argument}`"
         ))),
-        Ended::Closed(_) if status.is_ok_and(|s| s.is_some_and(|s| s != "Active")) => Ok(format!(
-            "Remote session {id} ended ({}).",
-            shown(status.ok().flatten().unwrap_or_default())
-        )),
         Ended::Closed(why) => {
+            if let Ok(Some(status)) = status.map(|s| s.filter(|s| *s != "Active")) {
+                return Ok(format!("Remote session {id} ended ({}).", shown(status)));
+            }
             let unknown = match status {
                 Err(lookup) => format!(" (its status could not be looked up: {lookup})"),
                 Ok(_) => String::new(),
@@ -499,22 +512,20 @@ pub fn attach_session(
     orchestrator: &Orchestrator,
     id: &str,
 ) -> Result<(), RemoteError> {
-    eprintln!("{}", connecting(id));
-    let how = crate::terminal::attach(orchestrator.base(), orchestrator.token(), id)?;
-    // The token the attach began with may have expired while it lasted:
-    // the status is asked with the login read again.
+    say(&connecting(id));
+    let token = runtime.block_on(orchestrator.bearer())?;
+    let how = crate::terminal::attach(orchestrator.base(), &token, id)?;
     let status = match how {
-        crate::terminal::Ended::Closed(_) => runtime.block_on(async {
-            let again = orchestrator.logged_in_again().await?;
-            again.chat_session(id).await.map(|s| s.map(|s| s.status))
-        }),
+        crate::terminal::Ended::Closed(_) => runtime
+            .block_on(orchestrator.chat_session(id))
+            .map(|s| s.map(|s| s.status)),
         _ => Ok(None),
     };
     let status = match &status {
         Ok(status) => Ok(status.as_deref()),
         Err(why) => Err(why.as_str()),
     };
-    eprintln!("{}", ended(id, &how, status)?);
+    say(&ended(id, &how, status)?);
     Ok(())
 }
 
