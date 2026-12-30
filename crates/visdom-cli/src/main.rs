@@ -1245,7 +1245,7 @@ fn init_gateway(
     if sources.project.is_none() || (for_workspace && !workspace_names_project) {
         // The only project open today: written down, so that being given
         // access to another one later does not leave the choice open.
-        save_project(&plan.project.slug);
+        save_project(&plan.project_setting);
         sources.project = Some(format!(
             "project under [gateway] in {}",
             project_file.display()
@@ -1504,7 +1504,10 @@ fn run_remote(name: &str, run: impl FnOnce() -> Result<i32, remote::RemoteError>
     match run() {
         Ok(code) => exit(code),
         Err(e) => {
-            eprintln!("visdom {name}: {}", e.message());
+            interactive::say(&format!(
+                "visdom {name}: {}",
+                remote::printable_lines(e.message())
+            ));
             exit(e.exit_code())
         }
     }

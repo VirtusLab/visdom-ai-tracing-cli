@@ -604,6 +604,7 @@ mod tests {
         let plan = crate::components::gateway::GatewayPlan {
             console_url: "https://gw".to_string(),
             llm_url: "https://llm".to_string(),
+            project_setting: "alpha".to_string(),
             project: crate::gateway::OpenProject {
                 id: "p-1".to_string(),
                 slug: "alpha".to_string(),

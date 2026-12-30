@@ -137,13 +137,25 @@ fn uploaded(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn a_login_of_another_account_made_meanwhile_sends_nothing() {
+    // With a `sub`, or with only the user name the folder is named after.
+    login_changed_meanwhile(
+        &token(),
+        serde_json::json!({
+            "aud": ["orchestrator"], "preferred_username": "anna", "sub": "9a8b7c6d",
+        }),
+    );
+    login_changed_meanwhile(
+        &jwt(serde_json::json!({"aud": ["orchestrator"], "preferred_username": "jan"})),
+        serde_json::json!({"aud": ["orchestrator"], "preferred_username": "anna"}),
+    );
+}
+
+/// `visdom remote start` as `began`; another account, whose token claims
+/// `other`, logs in on the same instance while the agent is looked up.
+fn login_changed_meanwhile(began: &str, other: serde_json::Value) {
     let sb = Sandbox::new();
     let repo = checkout();
-    // Another account on the same instance, logged in while the agent is
-    // looked up.
-    let other = jwt(serde_json::json!({
-        "aud": ["orchestrator"], "preferred_username": "anna", "sub": "9a8b7c6d",
-    }));
+    let other = jwt(other);
     let saved = sb.config_root().join("visdom/credentials.json");
     sb.log_in("https://cp.example.com", &other);
     let login = fs::read_to_string(&saved).unwrap();
@@ -152,9 +164,9 @@ fn a_login_of_another_account_made_meanwhile_sends_nothing() {
             fs::write(&saved, &login).unwrap();
         }
     });
-    let out = start(&sb, &server, repo.path(), &["--yes"])
-        .output()
-        .unwrap();
+    let mut start = start(&sb, &server, repo.path(), &["--yes"]);
+    sb.log_in("https://cp.example.com", began);
+    let out = start.output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(stderr(&out).contains("another account"), "{}", stderr(&out));
     assert_eq!(server.routes(), [PROJECTS, AGENTS]);
