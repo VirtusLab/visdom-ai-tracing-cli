@@ -41,6 +41,17 @@ impl MockServer {
     /// its last answer; listing it twice gives two answers in turn. Anything
     /// else is a 404. `{URL}` in a body stands for this server's address.
     pub fn start(routes: &[(&str, u16, &str)]) -> MockServer {
+        MockServer::start_with(routes, |_| {})
+    }
+
+    /// [`MockServer::start`], running `before` with each request's route
+    /// before it is answered: what the test does there happens while the
+    /// client waits for the answer.
+    #[allow(dead_code)]
+    pub fn start_with(
+        routes: &[(&str, u16, &str)],
+        mut before: impl FnMut(&str) + Send + 'static,
+    ) -> MockServer {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -55,6 +66,7 @@ impl MockServer {
                 let Some(request) = read_request(&mut stream) else {
                     continue;
                 };
+                before(&request.route);
                 let position = answers
                     .iter()
                     .position(|(route, ..)| *route == request.route);

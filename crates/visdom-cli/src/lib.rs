@@ -22,6 +22,7 @@ pub mod interactive;
 pub mod launch;
 pub mod mode;
 pub mod orchestrator;
+pub mod push;
 pub mod remote;
 pub mod subscription;
 pub mod suite;

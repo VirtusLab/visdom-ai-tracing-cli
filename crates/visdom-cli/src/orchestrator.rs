@@ -432,15 +432,13 @@ impl Orchestrator {
     /// returns its `storage_ref`, the `attachment_id` of a [`Handoff`].
     /// Private: until its session exists only the uploader can open it (an
     /// Orchestrator that does not know the parameter ignores it).
-    pub async fn upload(&self, project_id: &str, file: &Path) -> Result<String, String> {
+    pub async fn upload(&self, project_id: &str, bundle: Vec<u8>) -> Result<String, String> {
         #[derive(Deserialize)]
         struct Stored {
             storage_ref: String,
         }
         let step = "uploading the bundle";
-        let bytes = std::fs::read(file)
-            .map_err(|e| format!("{step}: cannot read {}: {e}", file.display()))?;
-        let part = reqwest::multipart::Part::bytes(bytes)
+        let part = reqwest::multipart::Part::bytes(bundle)
             .file_name("handoff.tar.gz")
             .mime_str("application/gzip")
             .expect("a valid MIME type");
@@ -718,13 +716,18 @@ pub fn configured_project(
     .find(|p| !p.is_empty())
 }
 
-/// [`configured_project`] with the config files that apply in `env`.
-pub fn project_setting(env: &Environment, flag: Option<&str>) -> Result<Option<String>, String> {
-    let repo = match crate::doctor::settings_dir(&env.cwd) {
+/// [`configured_project`] with the config files that apply in `cwd`, the
+/// user's being under `config_root`.
+pub fn project_setting(
+    cwd: &Path,
+    config_root: &Path,
+    flag: Option<&str>,
+) -> Result<Option<String>, String> {
+    let repo = match crate::doctor::settings_dir(cwd) {
         Some(dir) => crate::config::load_repo_config_in(&dir)?,
         None => RepoConfig::default(),
     };
-    let user = crate::config::load_user_config_in(&env.config_root)?;
+    let user = crate::config::load_user_config_in(config_root)?;
     Ok(configured_project(flag, &repo, &user))
 }
 
@@ -1093,16 +1096,16 @@ mod tests {
 
     #[tokio::test]
     async fn the_bundle_is_uploaded_as_multipart_gzip() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("handoff.tar.gz");
         let content: Vec<u8> = (0..=255u8).chain(*b"\r\n--x\r\n").collect();
-        std::fs::write(&file, &content).unwrap();
         let server = MockServer::start(&[(
             UPLOAD,
             200,
             r#"{"kind":"file","storage_ref":"ATT1","filename":"handoff.tar.gz"}"#,
         )]);
-        let stored = orchestrator(&server).upload("P1", &file).await.unwrap();
+        let stored = orchestrator(&server)
+            .upload("P1", content.clone())
+            .await
+            .unwrap();
         assert_eq!(stored, "ATT1");
         let request = &server.requests()[0];
         assert_eq!(request.route, UPLOAD);
@@ -1123,22 +1126,8 @@ mod tests {
                 .raw_body
                 .windows(content.len())
                 .any(|w| w == content.as_slice()),
-            "the exact file bytes are in the body"
+            "the exact bytes are in the body"
         );
-    }
-
-    #[tokio::test]
-    async fn a_bundle_that_cannot_be_read_is_not_sent() {
-        let server = MockServer::start(&[]);
-        let err = orchestrator(&server)
-            .upload("P1", Path::new("/nonexistent/handoff.tar.gz"))
-            .await
-            .unwrap_err();
-        assert!(
-            err.starts_with("uploading the bundle: cannot read /nonexistent/handoff.tar.gz"),
-            "{err}"
-        );
-        assert!(server.routes().is_empty());
     }
 
     #[tokio::test]
@@ -1659,24 +1648,30 @@ mod tests {
         env.cwd = repo.path().join("src");
         env.config_root = config_root.path().to_path_buf();
         std::fs::create_dir_all(&env.cwd).unwrap();
-        assert_eq!(project_setting(&env, None), Ok(None));
+        assert_eq!(project_setting(&env.cwd, &env.config_root, None), Ok(None));
 
         let user = crate::config::user_config_path_in(config_root.path());
         std::fs::create_dir_all(user.parent().unwrap()).unwrap();
         std::fs::write(&user, "[orchestrator]\nproject = \"user-p\"\n").unwrap();
-        assert_eq!(project_setting(&env, None), Ok(Some("user-p".into())));
+        assert_eq!(
+            project_setting(&env.cwd, &env.config_root, None),
+            Ok(Some("user-p".into()))
+        );
 
         let committed = crate::config::repo_config_path_in(repo.path());
         std::fs::create_dir_all(committed.parent().unwrap()).unwrap();
         std::fs::write(&committed, "[orchestrator]\nproject = \"repo-p\"\n").unwrap();
-        assert_eq!(project_setting(&env, None), Ok(Some("repo-p".into())));
         assert_eq!(
-            project_setting(&env, Some("flag-p")),
+            project_setting(&env.cwd, &env.config_root, None),
+            Ok(Some("repo-p".into()))
+        );
+        assert_eq!(
+            project_setting(&env.cwd, &env.config_root, Some("flag-p")),
             Ok(Some("flag-p".into()))
         );
 
         std::fs::write(&committed, "[orchestrator\n").unwrap();
-        let err = project_setting(&env, None).unwrap_err();
+        let err = project_setting(&env.cwd, &env.config_root, None).unwrap_err();
         assert!(err.contains(&committed.display().to_string()), "{err}");
     }
 

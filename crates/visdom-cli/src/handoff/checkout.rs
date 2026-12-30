@@ -191,7 +191,7 @@ fn git_failed<A: AsRef<OsStr>>(args: &[A], stderr: &[u8]) -> String {
         "git {} failed: {}",
         args.first()
             .map_or("".into(), |a| a.as_ref().to_string_lossy()),
-        String::from_utf8_lossy(stderr).trim()
+        crate::remote::shown(String::from_utf8_lossy(stderr).trim())
     )
 }
 
@@ -240,7 +240,7 @@ pub(super) fn git_stream<A: AsRef<OsStr>>(
     }
     let status = child.wait().map_err(no_git)?;
     let errors = errors.join().unwrap_or_default();
-    copied.map_err(|e| e.to_string())?;
+    copied.map_err(|e| crate::remote::shown(&e.to_string()))?;
     if status.success() {
         Ok(())
     } else {
@@ -296,12 +296,7 @@ fn split_z(bytes: &[u8]) -> Vec<String> {
 /// `path` for a message: control characters in a file name are escaped, so
 /// that a name cannot write to the terminal.
 pub(super) fn shown_path(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    if text.chars().any(char::is_control) {
-        format!("{text:?}")
-    } else {
-        text.into_owned()
-    }
+    crate::remote::shown(&path.to_string_lossy())
 }
 
 #[cfg(unix)]
@@ -443,18 +438,24 @@ fn unresolved(root: &Path) -> String {
     }
 }
 
-/// Reads the checkout `cwd` is in. Refuses a repository with no commits, a
-/// shallow or partial clone, and one with submodules or with Git LFS: a
-/// remote session could not rebuild them. Also refuses a checkout with
-/// conflicts not resolved yet (the state git keeps of them does not travel)
-/// and one with an untracked repository inside it (packed, it would be an
-/// empty folder).
-pub fn capture(cwd: &Path) -> Result<Checkout, String> {
+/// The repository a checkout is read from, checked to be one a remote
+/// session can rebuild; what its work tree holds is not read yet (see
+/// [`Repo::capture`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Repo {
+    pub root: PathBuf,
+}
+
+const NO_COMMITS: &str = "this repository has no commits yet";
+
+/// The repository `cwd` is in. Refuses a repository with no commits, with
+/// a shallow or partial clone, with submodules or with Git LFS: a
+/// remote session could not rebuild them.
+pub fn open(cwd: &Path) -> Result<Repo, String> {
     let root =
         git_text(cwd, &["rev-parse", "--show-toplevel"]).ok_or("not inside a git repository")?;
     let root = PathBuf::from(root);
-    let head = git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"])
-        .ok_or("this repository has no commits yet")?;
+    git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"]).ok_or(NO_COMMITS)?;
     // Before anything that reads objects: in a partial clone, reading one it
     // lacks fetches it.
     if git_text(&root, &["rev-parse", "--is-shallow-repository"]).as_deref() == Some("true") {
@@ -471,75 +472,101 @@ pub fn capture(cwd: &Path) -> Result<Checkout, String> {
                 .into(),
         );
     }
-    if has_gitlink(&root)? || root.join(".gitmodules").exists() {
+    refuse_unsupported(&root)?;
+    Ok(Repo { root })
+}
+
+/// Refuses submodules and Git LFS, by what is checked out now.
+fn refuse_unsupported(root: &Path) -> Result<(), String> {
+    if has_gitlink(root)? || root.join(".gitmodules").exists() {
         return Err(
             "this repository uses submodules, which visdom cannot carry to a remote session".into(),
         );
     }
-    if uses_lfs(&root)? {
+    if uses_lfs(root)? {
         return Err(
             "this repository uses Git LFS, which visdom cannot carry to a remote session".into(),
         );
     }
-    // Before anything else is read: a change from here on shows when it is
-    // taken again once the checkout is packed.
-    let WorkTree {
-        fingerprint,
-        untracked,
-        unmerged,
-        nested,
-    } = work_tree(&root)?;
-    if unmerged {
-        return Err(unresolved(&root));
+    Ok(())
+}
+
+/// Reads the checkout `cwd` is in: [`open`], then [`Repo::capture`].
+pub fn capture(cwd: &Path) -> Result<Checkout, String> {
+    open(cwd)?.capture()
+}
+
+impl Repo {
+    /// Reads the checkout: HEAD, the branch and its upstream, the changes
+    /// not committed and the untracked files. Refuses a checkout with
+    /// conflicts not resolved yet (the state git keeps of them does not
+    /// travel) and one with an untracked repository inside it (packed, it
+    /// would be an empty folder).
+    pub fn capture(&self) -> Result<Checkout, String> {
+        let root = self.root.clone();
+        // Before anything else is read: a change from here on shows when it
+        // is taken again once the checkout is packed.
+        let WorkTree {
+            fingerprint,
+            untracked,
+            unmerged,
+            nested,
+        } = work_tree(&root)?;
+        if unmerged {
+            return Err(unresolved(&root));
+        }
+        // Another branch may have been checked out since `open`.
+        refuse_unsupported(&root)?;
+        if let Some(nested) = nested.first() {
+            return Err(format!(
+                "{} is a git repository inside this one, which visdom cannot carry to a remote \
+                 session; ignore it or move it out",
+                shown_path(nested)
+            ));
+        }
+        let head = git_text(&root, &["rev-parse", "--verify", "-q", "HEAD"]).ok_or(NO_COMMITS)?;
+        // Whole, not `--short`: that says `heads/<branch>` when a tag has the
+        // branch's name.
+        let branch = git_text(&root, &["symbolic-ref", "-q", "HEAD"])
+            .and_then(|head| head.strip_prefix("refs/heads/").map(str::to_string));
+        let upstream = git_text(
+            &root,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        );
+        let ahead = upstream
+            .as_ref()
+            .and_then(|_| git_text(&root, &["rev-list", "--count", "@{u}..HEAD"]))
+            .and_then(|n| n.parse().ok());
+        // The branch's remote, else `origin`: a branch tracking a local one
+        // (`.`) or a remote since removed has no URL of its own.
+        let remote_url = branch
+            .as_ref()
+            .and_then(|b| git_text(&root, &["config", &format!("branch.{b}.remote")]))
+            .and_then(|r| git_text(&root, &["remote", "get-url", &r]))
+            .or_else(|| git_text(&root, &["remote", "get-url", "origin"]))
+            .map(|u| without_credentials(&u).ok_or(REMOTE_CREDENTIALS))
+            .transpose()?;
+        // Against the commit read above, not HEAD, which may have moved since.
+        let changed = split_z(&git_run(
+            &root,
+            &[&DIFF[..], &["--name-only", "-z", &head]].concat(),
+        )?);
+        Ok(Checkout {
+            root,
+            branch,
+            head,
+            remote_url,
+            upstream,
+            ahead,
+            changed,
+            untracked,
+            fingerprint,
+        })
     }
-    if let Some(nested) = nested.first() {
-        return Err(format!(
-            "{} is a git repository inside this one, which visdom cannot carry to a remote \
-             session; ignore it or move it out",
-            shown_path(nested)
-        ));
-    }
-    // Whole, not `--short`: that says `heads/<branch>` when a tag has the
-    // branch's name.
-    let branch = git_text(&root, &["symbolic-ref", "-q", "HEAD"])
-        .and_then(|head| head.strip_prefix("refs/heads/").map(str::to_string));
-    let upstream = git_text(
-        &root,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-    );
-    let ahead = upstream
-        .as_ref()
-        .and_then(|_| git_text(&root, &["rev-list", "--count", "@{u}..HEAD"]))
-        .and_then(|n| n.parse().ok());
-    // The branch's remote, else `origin`: a branch tracking a local one
-    // (`.`) or a remote since removed has no URL of its own.
-    let remote_url = branch
-        .as_ref()
-        .and_then(|b| git_text(&root, &["config", &format!("branch.{b}.remote")]))
-        .and_then(|r| git_text(&root, &["remote", "get-url", &r]))
-        .or_else(|| git_text(&root, &["remote", "get-url", "origin"]))
-        .map(|u| without_credentials(&u).ok_or(REMOTE_CREDENTIALS))
-        .transpose()?;
-    // Against the commit read above, not HEAD, which may have moved since.
-    let changed = split_z(&git_run(
-        &root,
-        &[&DIFF[..], &["--name-only", "-z", &head]].concat(),
-    )?);
-    Ok(Checkout {
-        root,
-        branch,
-        head,
-        remote_url,
-        upstream,
-        ahead,
-        changed,
-        untracked,
-        fingerprint,
-    })
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
@@ -956,6 +983,21 @@ pub(super) mod tests {
             capture(p).unwrap_err(),
             "this repository uses submodules, which visdom cannot carry to a remote session"
         );
+    }
+
+    #[test]
+    fn what_was_checked_out_since_it_was_opened_is_refused_too() {
+        let dir = repo();
+        let opened = open(dir.path()).unwrap();
+        fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        fs::write(dir.path().join("a.bin"), "x").unwrap();
+        run(dir.path(), &["-c", "filter.lfs.clean=cat", "add", "."]);
+        assert_eq!(opened.capture().unwrap_err(), LFS_REFUSAL);
+        run(dir.path(), &["rm", "-q", "-f", ".gitattributes", "a.bin"]);
+        opened.capture().unwrap();
+        fs::write(dir.path().join(".gitmodules"), "[submodule \"s\"]\n").unwrap();
+        let err = opened.capture().unwrap_err();
+        assert!(err.contains("uses submodules"), "{err}");
     }
 
     const LFS_REFUSAL: &str =

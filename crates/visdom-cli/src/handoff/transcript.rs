@@ -155,7 +155,13 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// conversation to resume.
 fn read(folder: &Path, id: String) -> Result<Transcript, String> {
     let jsonl = folder.join(format!("{id}.jsonl"));
-    let cannot_read = |e: io::Error| format!("cannot read {}: {e}", jsonl.display());
+    let cannot_read = |e: io::Error| {
+        format!(
+            "cannot read {}: {}",
+            shown_path(&jsonl),
+            crate::remote::shown(&e.to_string())
+        )
+    };
     if is_symlink(&jsonl) {
         return Err(linked(&jsonl));
     }
@@ -181,6 +187,17 @@ fn read(folder: &Path, id: String) -> Result<Transcript, String> {
         title,
         size,
     })
+}
+
+impl Transcript {
+    /// The same session's transcript read again: what [`find`] read of it
+    /// may be out of date by the time it is packed.
+    pub fn read_again(&self) -> Result<Transcript, String> {
+        read(
+            self.jsonl.parent().unwrap_or(Path::new("")),
+            self.id.clone(),
+        )
+    }
 }
 
 fn is_symlink(path: &Path) -> bool {
@@ -238,17 +255,17 @@ fn is_session_id(id: &str) -> bool {
 
 /// What one pass over a transcript's records tells.
 #[derive(Debug, Default)]
-struct Records {
+pub(super) struct Records {
     /// The last `ai-title` record's title.
-    title: Option<String>,
-    size: u64,
+    pub title: Option<String>,
+    pub size: u64,
     /// Whether any record is there whole, its newline included.
     complete: bool,
 }
 
 /// Reads a transcript a line at a time: a long session's is not held in
 /// memory whole. Only lines that mention `"ai-title"` are parsed.
-fn records(transcript: fs::File) -> io::Result<Records> {
+pub(super) fn records(transcript: impl io::Read) -> io::Result<Records> {
     let mut reader = BufReader::new(transcript);
     let (mut found, mut line) = (Records::default(), Vec::new());
     loop {
@@ -455,6 +472,27 @@ mod tests {
             let err = find(d.path(), cwd, None).unwrap_err();
             assert!(err.contains("nothing recorded yet"), "{body:?}: {err}");
         }
+    }
+
+    #[test]
+    fn read_again_gives_the_same_session_as_it_is_now() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/w/repo");
+        let jsonl = session(d.path(), cwd, "abc", "{}\n", 10);
+        let found = find(d.path(), cwd, None).unwrap();
+        // A newer session meanwhile, and this one written to.
+        session(d.path(), cwd, "abd", "{}\n", 0);
+        let body = "{}\n{\"type\":\"ai-title\",\"aiTitle\":\"Later\"}\n";
+        fs::write(&jsonl, body).unwrap();
+        fs::create_dir(jsonl.with_extension("")).unwrap();
+        let again = found.read_again().unwrap();
+        assert_eq!(again.id, "abc");
+        assert_eq!(again.jsonl, jsonl);
+        assert_eq!(again.title.as_deref(), Some("Later"));
+        assert_eq!(again.size, body.len() as u64);
+        assert_eq!(again.side_dir, Some(jsonl.with_extension("")));
+        fs::remove_file(&jsonl).unwrap();
+        assert!(found.read_again().unwrap_err().contains("cannot read"));
     }
 
     #[test]
