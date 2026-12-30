@@ -1108,8 +1108,8 @@ Nothing is written to the repository, its refs or its remote. The remote session
 repository's own path: a resumed Claude Code session reuses the absolute paths in its history,
 so the code has to be where they point. A path the Orchestrator refuses is refused here before
 anything is sent: under `/tmp`, `/home/node` (the pod's home), `/home` itself, a system directory
-(`/bin`, `/etc`, `/usr`, `/var`, …), `/workspace` or `/project-workspace`, or longer than 200
-bytes. Push from a checkout at another path then.
+(`/bin`, `/etc`, `/usr`, `/var`, …), `/work` (the pod's inputs and outputs), `/workspace` or
+`/project-workspace`, or longer than 200 bytes. Push from a checkout at another path then.
 
 Also refused before anything is sent: a folder outside a git repository, a repository without
 commits, one with submodules (`.gitmodules`) or Git LFS (`filter=lfs` in `.gitattributes`), and

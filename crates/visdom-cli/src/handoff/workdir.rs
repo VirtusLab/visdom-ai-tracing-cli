@@ -7,6 +7,7 @@ const WORKDIR_MAX_BYTES: usize = 200;
 const RESERVED_ROOTS: &[&str] = &[
     "workspace",
     "project-workspace",
+    "work",
     "bin",
     "boot",
     "dev",
@@ -142,6 +143,8 @@ mod tests {
             "/private/tmp/r",
             "/Users/me/Ünï",
             "/homework/x",
+            "/workspaces/repo",
+            "/Users/me/work",
         ] {
             assert!(validate_workdir(ok).is_ok(), "{ok}");
         }
@@ -156,6 +159,8 @@ mod tests {
             "/Users/./me",
             "/workspace/ns",
             "/project-workspace",
+            "/work",
+            "/work/outputs",
             "/usr/local/x",
             "/etc",
             "/tmp/x",
