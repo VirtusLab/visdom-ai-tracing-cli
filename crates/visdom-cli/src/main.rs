@@ -1242,7 +1242,7 @@ fn init_gateway(
     if sources.project.is_none() || (for_workspace && !workspace_names_project) {
         // The only project open today: written down, so that being given
         // access to another one later does not leave the choice open.
-        save_project(&plan.project.slug);
+        save_project(&plan.project_setting);
         sources.project = Some(format!(
             "project under [gateway] in {}",
             project_file.display()
@@ -1471,7 +1471,10 @@ fn remote_command(runtime: &tokio::runtime::Runtime, command: RemoteCommand) -> 
     match done {
         Ok(code) => exit(code),
         Err(e) => {
-            interactive::say(&format!("visdom {name}: {}", e.message()));
+            interactive::say(&format!(
+                "visdom {name}: {}",
+                remote::printable_lines(e.message())
+            ));
             exit(e.exit_code())
         }
     }
