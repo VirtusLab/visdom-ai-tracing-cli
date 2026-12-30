@@ -842,6 +842,7 @@ pub async fn plan_gateway(
     Ok(GatewayPlan {
         console_url,
         llm_url: settings.llm_url,
+        project_setting: gateway::saved_project(&project, &open).to_string(),
         project,
         subscription_traffic: settings.subscription_traffic,
     })

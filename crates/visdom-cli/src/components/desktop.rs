@@ -938,6 +938,7 @@ mod tests {
         GatewayPlan {
             console_url: "https://console.example".into(),
             llm_url: "https://llm.example/v1".into(),
+            project_setting: "payments".into(),
             project: crate::gateway::OpenProject {
                 id: "p-1".into(),
                 slug: "payments".into(),

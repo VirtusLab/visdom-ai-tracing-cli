@@ -17,7 +17,7 @@ use tracevault_cli::commands::auth::{Held, NoToken, TokenOutput};
 use crate::config::{RepoConfig, UserConfig};
 use crate::desktop::percent_encode;
 use crate::doctor::Environment;
-use crate::gateway::{account_of, parse, pick_named, NamedProject};
+use crate::gateway::{parse, pick_named, NamedProject};
 
 /// The audience the Orchestrator requires in a token (its
 /// `VP_OIDC_AUDIENCE`, `orchestrator` in its Helm chart). It checks `aud`
@@ -39,7 +39,7 @@ pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// A token with less than this left is refreshed first. It has to last for
 /// the call it is read for, not for a whole command: a realm's tokens may live
 /// five minutes only, and asking for more would refresh every one of them.
-/// Before a call made long after, [`Orchestrator::logged_in_again`].
+/// Each call reads the login again ([`Orchestrator::bearer`]).
 const MIN_TOKEN_SECONDS: i64 = 60;
 
 /// The Orchestrator's own rules for a session's folder (`workdir`).
@@ -155,13 +155,29 @@ pub struct Orchestrator {
 }
 
 /// Where [`connect`] read the login, and the Visdom instance (its
-/// `server_url`) and account that login was for.
-#[derive(Clone)]
+/// `server_url`) that login was for.
 struct LoginSource {
     cwd: std::path::PathBuf,
     server_url: String,
-    /// As [`account_of`] tells it; empty when it cannot.
-    account: String,
+}
+
+/// Whose token it is: its issuer, and the first claim it carries that names
+/// a person. `None` when none does, or the token cannot be read.
+fn identity(token: &str) -> Option<(Option<String>, &'static str, String)> {
+    let claims = tracevault_cli::oidc::unverified_claims(token)?;
+    let text = |key: &str| {
+        let value = claims.get(key)?.as_str()?;
+        (!value.is_empty()).then(|| value.to_string())
+    };
+    ["sub", "preferred_username", "email"]
+        .into_iter()
+        .find_map(|key| Some((text("iss"), key, text(key)?)))
+}
+
+/// Whether the token `now` is of the account `began` was: the same token, or
+/// one that names the same person. Tokens that do not tell are not.
+fn same_account(began: &str, now: &str) -> bool {
+    began == now || matches!((identity(began), identity(now)), (Some(a), Some(b)) if a == b)
 }
 
 /// A call that did not succeed: the message, and the status and the
@@ -249,42 +265,43 @@ impl Orchestrator {
         }
     }
 
-    /// This Orchestrator with the developer's login read again, as
-    /// [`connect`] reads it (refreshed when it is about to expire): for a
-    /// call made long after connecting, when the token it began with may
-    /// have expired. One not made by [`connect`] keeps its token.
+    /// The token to send now: the developer's login read again, as
+    /// [`connect`] read it (refreshed when it is about to expire), as a
+    /// question, a pod's start or an upload may have outlasted the token the
+    /// command began with. The one given, when not made by [`connect`].
     ///
     /// A login made meanwhile to another Visdom instance is refused, and
     /// nothing is sent with it: its token is not this Orchestrator's to see.
-    /// So is one of another account: what was shown and confirmed (the
-    /// session's folder, say) was the first one's.
-    pub async fn logged_in_again(&self) -> Result<Orchestrator, String> {
-        let Some(from) = &self.login_from else {
-            return Ok(Orchestrator::new(&self.base, &self.token));
-        };
-        let login = checked_login(&from.cwd).await?;
+    /// So is one not known to be of the same account: what was shown and
+    /// confirmed (the session's folder, say) was the first one's.
+    pub async fn bearer(&self) -> Result<String, String> {
+        match &self.login_from {
+            None => Ok(self.token.clone()),
+            Some(from) => self.renewed(from, checked_login(&from.cwd).await?),
+        }
+    }
+
+    /// The token of `login`, when it may take the place of the one this
+    /// began with.
+    fn renewed(&self, from: &LoginSource, login: TokenOutput) -> Result<String, String> {
         if !tracevault_cli::credentials::same_server(&login.server_url, &from.server_url) {
             return Err(changed_instance(&from.server_url, &login.server_url));
         }
-        // An account that can no longer be told is not known to be the same.
-        if account_of(&login.token) != from.account {
+        if !same_account(&self.token, &login.token) {
             return Err(
-                "your Visdom login changed to another account since this command began: run it \
-                 again to go on as that account"
+                "your Visdom login changed since this command began, to another account or to \
+                 one that cannot be told to be the same: run it again to go on with that login"
                     .to_string(),
             );
         }
-        Ok(Orchestrator {
-            login_from: Some(from.clone()),
-            ..Orchestrator::new(&self.base, &login.token)
-        })
+        Ok(login.token)
     }
 
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
 
-    /// Sends `request` with the token, and gives the answer's body when it
+    /// Sends `request` with the token ([`Orchestrator::bearer`]), and gives the answer's body when it
     /// is a success. `step` names what was being done, so that an error
     /// says where it happened.
     async fn send(
@@ -293,8 +310,13 @@ impl Orchestrator {
         timeout: Duration,
         request: reqwest::RequestBuilder,
     ) -> Result<String, Failure> {
+        let token = self.bearer().await.map_err(|message| Failure {
+            status: None,
+            code: None,
+            message,
+        })?;
         let response = request
-            .bearer_auth(&self.token)
+            .bearer_auth(token)
             .timeout(timeout)
             .send()
             .await
@@ -359,7 +381,8 @@ impl Orchestrator {
         &self.base
     }
 
-    /// The bearer token, for the terminal WebSocket.
+    /// The token it was made with: for what it says of the developer, not to
+    /// be sent ([`Orchestrator::bearer`]).
     pub fn token(&self) -> &str {
         &self.token
     }
@@ -667,7 +690,6 @@ pub fn connect(
         login_from: Some(LoginSource {
             cwd: env.cwd.clone(),
             server_url: login.server_url.clone(),
-            account: account_of(&login.token),
         }),
         ..Orchestrator::new(&url, &login.token)
     })
@@ -741,7 +763,8 @@ pub fn pick_project(configured: Option<&str>, projects: &[Project]) -> Result<Pr
     )
 }
 
-/// The agent to use: the one asked for (its name or id), else the only one.
+/// The agent to use: the one asked for (its id, else its name), else the only
+/// one.
 /// Otherwise the error names what to choose from.
 pub fn pick_agent(
     wanted: Option<&str>,
@@ -752,7 +775,8 @@ pub fn pick_agent(
     if let Some(wanted) = wanted.map(str::trim).filter(|w| !w.is_empty()) {
         return agents
             .iter()
-            .find(|a| a.name == wanted || a.id == wanted)
+            .find(|a| a.id == wanted)
+            .or_else(|| agents.iter().find(|a| a.name == wanted))
             .cloned()
             .ok_or_else(|| {
                 if agents.is_empty() {
@@ -1495,6 +1519,74 @@ mod tests {
         "ai-gateway",
         "account",
     ];
+
+    #[test]
+    fn a_login_read_again_is_taken_only_as_the_same_account() {
+        let began =
+            |claims: &serde_json::Value| Orchestrator::new("http://o", &jwt(claims.clone()));
+        let from = LoginSource {
+            cwd: "/".into(),
+            server_url: "https://cp.example.com/".into(),
+        };
+        let sub = serde_json::json!({"iss": "i", "sub": "a", "email": "a@x.com", "exp": 1});
+        let user = serde_json::json!({"iss": "i", "preferred_username": "ann", "exp": 1});
+        let email = serde_json::json!({"email": "a@x.com", "exp": 1});
+        let nobody = serde_json::json!({"iss": "i", "exp": 1});
+        let with = |claims: &serde_json::Value, key: &str, value: serde_json::Value| {
+            let mut claims = claims.clone();
+            claims[key] = value;
+            claims
+        };
+        for (first, then, taken) in [
+            (&sub, with(&sub, "exp", 2.into()), true),
+            // An account may change its email.
+            (&sub, with(&sub, "email", "b@x.com".into()), true),
+            (&sub, with(&sub, "sub", "b".into()), false),
+            (&sub, with(&sub, "iss", "j".into()), false),
+            (&sub, email.clone(), false),
+            (&user, with(&user, "exp", 2.into()), true),
+            (
+                &user,
+                with(&user, "preferred_username", "bob".into()),
+                false,
+            ),
+            (&email, with(&email, "exp", 2.into()), true),
+            (&email, with(&email, "email", "b@x.com".into()), false),
+            // Nothing tells whose it is: only the very same token.
+            (&nobody, nobody.clone(), true),
+            (&nobody, with(&nobody, "exp", 2.into()), false),
+        ] {
+            let token = jwt(then.clone());
+            let got = began(first).renewed(&from, login(token.clone(), "session"));
+            match got {
+                Ok(renewed) => assert!(taken && renewed == token, "{first} {then}"),
+                Err(e) => assert!(
+                    !taken && e.contains("another account"),
+                    "{first} {then}: {e}"
+                ),
+            }
+        }
+        let mut elsewhere = login(jwt(sub.clone()), "session");
+        elsewhere.server_url = "https://other.example.com".into();
+        let err = began(&sub).renewed(&from, elsewhere).unwrap_err();
+        assert!(err.contains("another Visdom instance"), "{err}");
+    }
+
+    #[test]
+    fn an_agents_id_comes_before_anothers_name() {
+        let named_like_it = Agent {
+            id: "A2".into(),
+            name: "A1".into(),
+            ..coder()
+        };
+        let alpha = project("P1", "alpha", "Alpha");
+        for agents in [
+            [coder(), named_like_it.clone()],
+            [named_like_it.clone(), coder()],
+        ] {
+            assert_eq!(pick_agent(Some("A1"), &alpha, &agents).unwrap(), coder());
+        }
+    }
 
     #[test]
     fn a_login_for_the_orchestrator_is_taken() {
