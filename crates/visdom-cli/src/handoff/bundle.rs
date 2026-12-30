@@ -26,7 +26,7 @@ use flate2::Compression;
 
 use super::checkout::{fingerprint, git_run, git_stream, is_captured, shown_path, Checkout};
 use super::transcript::{linked, open_regular, records, Transcript};
-use crate::remote::shown;
+use crate::text::shown;
 
 pub const MAX_BUNDLE_BYTES: u64 = 25 * 1024 * 1024;
 
@@ -664,7 +664,6 @@ mod tests {
         capture,
         tests::{patch, repo, run},
     };
-    use super::super::transcript::complete_lines;
     use super::*;
     use std::io::Read;
     use std::process::Command;
@@ -863,7 +862,10 @@ mod tests {
         assert_eq!(m["claude"]["session_id"], "sess-1");
         assert_eq!(m["claude"]["original_cwd"], cwd.to_string_lossy().as_ref());
         assert_eq!(m["claude"]["repo_root"], c.root.to_string_lossy().as_ref());
-        assert_eq!(get(&entries, "claude/sess-1.jsonl"), complete_lines(src));
+        assert_eq!(
+            get(&entries, "claude/sess-1.jsonl"),
+            b"{\"a\":1}\n{\"b\":2}\n"
+        );
         assert_eq!(get(&entries, "git/worktree.patch"), patch(&c));
 
         let clone = clone_repo_bundle(&entries, p, out.path());

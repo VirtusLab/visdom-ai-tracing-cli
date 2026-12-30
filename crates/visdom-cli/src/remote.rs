@@ -9,14 +9,14 @@
 //! directly, so that a session that has ended says so. `visdom remote
 //! attach` resolves its id the same way ([`session_id`]).
 
-use std::io::{BufRead, Write};
-
 use chrono::{DateTime, Utc};
 
 use crate::doctor::Environment;
 #[cfg(unix)]
 use crate::interactive::say;
+use crate::interactive::{confirm_on_terminal, consent, Consent};
 use crate::orchestrator::{self, Orchestrator, RemoteSession};
+use crate::text::{as_argument, named, shown};
 
 /// The fewest characters of an id `visdom remote ps` shows; more when it
 /// takes more to tell two sessions apart.
@@ -104,51 +104,6 @@ fn age_since(created_at: &str, now: DateTime<Utc>) -> String {
         .unwrap_or_else(|_| "-".to_string())
 }
 
-/// Text from elsewhere (a session's title, a file name) as printed on a
-/// terminal: text with a control character (an escape sequence, a carriage
-/// return, a newline) is quoted and escaped, so that it can neither steer
-/// the terminal nor pass for other lines. JSON output keeps the text as it
-/// is.
-pub fn shown(text: &str) -> String {
-    if text.chars().any(char::is_control) {
-        format!("{text:?}")
-    } else {
-        text.to_string()
-    }
-}
-
-/// A session's id as an argument in a command to copy: quoted for the shell
-/// when it holds anything but what an id is made of, for it may come from the
-/// server.
-pub fn as_argument(id: &str) -> String {
-    let id = shown(id);
-    if !id.is_empty()
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
-    {
-        id
-    } else {
-        format!("'{}'", id.replace('\'', r"'\''"))
-    }
-}
-
-/// `text`, which may be several lines, as printed on a terminal: every
-/// control character but the line breaks is escaped. For what is put
-/// together from parts that should each be [`shown`] already: one that is
-/// not still cannot steer the terminal.
-pub fn printable_lines(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() && c != '\n' {
-            out.extend(c.escape_debug());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// `visdom remote ps`: one row per session, the title last as it may hold
 /// spaces.
 pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
@@ -173,10 +128,7 @@ pub fn ps_table(sessions: &[RemoteSession], now: DateTime<Utc>) -> String {
     };
     let mut out = row("ID", "PROJECT", "STATE", "ATTACHED", "AGE", "TITLE");
     for (i, s) in sessions.iter().enumerate() {
-        let title = match s.title.as_deref().map(str::trim) {
-            Some(t) if !t.is_empty() => shown(t),
-            _ => "-".to_string(),
-        };
+        let title = named(s.title.as_deref()).map_or_else(|| "-".to_string(), shown);
         out.push_str(&row(
             &ids[i],
             &projects[i],
@@ -220,7 +172,7 @@ pub fn resolve(active: &[RemoteSession], wanted: &str) -> Result<String, String>
         return Err("you have no active remote session".to_string());
     }
     let short = short_ids(active);
-    let named = |which: &[usize]| {
+    let listed = |which: &[usize]| {
         which
             .iter()
             .map(|&i| shown(&short[i]))
@@ -235,7 +187,7 @@ pub fn resolve(active: &[RemoteSession], wanted: &str) -> Result<String, String>
             _ => Err(format!(
                 "{} remote sessions are active ({}): say which one",
                 active.len(),
-                named(&all)
+                listed(&all)
             )),
         };
     }
@@ -250,11 +202,11 @@ pub fn resolve(active: &[RemoteSession], wanted: &str) -> Result<String, String>
         [] => Err(format!(
             "no active remote session's id starts with {wanted:?}; the active ones are: {} \
              (see `visdom remote ps`)",
-            named(&all)
+            listed(&all)
         )),
         _ => Err(format!(
             "{wanted:?} is the start of more than one remote session's id ({}): give more of it",
-            named(&matches)
+            listed(&matches)
         )),
     }
 }
@@ -302,85 +254,31 @@ pub async fn stop_target(
     Ok((id, title))
 }
 
-/// Whether stopping may go ahead without asking.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Consent {
-    /// `--yes`.
-    Given,
-    /// Ask on the terminal first.
-    Ask,
-}
-
 /// What `visdom remote stop` says when it has nobody to ask.
 pub const STOP_NEEDS_TERMINAL: &str = "stopping a remote session asks first, and there is no \
                                        terminal to ask on: pass --yes to stop it without asking";
+
+/// Whether `visdom remote stop` may go ahead ([`consent`]); a usage error
+/// when it may neither ask nor go without.
+fn stop_consent(yes: bool, terminal: bool) -> Result<Consent, RemoteError> {
+    consent(yes, terminal).ok_or_else(|| RemoteError::Usage(STOP_NEEDS_TERMINAL.to_string()))
+}
 
 /// What `visdom remote stop` says when given a blank id.
 pub const STOP_NEEDS_ID: &str =
     "say which remote session to stop: give its id, or the start of it, as `visdom remote ps` \
      shows it";
 
-/// `--yes` goes ahead without asking; otherwise there must be a terminal to
-/// ask on, or it is a usage error saying `usage`. Decided before anything is
-/// sent.
-pub fn consent(yes: bool, terminal: bool, usage: &str) -> Result<Consent, RemoteError> {
-    match (yes, terminal) {
-        (true, _) => Ok(Consent::Given),
-        (false, true) => Ok(Consent::Ask),
-        (false, false) => Err(RemoteError::Usage(usage.to_string())),
-    }
-}
-
-/// Asks `question` on `out`, followed by `[y/N]`, and reads the answer from
-/// `input`: `y` or `yes` (any case) is yes; anything else, or the end of
-/// input, is no.
-pub fn confirm(question: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> bool {
-    let _ = write!(out, "{question} [y/N] ");
-    let _ = out.flush();
-    let mut answer = String::new();
-    match input.read_line(&mut answer) {
-        Ok(0) | Err(_) => {
-            let _ = writeln!(out);
-            false
-        }
-        Ok(_) => matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
-    }
-}
-
-/// [`confirm`] on the terminal: the question on stderr, the answer from
-/// stdin.
-pub fn confirm_on_terminal(question: &str) -> bool {
-    confirm(
-        question,
-        &mut std::io::stdin().lock(),
-        &mut std::io::stderr(),
-    )
-}
-
-/// The question [`ask_stop`] asks.
+/// The question [`ask_stop_on_terminal`] asks.
 fn stop_question(id: &str, title: Option<&str>) -> String {
-    let title = title
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
+    let title = named(title)
         .map(|t| format!(" ({})", shown(t)))
         .unwrap_or_default();
     let id = shown(id);
     format!("Stop remote session {id}{title}? Its pod is stopped and the session ends.")
 }
 
-/// Asks on `out` whether to stop session `id` and reads the answer from
-/// `input`, as [`confirm`] does.
-pub fn ask_stop(
-    id: &str,
-    title: Option<&str>,
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-) -> bool {
-    confirm(&stop_question(id, title), input, out)
-}
-
-/// [`ask_stop`] on the terminal: the question on stderr, the answer from
-/// stdin.
+/// Asks on the terminal whether to stop session `id`.
 pub fn ask_stop_on_terminal(id: &str, title: Option<&str>) -> bool {
     confirm_on_terminal(&stop_question(id, title))
 }
@@ -423,7 +321,7 @@ pub fn stop(
     if wanted.trim().is_empty() {
         return Err(RemoteError::Usage(STOP_NEEDS_ID.to_string()));
     }
-    let consent = consent(yes, terminal, STOP_NEEDS_TERMINAL)?;
+    let consent = stop_consent(yes, terminal)?;
     let orchestrator = orchestrator::connect(env, runtime)?;
     let (id, title) = runtime.block_on(stop_target(&orchestrator, wanted))?;
     if consent == Consent::Ask && !ask(&id, title.as_deref()) {
@@ -560,6 +458,7 @@ pub fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interactive::confirm;
     use crate::test_http::MockServer;
 
     const FULL_ID: &str = "01a2563d-14c1-7483-b52c-4197d64c6f3a";
@@ -781,19 +680,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_id_in_a_command_to_copy_is_one_word_to_the_shell() {
-        assert_eq!(as_argument(FULL_ID), FULL_ID);
-        for id in ["", "a b", "$(touch x)", "`x`;y", "it's", "\n$(x)", "a\"b"] {
-            let output = std::process::Command::new("sh")
-                .args(["-c", &format!("printf '%s|' {}", as_argument(id))])
-                .output()
-                .unwrap();
-            let words = String::from_utf8(output.stdout).unwrap();
-            assert_eq!(words, format!("{}|", shown(id)), "{id:?}");
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn what_the_server_named_is_escaped_when_an_attach_ends() {
@@ -884,21 +770,21 @@ mod tests {
 
     #[test]
     fn stopping_without_a_terminal_or_yes_is_a_usage_error() {
-        let consent = |yes, terminal| consent(yes, terminal, STOP_NEEDS_TERMINAL);
-        let err = consent(false, false).unwrap_err();
+        let err = stop_consent(false, false).unwrap_err();
         assert!(matches!(err, RemoteError::Usage(_)), "{err:?}");
         assert!(err.message().contains("--yes"), "{err:?}");
         assert_eq!(err.exit_code(), 2);
-        assert_eq!(consent(true, false), Ok(Consent::Given));
-        assert_eq!(consent(true, true), Ok(Consent::Given));
-        assert_eq!(consent(false, true), Ok(Consent::Ask));
+        assert_eq!(stop_consent(true, false), Ok(Consent::Given));
+        assert_eq!(stop_consent(true, true), Ok(Consent::Given));
+        assert_eq!(stop_consent(false, true), Ok(Consent::Ask));
     }
 
     #[test]
     fn the_question_is_no_unless_answered_yes() {
         let ask = |input: &str| {
             let mut out = Vec::new();
-            let yes = ask_stop("0194a", Some("fix it"), &mut input.as_bytes(), &mut out);
+            let question = stop_question("0194a", Some("fix it"));
+            let yes = confirm(&question, &mut input.as_bytes(), &mut out);
             (yes, String::from_utf8(out).unwrap())
         };
         let (yes, out) = ask("y\n");
@@ -912,11 +798,7 @@ mod tests {
         assert!(!ask("n\n").0);
         assert!(!ask("maybe\n").0);
         assert!(!ask("").0);
-        let mut out = Vec::new();
-        ask_stop("0194a", None, &mut "y\n".as_bytes(), &mut out);
-        assert!(String::from_utf8(out)
-            .unwrap()
-            .starts_with("Stop remote session 0194a? "));
+        assert!(stop_question("0194a", None).starts_with("Stop remote session 0194a? "));
     }
 
     #[test]

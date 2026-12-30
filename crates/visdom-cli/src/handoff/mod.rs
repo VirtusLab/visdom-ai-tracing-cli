@@ -8,3 +8,4 @@
 pub mod bundle;
 pub mod checkout;
 pub mod transcript;
+pub mod workdir;

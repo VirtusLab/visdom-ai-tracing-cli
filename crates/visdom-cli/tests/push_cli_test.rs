@@ -9,84 +9,17 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::http::MockServer;
-use common::{stderr, stdout, Sandbox};
+use common::handoff::{checkout_under, parent, routes, AGENTS, CREATE, PROJECTS, UPLOAD};
+use common::http::{jwt, MockServer};
+use common::{orchestrator_token, pty, stderr, stdout, wait_for, Sandbox};
 use tempfile::TempDir;
-
-const PROJECTS: &str = "GET /api/v1/projects";
-const AGENTS: &str = "GET /api/v1/agents?project_id=P1&mode=agent";
-const UPLOAD: &str = "POST /api/v1/projects/P1/attachments?private=true";
-const CREATE: &str = "POST /api/v1/projects/P1/chat_sessions";
 
 const CHAT: &str = "0194aaaa-1111-7000-8000-000000000001";
 const SESSION: &str = "5f0c1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b";
 const OTHER_SESSION: &str = "9e8d7c6b-5a49-4382-a1b0-c9d8e7f6a5b4";
 
-/// An unsigned JWT whose payload is `claims`.
-fn jwt(claims: serde_json::Value) -> String {
-    use base64::Engine;
-    let encode = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
-    format!(
-        "{}.{}.sig",
-        encode(br#"{"alg":"RS256"}"#),
-        encode(claims.to_string().as_bytes())
-    )
-}
-
-/// The token of a login the Orchestrator takes.
-fn orchestrator_token() -> String {
-    jwt(serde_json::json!({"aud": ["control-plane", "orchestrator"], "sub": "dev"}))
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .args(["-c", "user.name=Dev", "-c", "user.email=dev@example.com"])
-        .args(["-c", "commit.gpgsign=false"])
-        .args(args)
-        .current_dir(dir)
-        .status()
-        .unwrap();
-    assert!(status.success(), "git {args:?}");
-}
-
-/// A folder to make repositories in whose path the Orchestrator takes for a
-/// session: it refuses `/tmp`, where Linux keeps temporary directories, and
-/// more. The build's own temporary folder, unless the build itself is in
-/// such a place.
-fn parent() -> PathBuf {
-    let build = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let candidates = [Some(build), home, Some("/mnt".into()), Some("/".into())];
-    candidates
-        .into_iter()
-        .flatten()
-        .filter_map(|dir| dir.canonicalize().ok())
-        .find(|dir| {
-            let repo = dir.join("push-123456");
-            visdom_cli::orchestrator::validate_workdir(&repo.to_string_lossy()).is_ok()
-                && tempfile::tempdir_in(dir).is_ok()
-        })
-        .expect("a folder whose path the Orchestrator takes")
-}
-
-/// A repository with one commit on `main`, a file changed since and an
-/// untracked file, in a new folder in `parent`.
-fn checkout_under(parent: &Path) -> TempDir {
-    let repo = tempfile::Builder::new()
-        .prefix("push-")
-        .tempdir_in(parent)
-        .unwrap();
-    git(repo.path(), &["init", "-q", "-b", "main"]);
-    fs::write(repo.path().join("lib.rs"), "fn a() {}\n").unwrap();
-    git(repo.path(), &["add", "lib.rs"]);
-    git(repo.path(), &["commit", "-q", "-m", "first"]);
-    fs::write(repo.path().join("lib.rs"), "fn a() { b() }\n").unwrap();
-    fs::write(repo.path().join("notes.txt"), "to do\n").unwrap();
-    repo
-}
-
 fn checkout() -> TempDir {
-    checkout_under(&parent())
+    checkout_under(&parent(), "push-")
 }
 
 /// Claude Code's folder name for a working directory.
@@ -120,27 +53,6 @@ fn orchestrator(created: &str) -> MockServer {
     MockServer::start(&routes(created))
 }
 
-fn routes(created: &str) -> [(&str, u16, &str); 4] {
-    [
-        (
-            PROJECTS,
-            200,
-            r#"[{"id":"P1","slug":"alpha","name":"Alpha"}]"#,
-        ),
-        (
-            AGENTS,
-            200,
-            r#"[{"id":"A1","name":"coder","version":3,"driver":"claude-code"}]"#,
-        ),
-        (
-            UPLOAD,
-            200,
-            r#"{"kind":"file","storage_ref":"ATT1","filename":"handoff.tar.gz"}"#,
-        ),
-        (CREATE, 201, created),
-    ]
-}
-
 fn created() -> String {
     format!(r#"{{"id":"{CHAT}","title":"t"}}"#)
 }
@@ -155,27 +67,6 @@ fn push(sb: &Sandbox, server: &MockServer, cwd: &Path, args: &[&str]) -> Command
         .env("VISDOM_ORCHESTRATOR_URL", &server.url)
         .env("CLAUDE_CONFIG_DIR", claude_dir(sb));
     cmd
-}
-
-/// The entries of the gzip archive in a multipart upload, with their
-/// contents.
-fn uploaded(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
-    let start = raw
-        .windows(2)
-        .position(|w| w == [0x1f, 0x8b])
-        .expect("a gzip stream in the upload");
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&raw[start..]));
-    archive
-        .entries()
-        .unwrap()
-        .map(|e| {
-            let mut e = e.unwrap();
-            let name = e.path().unwrap().to_string_lossy().into_owned();
-            let mut data = Vec::new();
-            e.read_to_end(&mut data).unwrap();
-            (name, data)
-        })
-        .collect()
 }
 
 #[test]
@@ -200,7 +91,7 @@ fn push_yes_uploads_the_bundle_and_creates_the_interactive_chat() {
 
     // The upload holds the checkout and the transcript, the manifest naming
     // the Claude Code session.
-    let entries = uploaded(&requests[2].raw_body);
+    let entries = requests[2].uploaded();
     let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
     for name in [
         "manifest.json",
@@ -323,7 +214,7 @@ fn push_takes_the_session_asked_for_and_the_title_given() {
     .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     let requests = server.requests();
-    let entries = uploaded(&requests[2].raw_body);
+    let entries = requests[2].uploaded();
     let manifest = &entries
         .iter()
         .find(|(n, _)| n == "manifest.json")
@@ -350,7 +241,7 @@ fn the_folder_is_the_repository_root_and_the_transcript_this_folders() {
     let output = push(&sb, &server, &sub, &["--yes"]).output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     let requests = server.requests();
-    let entries = uploaded(&requests[2].raw_body);
+    let entries = requests[2].uploaded();
     let manifest = &entries
         .iter()
         .find(|(n, _)| n == "manifest.json")
@@ -420,7 +311,7 @@ fn push_from_a_folder_the_orchestrator_refuses_says_why_and_sends_nothing() {
         .join("b".repeat(70))
         .join("c".repeat(70));
     fs::create_dir_all(&parent).unwrap();
-    let repo = checkout_under(&parent);
+    let repo = checkout_under(&parent, "push-");
     let root = repo.path().canonicalize().unwrap();
     // No transcript can be written for it (Claude Code's folder name for it
     // would be too long): the folder is checked first all the same.
@@ -547,26 +438,12 @@ fn push_attach_without_a_terminal_is_a_usage_error_before_anything_is_sent() {
 #[cfg(unix)]
 #[test]
 fn push_attach_with_its_output_redirected_is_a_usage_error_before_anything_is_sent() {
-    use std::os::fd::{FromRawFd, OwnedFd};
     let sb = Sandbox::new();
     let repo = checkout();
     let root = repo.path().canonicalize().unwrap();
     transcript(&sb, &root, SESSION, "Fix the parser");
     let server = orchestrator(&created());
-    let (mut master, mut slave) = (-1, -1);
-    // SAFETY: openpty fills the two descriptors; no name, default settings.
-    let ok = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(ok, 0, "openpty");
-    // SAFETY: both were just opened and belong to nobody else.
-    let (_master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let (_master, slave) = pty(24, 80);
 
     // Standard input is a terminal; standard output is not.
     let output = push(&sb, &server, &root, &["--yes", "--attach"])
@@ -618,35 +495,9 @@ fn a_pod_that_did_not_start_is_an_error_naming_the_reason() {
 mod asked {
     use super::*;
     use std::io::Write;
-    use std::os::fd::{FromRawFd, OwnedFd};
     use std::process::Stdio;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-
-    fn pty() -> (OwnedFd, OwnedFd) {
-        let (mut master, mut slave) = (-1, -1);
-        // SAFETY: openpty fills the two descriptors; default settings.
-        let ok = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(ok, 0, "openpty");
-        // SAFETY: both were just opened and belong to nobody else.
-        unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
-    }
-
-    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(20);
-        while !ok() {
-            assert!(Instant::now() < end, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
 
     /// `visdom push` in `root` asking on the terminal; `meanwhile` runs
     /// once the question is shown, then the answer is yes. Its exit status
@@ -658,7 +509,7 @@ mod asked {
         meanwhile: impl FnOnce(),
     ) -> (std::process::ExitStatus, String) {
         let mut cmd = push(sb, server, root, &[]);
-        let (master, slave) = pty();
+        let (master, slave) = pty(24, 80);
         cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
             .stdout(Stdio::piped());

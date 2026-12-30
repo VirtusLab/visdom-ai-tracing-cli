@@ -32,5 +32,6 @@ pub mod surface;
 pub mod terminal;
 #[cfg(test)]
 mod test_http;
+pub mod text;
 pub mod tiers;
 pub mod update;

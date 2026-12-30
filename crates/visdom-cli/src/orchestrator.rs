@@ -18,7 +18,7 @@ use crate::config::{RepoConfig, UserConfig};
 use crate::desktop::percent_encode;
 use crate::doctor::Environment;
 use crate::gateway::{parse, pick_named, NamedProject};
-use crate::remote::shown;
+use crate::text::shown;
 
 /// The audience the Orchestrator requires in a token (its
 /// `VP_OIDC_AUDIENCE`, `orchestrator` in its Helm chart). It checks `aud`
@@ -42,30 +42,6 @@ pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// five minutes only, and asking for more would refresh every one of them.
 /// Each call reads the login again ([`Orchestrator::bearer`]).
 const MIN_TOKEN_SECONDS: i64 = 60;
-
-/// The Orchestrator's own rules for a session's folder (`workdir`).
-const WORKDIR_MAX_BYTES: usize = 200;
-const RESERVED_ROOTS: &[&str] = &[
-    "workspace",
-    "project-workspace",
-    "bin",
-    "boot",
-    "dev",
-    "etc",
-    "lib",
-    "lib64",
-    "nix",
-    "opt",
-    "proc",
-    "root",
-    "run",
-    "sbin",
-    "srv",
-    "sys",
-    "tmp",
-    "usr",
-    "var",
-];
 
 /// An Orchestrator project, as `GET /api/v1/projects` lists it.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -456,29 +432,26 @@ impl Orchestrator {
         Ok(parse::<Stored>(step, &body)?.storage_ref)
     }
 
-    /// Creates an interactive, private chat running `agent`, from `handoff`
-    /// when given.
+    /// Creates an interactive, private chat running `agent`, from `handoff`.
     pub async fn create_chat(
         &self,
         project_id: &str,
         agent: &Agent,
         title: &str,
-        handoff: Option<&Handoff>,
+        handoff: &Handoff,
     ) -> Result<Chat, String> {
         let step = "creating the chat";
-        let mut payload = serde_json::json!({
+        let payload = serde_json::json!({
             "agent_id": agent.id,
             "agent_version": agent.version,
             "title": title,
             "visibility": "private",
             "interactive": true,
-        });
-        if let Some(handoff) = handoff {
-            payload["handoff"] = serde_json::json!({
+            "handoff": {
                 "attachment_id": handoff.attachment_id,
                 "workdir": handoff.workdir,
-            });
-        }
+            },
+        });
         let request = self
             .http
             .post(self.url(&format!("/api/v1/projects/{project_id}/chat_sessions")))
@@ -557,42 +530,6 @@ pub fn chat_url(base: &str, id: &str) -> String {
         base.trim_end_matches('/'),
         percent_encode(id)
     )
-}
-
-/// Checks a session's folder against the Orchestrator's rules
-/// (`vp_chat::validate_handoff_workdir`; keep the two in step) before
-/// anything is built or sent: absolute, at most 200 bytes, no empty, `.` or
-/// `..` component, no control character, and not a system directory, the
-/// runtime image's home `/home/node`, or `/home`, which holds it.
-pub fn validate_workdir(path: &str) -> Result<(), String> {
-    if path.len() > WORKDIR_MAX_BYTES {
-        return Err(format!(
-            "the session's folder is longer than {WORKDIR_MAX_BYTES} bytes"
-        ));
-    }
-    let Some(rest) = path.strip_prefix('/') else {
-        return Err("the session's folder must be an absolute path".into());
-    };
-    if path.chars().any(char::is_control) {
-        return Err("the session's folder has a control character in its name".into());
-    }
-    let parts: Vec<&str> = rest.split('/').collect();
-    if parts.iter().any(|c| matches!(*c, "" | "." | "..")) {
-        return Err("the session's folder has an empty, `.` or `..` part".into());
-    }
-    if RESERVED_ROOTS.contains(&parts[0]) {
-        return Err(format!(
-            "the session's folder may not be under /{}, which the Orchestrator reserves",
-            parts[0]
-        ));
-    }
-    if parts[0] == "home" && parts.get(1) == Some(&"node") {
-        return Err("the session's folder may not be under /home/node, the pod's home".into());
-    }
-    if parts == ["home"] {
-        return Err("the session's folder may not be /home, which holds the pod's home".into());
-    }
-    Ok(())
 }
 
 /// What a developer whose credential is an API key is told: the
@@ -834,9 +771,9 @@ pub async fn choose_agent(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::test_http::MockServer;
+    use crate::test_http::{jwt, MockServer};
 
     #[test]
     fn a_problems_code_and_detail_are_escaped_and_plain_text_kept() {
@@ -860,7 +797,7 @@ mod tests {
         Orchestrator::new(&format!("{}/", server.url), "tok-1")
     }
 
-    fn coder() -> Agent {
+    pub(crate) fn coder() -> Agent {
         Agent {
             id: "A1".into(),
             version: 3,
@@ -1130,15 +1067,18 @@ mod tests {
         );
     }
 
+    fn handoff() -> Handoff {
+        Handoff {
+            attachment_id: "ATT".into(),
+            workdir: "/Users/tk/repo".into(),
+        }
+    }
+
     #[tokio::test]
     async fn a_chat_is_created_interactive_with_the_handoff() {
         let server = MockServer::start(&[(CREATE, 201, r#"{"id":"C1","title":"t"}"#)]);
-        let handoff = Handoff {
-            attachment_id: "ATT".into(),
-            workdir: "/Users/tk/repo".into(),
-        };
         let chat = orchestrator(&server)
-            .create_chat("P1", &coder(), "My title", Some(&handoff))
+            .create_chat("P1", &coder(), "My title", &handoff())
             .await
             .unwrap();
         assert_eq!(
@@ -1161,18 +1101,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_chat_without_a_handoff_sends_none() {
-        let server = MockServer::start(&[(CREATE, 201, r#"{"id":"C1"}"#)]);
-        orchestrator(&server)
-            .create_chat("P1", &coder(), "t", None)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_str(&server.requests()[0].body).unwrap();
-        assert_eq!(body["interactive"], serde_json::json!(true));
-        assert!(body.get("handoff").is_none(), "{body}");
-    }
-
-    #[tokio::test]
     async fn a_pod_that_did_not_start_is_reported_with_the_chat() {
         let server = MockServer::start(&[(
             CREATE,
@@ -1180,7 +1108,7 @@ mod tests {
             r#"{"id":"C1","title":"t","pod_launch_error":"quota exceeded"}"#,
         )]);
         let chat = orchestrator(&server)
-            .create_chat("P1", &coder(), "t", None)
+            .create_chat("P1", &coder(), "t", &handoff())
             .await
             .unwrap();
         assert_eq!(chat.id, "C1");
@@ -1195,7 +1123,7 @@ mod tests {
             r#"{"code":"chat.handoff.invalid_workdir","detail":"workdir may not be under /srv"}"#,
         )]);
         let err = orchestrator(&server)
-            .create_chat("P1", &coder(), "t", None)
+            .create_chat("P1", &coder(), "t", &handoff())
             .await
             .unwrap_err();
         assert_eq!(
@@ -1218,7 +1146,7 @@ mod tests {
             r#"{"code":"chat.interactive_image","detail":"an interactive chat needs a container image with the capability:herdr tag"}"#,
         )]);
         let err = orchestrator(&server)
-            .create_chat("P1", &coder(), "t", None)
+            .create_chat("P1", &coder(), "t", &handoff())
             .await
             .unwrap_err();
         assert!(
@@ -1465,55 +1393,6 @@ mod tests {
             chat_url("https://orch.example.com/", "C1"),
             "https://orch.example.com/orchestrator/operate/chats/C1"
         );
-    }
-
-    #[test]
-    fn workdir_rules_match_the_orchestrator() {
-        for ok in [
-            "/Users/me/Projects/repo",
-            "/home/dev/src/x y",
-            "/private/tmp/r",
-            "/Users/me/Ünï",
-            "/homework/x",
-        ] {
-            assert!(validate_workdir(ok).is_ok(), "{ok}");
-        }
-        let long = format!("/{}", "a".repeat(200));
-        for bad in [
-            "",
-            "relative/x",
-            "/",
-            "/Users/me/",
-            "/Users//me",
-            "/Users/me/../x",
-            "/Users/./me",
-            "/workspace/ns",
-            "/project-workspace",
-            "/usr/local/x",
-            "/etc",
-            "/tmp/x",
-            "/srv/repo",
-            "/opt/x",
-            "/var/x",
-            "/home",
-            "/home/node",
-            "/home/node/x",
-            "/Users/me/a\nb",
-            long.as_str(),
-        ] {
-            assert!(validate_workdir(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    /// An unsigned JWT with `claims` as its payload.
-    fn jwt(claims: serde_json::Value) -> String {
-        use base64::Engine;
-        let encode = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
-        format!(
-            "{}.{}.sig",
-            encode(br#"{"alg":"RS256"}"#),
-            encode(claims.to_string().as_bytes())
-        )
     }
 
     fn login(token: String, kind: &'static str) -> TokenOutput {

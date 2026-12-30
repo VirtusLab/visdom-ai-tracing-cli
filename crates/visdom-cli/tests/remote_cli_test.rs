@@ -4,8 +4,8 @@
 
 mod common;
 
-use common::http::MockServer;
-use common::{stderr, stdout, Sandbox};
+use common::http::{jwt, MockServer};
+use common::{orchestrator_token, pty, stderr, stdout, wait_for, Sandbox};
 
 const LIST: &str = "GET /api/v1/chat_sessions/interactive";
 
@@ -21,22 +21,6 @@ const THREE_SESSIONS: &str = r#"[
   {"id":"0194aaaa-2222-7000-8000-000000000002","project_slug":"alpha","title":null,"pod_state":"launching","terminal_attached":false,"created_at":"2026-12-08T10:00:00Z"},
   {"id":"0195ffff-3333-7000-8000-000000000003","project_slug":"beta","title":"docs","pod_state":"absent","terminal_attached":false,"created_at":"2026-12-08T10:00:00Z"}
 ]"#;
-
-/// An unsigned JWT whose payload is `claims`.
-fn jwt(claims: serde_json::Value) -> String {
-    use base64::Engine;
-    let encode = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
-    format!(
-        "{}.{}.sig",
-        encode(br#"{"alg":"RS256"}"#),
-        encode(claims.to_string().as_bytes())
-    )
-}
-
-/// The token of a login the Orchestrator takes.
-fn orchestrator_token() -> String {
-    jwt(serde_json::json!({"aud": ["control-plane", "orchestrator"], "sub": "dev"}))
-}
 
 /// `visdom remote <args>` logged in with `token`, the Orchestrator at
 /// `orchestrator`.
@@ -353,7 +337,7 @@ fn what_the_orchestrator_answers_cannot_steer_the_terminal() {
     assert!(!err.contains('\x1b') && err.lines().count() == 1, "{err:?}");
     // A message of several lines keeps them.
     assert_eq!(
-        visdom_cli::remote::printable_lines("a\x1b[2J\nb\tc\u{9b}"),
+        visdom_cli::text::printable_lines("a\x1b[2J\nb\tc\u{9b}"),
         "a\\u{1b}[2J\nb\\tc\\u{9b}"
     );
 }
@@ -466,7 +450,7 @@ mod attach {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::process::{Child, ExitStatus, Stdio};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -476,32 +460,6 @@ mod attach {
     /// The size of the stand-in terminal.
     const ROWS: u16 = 30;
     const COLS: u16 = 100;
-
-    /// A pseudo-terminal of [`ROWS`] by [`COLS`]: (the side the test holds,
-    /// the side `visdom` gets as its terminal).
-    fn pty() -> (OwnedFd, OwnedFd) {
-        let (mut master, mut slave) = (-1, -1);
-        let mut size = libc::winsize {
-            ws_row: ROWS,
-            ws_col: COLS,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: openpty fills the two descriptors; default settings.
-        let ok = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                // A raw pointer: Linux takes `*const winsize`, macOS `*mut`.
-                &raw mut size,
-            )
-        };
-        assert_eq!(ok, 0, "openpty");
-        // SAFETY: both were just opened and belong to nobody else.
-        unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
-    }
 
     /// Whether the terminal is in its usual, line-by-line mode.
     fn canonical(fd: &OwnedFd) -> bool {
@@ -522,7 +480,7 @@ mod attach {
 
     impl OnTerminal {
         fn start(mut cmd: std::process::Command) -> OnTerminal {
-            let (master, slave) = pty();
+            let (master, slave) = pty(ROWS, COLS);
             cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave))
                 .stderr(Stdio::piped());
@@ -584,14 +542,6 @@ mod attach {
                 .read_to_string(&mut err)
                 .unwrap();
             (status, err)
-        }
-    }
-
-    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(20);
-        while !ok() {
-            assert!(Instant::now() < end, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1046,7 +996,7 @@ mod attach {
     fn attach_with_its_output_redirected_is_a_usage_error_before_anything_is_sent() {
         let server = MockServer::start(&[(LIST, 200, THREE_SESSIONS)]);
         let sb = Sandbox::new();
-        let (_master, slave) = pty();
+        let (_master, slave) = pty(ROWS, COLS);
         let output = remote(&sb, &server, &["attach", "0195"])
             .stdin(Stdio::from(slave))
             .output()
@@ -1093,7 +1043,7 @@ mod attach {
             let some = Message::Binary(vec![b'x'; 16 * 1024].into());
             while ws.send(some.clone()).is_ok() {}
         });
-        let (master, slave) = pty();
+        let (master, slave) = pty(ROWS, COLS);
         let mut cmd = remote_as(
             sb,
             &orchestrator_token(),
@@ -1174,7 +1124,7 @@ mod attach {
     ) -> libc::c_int {
         let orchestrator = Orchestrator::start(None, serve);
         let sb = Sandbox::new();
-        let (master, slave) = pty();
+        let (master, slave) = pty(ROWS, COLS);
         let mut cmd = remote_as(
             &sb,
             &orchestrator_token(),
@@ -1245,7 +1195,7 @@ mod attach {
     fn a_terminal_that_cannot_be_written_to_without_waiting_is_refused_before_connecting() {
         let orchestrator = Orchestrator::start(None, echoing);
         let sb = Sandbox::new();
-        let (_master, slave) = pty();
+        let (_master, slave) = pty(ROWS, COLS);
         // Nobody may open it again.
         // SAFETY: takes no argument, on a terminal of the test's own.
         assert_eq!(

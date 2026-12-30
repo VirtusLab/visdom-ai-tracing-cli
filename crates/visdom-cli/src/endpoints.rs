@@ -95,9 +95,6 @@ pub struct Found {
     /// Why the tracing server could not be asked, when the rest is what it
     /// said last time.
     pub warning: Option<String>,
-    /// The bare reason the suite could not be asked, without the note that
-    /// the rest is remembered.
-    pub unreachable: Option<String>,
 }
 
 /// The endpoints known in `env`. `Err` when the settings that name them
@@ -124,10 +121,7 @@ pub fn find(env: &Environment, runtime: &tokio::runtime::Runtime) -> Result<Foun
     }
     Ok(Found {
         endpoints: Endpoints::resolve(env, &user, tracing_url, suite),
-        warning: unreachable
-            .as_ref()
-            .map(|why| format!("{why}; the rest is what it said last time")),
-        unreachable,
+        warning: unreachable.map(|why| format!("{why}; the rest is what it said last time")),
     })
 }
 
@@ -220,7 +214,7 @@ pub fn orchestrator_url_for(
     )
 }
 
-/// [`orchestrator_url`] given the variable, the user config (read from
+/// [`orchestrator_url_for`] given the variable, the user config (read from
 /// `user_config_path`) and, asked only when neither names it, the suite.
 /// The address has no trailing slash, so that paths are appended to it.
 pub fn resolve_orchestrator_url(

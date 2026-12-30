@@ -191,7 +191,7 @@ fn git_failed<A: AsRef<OsStr>>(args: &[A], stderr: &[u8]) -> String {
         "git {} failed: {}",
         args.first()
             .map_or("".into(), |a| a.as_ref().to_string_lossy()),
-        crate::remote::shown(String::from_utf8_lossy(stderr).trim())
+        crate::text::shown(String::from_utf8_lossy(stderr).trim())
     )
 }
 
@@ -240,7 +240,7 @@ pub(super) fn git_stream<A: AsRef<OsStr>>(
     }
     let status = child.wait().map_err(no_git)?;
     let errors = errors.join().unwrap_or_default();
-    copied.map_err(|e| crate::remote::shown(&e.to_string()))?;
+    copied.map_err(|e| crate::text::shown(&e.to_string()))?;
     if status.success() {
         Ok(())
     } else {
@@ -296,7 +296,7 @@ fn split_z(bytes: &[u8]) -> Vec<String> {
 /// `path` for a message: control characters in a file name are escaped, so
 /// that a name cannot write to the terminal.
 pub(super) fn shown_path(path: &Path) -> String {
-    crate::remote::shown(&path.to_string_lossy())
+    crate::text::shown(&path.to_string_lossy())
 }
 
 #[cfg(unix)]

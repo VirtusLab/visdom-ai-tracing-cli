@@ -28,6 +28,41 @@ impl Recorded {
             .map(|(_, v)| v.as_str())
             .collect()
     }
+
+    /// The entries of the gzip archive in this multipart upload, with their
+    /// contents.
+    #[allow(dead_code)]
+    pub fn uploaded(&self) -> Vec<(String, Vec<u8>)> {
+        let raw = &self.raw_body;
+        let start = raw
+            .windows(2)
+            .position(|w| w == [0x1f, 0x8b])
+            .expect("a gzip stream in the upload");
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&raw[start..]));
+        archive
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let mut e = e.unwrap();
+                let name = e.path().unwrap().to_string_lossy().into_owned();
+                let mut data = Vec::new();
+                e.read_to_end(&mut data).unwrap();
+                (name, data)
+            })
+            .collect()
+    }
+}
+
+/// An unsigned JWT whose payload is `claims`.
+#[allow(dead_code)]
+pub fn jwt(claims: serde_json::Value) -> String {
+    use base64::Engine;
+    let encode = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
+    format!(
+        "{}.{}.sig",
+        encode(br#"{"alg":"RS256"}"#),
+        encode(claims.to_string().as_bytes())
+    )
 }
 
 pub struct MockServer {

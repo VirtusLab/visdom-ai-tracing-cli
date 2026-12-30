@@ -45,7 +45,7 @@ use tungstenite::protocol::Role;
 use tungstenite::Message;
 
 use crate::orchestrator::{id_segment, Problem, LOG_IN_AGAIN};
-use crate::remote::shown;
+use crate::text::shown;
 
 /// The key that detaches: Ctrl-\.
 pub const DETACH_KEY: u8 = 0x1c;

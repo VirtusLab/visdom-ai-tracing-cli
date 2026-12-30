@@ -6,7 +6,6 @@ use tracevault_cli::cli::{AuthCmd, Command, InitArgs, LoginArgs};
 
 use crate::billing::Billing;
 use crate::mode::TracingMode;
-use crate::push::PushOptions;
 use crate::surface::Surface;
 
 #[derive(Parser)]
@@ -142,21 +141,6 @@ pub struct SessionArgs {
     /// Attach this terminal to the remote session once it is created.
     #[arg(long)]
     pub attach: bool,
-}
-
-impl SessionArgs {
-    /// What `visdom push` (with the Claude Code `session` it hands over) or
-    /// `visdom remote start` (with none) runs with.
-    pub fn options(self, session: Option<String>) -> PushOptions {
-        PushOptions {
-            session,
-            agent: self.agent,
-            project: self.project,
-            title: self.title,
-            yes: self.yes,
-            attach: self.attach,
-        }
-    }
 }
 
 impl RemoteCommand {

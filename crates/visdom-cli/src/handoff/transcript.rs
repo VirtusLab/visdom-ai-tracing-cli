@@ -5,22 +5,12 @@
 //! side folder `<session id>/` next to it (subagent transcripts, tool
 //! results).
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::checkout::shown_path;
-
-/// Where Claude Code keeps its sessions: `config_dir` (the value of
-/// `CLAUDE_CONFIG_DIR`) when set and not empty, else `~/.claude`.
-pub fn claude_dir(config_dir: Option<OsString>, home: &Path) -> PathBuf {
-    config_dir
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".claude"))
-}
 
 /// Claude Code's folder name for a working directory: every character outside
 /// `[A-Za-z0-9]` becomes `-`.
@@ -159,7 +149,7 @@ fn read(folder: &Path, id: String) -> Result<Transcript, String> {
         format!(
             "cannot read {}: {}",
             shown_path(&jsonl),
-            crate::remote::shown(&e.to_string())
+            crate::text::shown(&e.to_string())
         )
     };
     if is_symlink(&jsonl) {
@@ -290,15 +280,6 @@ pub(super) fn records(transcript: impl io::Read) -> io::Result<Records> {
     }
 }
 
-/// The part of a transcript up to and including its last newline: a session
-/// still being written may end mid-line.
-pub fn complete_lines(bytes: &[u8]) -> &[u8] {
-    match bytes.iter().rposition(|b| *b == b'\n') {
-        Some(i) => &bytes[..=i],
-        None => &[],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,20 +294,6 @@ mod tests {
         file.set_modified(SystemTime::now() - Duration::from_secs(age_secs))
             .unwrap();
         path
-    }
-
-    #[test]
-    fn claude_dir_is_the_config_dir_else_dot_claude_at_home() {
-        let home = Path::new("/Users/me");
-        assert_eq!(claude_dir(None, home), Path::new("/Users/me/.claude"));
-        assert_eq!(
-            claude_dir(Some("".into()), home),
-            Path::new("/Users/me/.claude")
-        );
-        assert_eq!(
-            claude_dir(Some("/Users/me/.claude-work".into()), home),
-            Path::new("/Users/me/.claude-work")
-        );
     }
 
     #[test]
@@ -514,12 +481,5 @@ mod tests {
                 assert_eq!(picked.id, "9b341804-aaaa", "{name:?}");
             }
         }
-    }
-
-    #[test]
-    fn trailing_partial_line_is_dropped() {
-        assert_eq!(complete_lines(b"a\nb\nc"), b"a\nb\n");
-        assert_eq!(complete_lines(b"a\n"), b"a\n");
-        assert_eq!(complete_lines(b"abc"), b"");
     }
 }
