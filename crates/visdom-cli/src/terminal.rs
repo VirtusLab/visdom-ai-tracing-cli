@@ -3540,6 +3540,60 @@ mod tests {
     }
 
     #[test]
+    fn a_detach_sequence_held_through_slow_passes_still_detaches() {
+        // A terminal so slow that each pass that shows something outlasts
+        // ESCAPE_WAIT, while the connection takes what is sent at once.
+        struct Slow(Sink);
+        impl Write for Slow {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                std::thread::sleep(ESCAPE_WAIT * 2);
+                self.0.write(b)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        const PASSES: usize = 40;
+        let rig = rig(|mut ws| {
+            let mut seen = Vec::new();
+            while let Ok(m) = ws.read() {
+                match m {
+                    Message::Close(_) => break,
+                    Message::Binary(_) => {
+                        seen.push(m);
+                        let _ = ws.send(Message::Binary(b"x".to_vec().into()));
+                    }
+                    _ => {}
+                }
+            }
+            seen
+        });
+        let (keys, input) = keys();
+        let sink = Sink::default();
+        let mut slow = Slow(sink.clone());
+        let (tx, ended) = std::sync::mpsc::channel();
+        let connection = connect(&rig.base, "tok", ID).unwrap();
+        std::thread::spawn(move || {
+            let _ = tx.send(relay(connection, input, &mut slow, &mut || Some((40, 120))));
+        });
+        let mut paste = vec![b'a'; KEY_BUDGET * PASSES];
+        paste.extend_from_slice(b"\x1b[92");
+        keys.send(paste).unwrap();
+        // Some of the paste has gone, most of it waits for later passes.
+        wait_for("a few passes", || sink.text().len() >= 3);
+        keys.send(b";5u".to_vec()).unwrap();
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(20)),
+            Ok(Ended::Detached)
+        );
+        let typed = rig.server.join().unwrap().concat_bytes();
+        assert!(
+            !typed.contains(&0x1b),
+            "the held start of the sequence was sent"
+        );
+    }
+
+    #[test]
     fn a_detach_sequence_held_through_backpressure_still_detaches() {
         // The start of a detach sequence ends a paste the connection cannot
         // take at once; its rest comes long after ESCAPE_WAIT, while the
