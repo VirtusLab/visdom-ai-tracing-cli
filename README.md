@@ -997,7 +997,7 @@ visdom remote stop 0195
 
 The address is `VISDOM_ORCHESTRATOR_URL`, else `orchestrator_url` in the user config
 (`config.toml` in the Visdom config directory, see [Files](#files)), else what the suite
-publishes. It must be an `http(s)` address. `visdom endpoints` shows the one in use. When none is
+publishes. It must be an `http(s)` address without a query or a fragment. `visdom endpoints` shows the one in use. When none is
 known, every command stops before sending anything:
 
 ```sh
@@ -1101,7 +1101,8 @@ conversation (`claude --resume`) on the same code. It sends the Orchestrator one
 - the untracked files that are not ignored (symbolic links as links);
 - the session's transcript, `~/.claude/projects/<folder>/<session>.jsonl` (under
   `CLAUDE_CONFIG_DIR` when that is set), and its side folder of subagent transcripts and tool
-  results. It is the session this folder wrote last, or the one whose id starts with `--session`.
+  results. It is the session this folder wrote last, or the one whose id starts with `--session`;
+  one that was run only in other folders, or whose file is a symbolic link, is refused.
 
 Nothing is written to the repository, its refs or its remote. The remote session runs at the
 repository's own path: a resumed Claude Code session reuses the absolute paths in its history,
@@ -1112,7 +1113,8 @@ bytes. Push from a checkout at another path then.
 
 Also refused before anything is sent: a folder outside a git repository, a repository without
 commits, one with submodules (`.gitmodules`) or Git LFS (`filter=lfs` in `.gitattributes`), and
-an API-key login. A bundle over 25 MB is not sent; when it holds untracked files, the message names the
+an API-key login. A `project` setting that changes while the command runs (another branch checked
+out, say) stops it as well. A bundle over 25 MB is not sent; when it holds untracked files, the message names the
 five largest, to ignore or remove.
 
 It shows what it will send (the transcript as it was packed) and asks, on standard error:
