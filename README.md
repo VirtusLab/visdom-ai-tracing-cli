@@ -1104,6 +1104,10 @@ conversation (`claude --resume`) on the same code. It sends the Orchestrator one
   results. It is the session this folder wrote last, or the one whose id starts with `--session`;
   one that was run only in other folders, or whose file is a symbolic link, is refused.
 
+The address of the branch's remote goes with it, without what it may hold of a login: user,
+password, query and fragment of an `http(s)` or `ftp(s)` URL, the password of an `ssh` one. A
+malformed URL they cannot be taken out of is refused.
+
 Nothing is written to the repository, its refs or its remote. The remote session runs at the
 repository's own path: a resumed Claude Code session reuses the absolute paths in its history,
 so the code has to be where they point. A path the Orchestrator refuses is refused here before
