@@ -1745,6 +1745,38 @@ const PROJECTS: (&str, u16, &str) = (
     r#"[{"id":"11111111-2222-3333-4444-555555555555","name":"my-platform"}]"#,
 );
 
+/// A project whose slug is another one's id is written down by its own id:
+/// the slug would name the other one the next time.
+#[test]
+fn a_workspace_keeps_a_project_whose_slug_is_anothers_id_by_its_id() {
+    let settings = policy("enforced");
+    let server = MockServer::start(&[
+        SUITE,
+        ("GET /api/v1/workspace/settings", 200, &settings),
+        PROJECTS,
+        SETTINGS,
+        (
+            "GET /api/me/keys",
+            200,
+            r#"{"hours":24,"projects":[{"id":"p-1","slug":"p-2","name":"Alpha","budget":null},{"id":"p-2","slug":"beta","name":"Beta","budget":null}],"keys":[]}"#,
+        ),
+        ISSUE,
+        MODELS,
+    ]);
+    let sb = Sandbox::new();
+    sb.log_in(&server.url, PERSON_TOKEN);
+    sb.write_user_config("[gateway]\nproject = \"p-1\"\n");
+    let folder = tempfile::tempdir().unwrap();
+    let output = sb
+        .visdom(folder.path())
+        .args(["init", "--workspace", "--project", "my-platform"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let own = std::fs::read_to_string(folder.path().join(".visdom/config.toml")).unwrap();
+    assert!(own.contains("project = \"p-1\""), "{own}");
+}
+
 /// A workspace may be a checkout's top level: its gateway project is kept in
 /// that checkout's `.visdom/config.toml` — the inherited one written down,
 /// one already named there (an empty value is none) left as it is.

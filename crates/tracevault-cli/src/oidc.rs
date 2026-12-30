@@ -773,9 +773,7 @@ fn transport(e: reqwest::Error) -> OidcError {
 /// `aud`). Callers must treat `None` as "cannot tell" and fall back to the
 /// generic message rather than guessing.
 pub fn unverified_audiences(access_token: &str) -> Option<Vec<String>> {
-    let payload = access_token.split('.').nth(1)?;
-    let json = base64url_decode(payload)?;
-    let claims: serde_json::Value = serde_json::from_slice(&json).ok()?;
+    let claims = unverified_claims(access_token)?;
     match claims.get("aud")? {
         serde_json::Value::String(one) => Some(vec![one.clone()]),
         serde_json::Value::Array(many) => Some(
@@ -785,6 +783,20 @@ pub fn unverified_audiences(access_token: &str) -> Option<Vec<String>> {
         ),
         _ => None,
     }
+}
+
+/// The claims of a JWT (its payload as a JSON object), read WITHOUT
+/// verifying the signature.
+///
+/// The same caveat as [`unverified_audiences`]: never authentication. It is
+/// for what the holder may read about itself to name things (a user name for
+/// a folder), never to decide what it may do. `None` when the token is not a
+/// JWT or its payload is not a JSON object.
+pub fn unverified_claims(access_token: &str) -> Option<serde_json::Value> {
+    let payload = access_token.split('.').nth(1)?;
+    let json = base64url_decode(payload)?;
+    let claims: serde_json::Value = serde_json::from_slice(&json).ok()?;
+    claims.is_object().then_some(claims)
 }
 
 /// Minimal unpadded base64url decoder, so reading a JWT payload needs no new
@@ -1649,6 +1661,18 @@ mod tests {
         assert_eq!(unverified_audiences("a.!!!not-base64!!!.c"), None);
         // Payload decodes but is not JSON.
         assert_eq!(unverified_audiences("a.bm90LWpzb24.c"), None);
+    }
+
+    #[test]
+    fn unverified_claims_reads_the_payload_object_or_nothing() {
+        let claims =
+            unverified_claims(&unsigned_jwt(r#"{"sub":"u","preferred_username":"jan"}"#)).unwrap();
+        assert_eq!(claims["preferred_username"], "jan");
+        assert_eq!(claims["sub"], "u");
+        assert_eq!(unverified_claims("opaque-token"), None);
+        assert_eq!(unverified_claims("a.bm90LWpzb24.c"), None);
+        // A JSON payload that is not an object.
+        assert_eq!(unverified_claims(&unsigned_jwt(r#"["u"]"#)), None);
     }
 
     #[test]
