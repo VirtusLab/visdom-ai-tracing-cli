@@ -27,6 +27,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::api_client::ApiClient;
+use crate::deadline::{within, Late};
 use crate::session_state::{InferredRepo, RepoBinding, SessionState};
 
 /// How long a checkout that resolved to no repo of the project is not asked
@@ -150,19 +151,18 @@ pub(crate) async fn infer_in(
     if let Some(hit) = cached(&state, checkout, project, chrono::Utc::now()) {
         return hit;
     }
-    let budget = LOOKUP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-    if budget.is_zero() {
-        return None;
-    }
-    let lookup = tokio::time::timeout(
-        budget,
+    let lookup = within(
+        deadline,
+        LOOKUP_TIMEOUT,
         crate::resolution::resolve_path_to_project_binding(Path::new(checkout), project, client),
     )
     .await;
     let (repo, ttl) = match lookup {
+        // Not asked, so nothing learned: the next event asks.
+        Err(Late::Spent) => return None,
         Ok(Ok(Some(repo))) => (Some(repo), None),
         Ok(Ok(None)) => (None, Some(NEGATIVE_TTL)),
-        Ok(Err(_)) | Err(_) => (None, Some(FAILURE_TTL)),
+        Ok(Err(_)) | Err(Late::TimedOut) => (None, Some(FAILURE_TTL)),
     };
     let retry_after = ttl.map(|ttl| {
         (chrono::Utc::now() + chrono::Duration::from_std(ttl).unwrap_or_default()).to_rfc3339()
@@ -216,7 +216,7 @@ pub(crate) async fn infer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::{http_json, init_git_repo, spawn_seq};
+    use crate::test_helpers::{http_json, init_git_repo, spawn_seq, SilentServer};
 
     const PROJECT: &str = "a0000000-0000-4000-8000-00000000000a";
     const OTHER_PROJECT: &str = "b0000000-0000-4000-8000-00000000000b";
@@ -319,6 +319,24 @@ mod tests {
         let state = crate::session_state::load_from(sessions.path(), SESSION);
         assert!(state.active.is_none(), "inference never binds the session");
         assert_eq!(cached_repo(&state, &top, pid(PROJECT)), first);
+    }
+
+    #[tokio::test]
+    async fn a_spent_deadline_skips_the_lookup_and_records_nothing() {
+        let (_repo, top) = checkout("git@github.com:org/repo.git");
+        let sessions = tempfile::tempdir().unwrap();
+        let server = SilentServer::start();
+        let client = ApiClient::new(&server.url, Some("tok"));
+        let spent = Instant::now() - Duration::from_millis(1);
+
+        let got = infer_in(sessions.path(), SESSION, &top, pid(PROJECT), &client, spent).await;
+
+        assert!(got.is_none());
+        // Not a failed lookup: nothing is remembered, so the next event, with
+        // a budget of its own, asks.
+        let state = crate::session_state::load_from(sessions.path(), SESSION);
+        assert!(state.inferred_repos.is_empty());
+        server.assert_never_connected();
     }
 
     #[tokio::test]
