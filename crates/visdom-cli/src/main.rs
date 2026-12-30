@@ -1174,8 +1174,8 @@ fn init_gateway(
     let inherited_billing = (for_workspace
         && session.billing.source == billing::BillingSource::Repo)
         .then_some(session.billing.billing);
-    let save_project = |slug: &str| {
-        save_gateway(project_file, "project", slug);
+    let save_project = |project: &str| {
+        save_gateway(project_file, "project", project);
         if let Some(inherited) = inherited_billing {
             save_gateway(project_file, "billing", inherited.name());
         }
@@ -1200,7 +1200,7 @@ fn init_gateway(
             if let Some(i) =
                 interactive::ask_choice("Which AI Gateway project is this for?", &names)
             {
-                save_project(&open[i].slug);
+                save_project(visdom_cli::gateway::saved_project(&open[i], &open));
                 session = gather(&env, Some(agent), flag, billing_flag, runtime);
             }
         }
@@ -1241,7 +1241,7 @@ fn init_gateway(
     if sources.project.is_none() || (for_workspace && !workspace_names_project) {
         // The only project open today: written down, so that being given
         // access to another one later does not leave the choice open.
-        save_project(&plan.project.slug);
+        save_project(&plan.project_setting);
         sources.project = Some(format!(
             "project under [gateway] in {}",
             project_file.display()

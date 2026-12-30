@@ -21,6 +21,7 @@ pub mod instructions;
 pub mod interactive;
 pub mod launch;
 pub mod mode;
+pub mod orchestrator;
 pub mod subscription;
 pub mod suite;
 pub mod surface;

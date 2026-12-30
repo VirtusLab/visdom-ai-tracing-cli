@@ -130,7 +130,7 @@ pub fn link_for(start_dir: &Path, folder_param: Option<&str>) -> String {
 }
 
 /// Everything but RFC 3986's unreserved characters, as `%XX` of its UTF-8.
-fn percent_encode(text: &str) -> String {
+pub(crate) fn percent_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {

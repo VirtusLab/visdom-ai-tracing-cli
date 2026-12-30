@@ -29,7 +29,7 @@ clap = { version = "4", features = ["derive"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls"] }
 url = "2"
 base64 = "0.22"
 chrono.workspace = true
