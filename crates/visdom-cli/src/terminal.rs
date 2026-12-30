@@ -3553,8 +3553,10 @@ mod tests {
             let mut ws = tungstenite::accept_with_config(stream, Some(config)).unwrap();
             // Takes nothing until told.
             let _ = held.recv_timeout(Duration::from_secs(20));
+            // The small window has the kernel send the rest in fits and
+            // starts, seconds apart at times.
             ws.get_mut()
-                .set_read_timeout(Some(Duration::from_secs(5)))
+                .set_read_timeout(Some(Duration::from_secs(20)))
                 .unwrap();
             let mut typed = Vec::new();
             while let Ok(m) = ws.read() {
